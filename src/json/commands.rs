@@ -113,7 +113,11 @@ pub fn keys(paths: &SandyardPaths) -> SandyardResult<i32> {
 pub(crate) fn key_data(paths: &SandyardPaths) -> SandyardResult<Value> {
     let listing = crate::keys::listing(paths)?;
     let keys = listing.rows;
-    Ok(json!({"keys":keys,"unretired_legacy":listing.unretired_legacy}))
+    Ok(json!({
+        "keys": keys,
+        "secret_values_checked": false,
+        "unretired_legacy": listing.unretired_legacy,
+    }))
 }
 
 pub fn models(paths: &SandyardPaths) -> SandyardResult<i32> {

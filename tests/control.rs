@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, PoisonError, RwLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -25,7 +25,7 @@ use std::{
 };
 
 use helpers::{
-    failpoints::{Lab, outside, roles, until},
+    failpoints::{Lab, outside, roles, until, with_closed_memory, with_open_memory},
     needs::own_sockets,
     owner::{Owner, end, property, unit, wait, words},
     servers::{PUBLIC, client_hello, private_network, read_rest, until as until_net},
@@ -58,39 +58,13 @@ static BEFORE_MAIN: extern "C" fn() = {
     role
 };
 
-/// Held for writing while this program has closed its own memory, see [`with_closed_memory`].
-static OWN_MEMORY: RwLock<()> = RwLock::new(());
-
-/// Runs `work`, which closes the memory of the process that it runs in (`PR_SET_DUMPABLE = 0`),
-/// and opens it again. For `sandyard push on` that process ends soon. Here it is this test
-/// program, with all its tests: a run cannot read `/proc/PID/ns/user` of a closed process, so it
-/// drops each control request that another test sends from here. [`ask_from_here`] waits for the end.
-fn with_closed_memory<T>(work: impl FnOnce() -> T) -> T {
-    struct Restore(libc::c_int);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            if self.0 > 0 {
-                // SAFETY: `PR_SET_DUMPABLE` takes a plain integer and dereferences no pointer.
-                unsafe {
-                    libc::prctl(libc::PR_SET_DUMPABLE, self.0);
-                }
-            }
-        }
-    }
-    let _alone = OWN_MEMORY.write().unwrap_or_else(PoisonError::into_inner);
-    // SAFETY: `PR_GET_DUMPABLE` reads a flag of this process and takes no pointer.
-    let _restore = Restore(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) });
-    work()
-}
-
 /// [`send_control_request`] from this test program, never while its memory is closed.
 fn ask_from_here(
     paths: &SandyardPaths,
     run: &RunId,
     request: &ControlRequest,
 ) -> SandyardResult<ControlResponse> {
-    let _open = OWN_MEMORY.read().unwrap_or_else(PoisonError::into_inner);
-    send_control_request(paths, run, request)
+    with_open_memory(|| send_control_request(paths, run, request))
 }
 
 struct ContGuard {

@@ -24,6 +24,8 @@ sandyard check
 
 See [After the installation](#after-the-installation) for new terminals and other shells.
 
+If you update from 0.6 or older and use a preset such as `claude`: Sandyard now looks for the agent in each of your `tool_dirs` and then its `bin` folder before the next one. It no longer looks in all your folders first. If two of them hold the agent, another one can start.
+
 ## Check the file first
 
 To check `install.sh` against its checksum before it runs, use these commands instead. Each runs only if the one before it succeeded.
@@ -44,13 +46,13 @@ Comparing `install.sh` with `install.sh.sha256` (and Sandyard's archive with `AR
 
 ## What you need
 
-- Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC (`x86_64`), with an active `systemd --user` session. The installer refuses any other architecture: on 32-bit x86 it prints `"Sandyard runs only on 64-bit PCs (x86_64)."`, on Arm64 (`aarch64`) it prints `"Unsupported system ... Arm64 Linux is not supported in this build."`, and on other processors it prints `"Unsupported system ..."` with the detected system and architecture. Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2).
+- Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC (`x86_64`), with an active `systemd --user` session (`systemctl --user status` shows it). The installer refuses any other architecture: on 32-bit x86 it prints `"Sandyard runs only on 64-bit PCs (x86_64)."`, on Arm64 (`aarch64`) it prints `"Unsupported system ... Arm64 Linux is not supported in this build."`, and on other processors it prints `"Unsupported system ..."` with the detected system and architecture. Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2).
 - The system packages `bubblewrap`, `git` (2.43 or newer), `curl` and `ca-certificates`, on Ubuntu also `apparmor`, on Debian also `dbus-user-session`, alongside the base tools `tar`, `gzip`, `sha256sum`, `flock`, `awk` and `sync`:
-  - On Arch or Omarchy: `sudo pacman -S --needed bubblewrap git curl ca-certificates`
+  - On Arch or Omarchy: `sudo pacman -Syu --needed bubblewrap git curl ca-certificates`, which also updates the system, as Arch wants it
   - On both Ubuntu releases: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates apparmor` (`apparmor` holds `/usr/sbin/apparmor_parser`, which `sandyard setup` runs)
   - On Debian 13: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates dbus-user-session`; if you gave root a password in the installer, `sudo` does not work for your user, so run both `apt-get` commands as root (`su -`) without it. No `apparmor` package is needed. `dbus-user-session` gives your user a message bus. Debian 13's Linux 6.12 kernel meets the Linux 6.8 and Landlock v4 minimum that Sandyard and `nono` `0.83.0` need. Its `bubblewrap` 0.12 and `git` packages are also new enough.
 - No Rust toolchain is needed to install or run Sandyard.
-- To build the archive yourself, use Rust `1.100.1` (pinned in `rust-toolchain.toml`) with Cargo and the standard library licence files, a C compiler with the static C library, and Python 3.11 or newer. On Ubuntu 24.04, `sudo apt-get install build-essential python3` supplies the system build tools. The first build downloads the crates listed in `Cargo.lock` unless already cached.
+- To build the archive yourself, use Rust `1.100.1` (pinned in `rust-toolchain.toml`) with Cargo and the standard library licence files, a C compiler with the static C library, and Python 3.11 or newer. On Ubuntu 24.04 and 26.04, `sudo apt-get install build-essential python3` supplies the system build tools. The first build downloads the crates listed in `Cargo.lock` unless already cached.
 
 ## Install from an archive
 
@@ -68,17 +70,26 @@ sh install.sh ARCHIVE nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz pixi-x86_64-u
 
 ## Build the archive yourself
 
+For building or testing from source, follow the [Rust installation instructions](https://rust-lang.org/tools/install/) to install `rustup` as your ordinary user. With the default installation, these commands put Cargo on the current shell's PATH and install the toolchain for this checkout. Run them from the repository root.
+
+```sh
+. "$HOME/.cargo/env"
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+rustc --version
+cargo --version
+```
+
 Build the release archive on Ubuntu 24.04 with Rust `1.100.1` so it also works with the older C library on that system. From a checkout of this repository, run:
 
 ```sh
 sh packaging/archive.sh target/dist
 ```
 
-For an archive built from a Git checkout, `sandyard --version` names the commit, for example `sandyard 0.6.0 (0123456789ab)`. The archive script adds `, changed` when a tracked file differs from that commit. A plain `cargo build` says `(commit unknown)`, even in a checkout. A number ending in `-dev` belongs to an unreleased version.
+For an archive built from a Git checkout, `sandyard --version` names the source, for example `sandyard 0.7.0 (source 0123456789ab)`. These are the first digits of a checksum over the files that the program is built from, which `packaging/program-files.txt` lists. The source of version 0.7.0 is the commit with the tag `v0.7.0`. In a clone, `sh packaging/archive.sh --source v0.7.0` prints its checksum. The archive script adds `, changed` when one of these files differs from the commit. A plain `cargo build` says `(source unknown)`, even in a checkout. A number ending in `-dev` belongs to an unreleased version. Up to 0.6.0 the digits, without the word `source`, are those of a commit.
 
-To build an archive from unpacked sources without `.git`, set `SOURCE_DATE_EPOCH` to the file timestamp you want, in seconds since the Unix epoch. The program will say `(commit unknown)`.
+You can also build an archive from unpacked sources without `.git`. The program will say `(source unknown)`.
 
-To compare a build with a published release, check out its release commit (before any later documentation changes). Run `sh packaging/archive.sh target/dist --reproduce` and compare the resulting checksum with the one on the release page. This uses the original build's commit ID and file time recorded in the public commit message. Matching bytes also require the same compiler, C library, tar and gzip.
+To compare a build with a published release, check out its release commit (before any later documentation changes). Run `sh packaging/archive.sh target/dist --reproduce` and compare the resulting checksum with the one on the release page. This refuses a checkout with other files than the published ones. Matching bytes also require the same compiler, C library, tar and gzip.
 
 From the checkout, install Sandyard, `nono` `0.83.0` and `pixi` `0.87.0`.
 
@@ -129,7 +140,7 @@ When the rule or the folder that is there differs from the one of this version, 
 
 Debian 13, Arch and Omarchy do not need `sandyard setup`. Their standard kernels let ordinary users start `bubblewrap` in a user namespace without an AppArmor rule.
 
-Unless the setting was changed, `systemd` stops your user services and running yards when your last login session ends, on a headless Debian 13 server as on the other systems. Saved work in each yard stays on disk. To let unattended or detached runs keep going after logout, run `loginctl enable-linger "$(id -u)"` without `sudo` in bash or zsh. Sandyard prints that command in a warning: before an unattended run starts, and for a detached run when you detach. See [Service-bound API keys](keys.md#where-keys-are-stored-on-the-host) for how keys are stored, and [Limits](limits.md#other-practical-limits) for what was not tested on Debian 13.
+Unless the setting was changed, `systemd` stops your user services and running yards when your last login session ends, on a headless Debian 13 server as on the other systems. Saved work in each yard stays on disk. To let unattended or detached runs keep going after logout, run `loginctl enable-linger "$(id -u)"` without `sudo` in bash or zsh. It then keeps all your user services running, not only Sandyard's. Sandyard prints that command in a warning: before an unattended run starts, and for a detached run when you detach. See [Service-bound API keys](keys.md#where-keys-are-stored-on-the-host) for how keys are stored, and [Limits](limits.md#other-practical-limits) for what was not tested on Debian 13.
 
 Check the protections required for a yard. Follow the advice for each failed check and run the command again before starting a yard.
 
@@ -145,11 +156,21 @@ sandyard run --dry-run -- /usr/bin/true
 
 A preview shows the plan and reserves nothing. The real start checks the protections and available resources again. To try it, run `sandyard run -- /usr/bin/true`. On success it exits `0` and leaves a stopped yard. Use `sandyard ls` to see its name.
 
+## Going back to 0.6
+
+Your yards go on in 0.6. You can run, review and land them. Some things change:
+
+- 0.6 does not know `sandyard test`. `diff`, `land` and `result` say nothing about a test.
+- `sandyard prune` in 0.6 keeps a yard that has a record of a test, also one without work, and names a file that it does not know. With 0.7 again, `prune` can remove it.
+- When 0.6 writes its note about a copy, for example at `diff` or `land`, the record of the last landing is gone. No commit is lost.
+- 0.6 looks in all your `tool_dirs` first, and then in their `bin` folders. Another program of the same name can start.
+- In 0.6, paste a key as one line. Of a key that was broken over two lines, it stores only the first.
+
 ## Going back to 0.5
 
-Do not reuse the name of a deleted yard in 0.5. It can give the same checkpoint number again. An old `sandyard undo --checkpoint <ID>` command can then restore a different copy, even after you return to 0.6.
+Do not reuse the name of a deleted yard in 0.5. It can give the same checkpoint number again. An old `sandyard undo --checkpoint <ID>` command can then restore a different copy, even after you return to a newer version.
 
-Read the logs of 0.6 runs with 0.6 before going back. The old reader leaves the files in place, but some of its answers differ.
+Read the logs of 0.6 and 0.7 runs with the newer version before going back. The old reader leaves the files in place, but some of its answers differ.
 
 - When a connection to a route ended before the whole request or answer went through, 0.5 counts it as blocked and says no route had that name and port. The route was there.
 - If a request went out with a key and no answer came back, 0.5 shows the key use but calls the next line damaged and skips it. Read that run with 0.6 before repeating the request. It may already have taken effect.
@@ -180,6 +201,8 @@ If you start a command during the password question, removal gives it time to st
 Removal refuses while a yard is running or in use. In its project folder, use `sandyard stop --yard=NAME` with the yard name from `sandyard ls`. On a first start, use `sandyard stop --run NAME` with the run name from the first message. Wait for any other Sandyard command to end. The script also refuses when Sandyard itself is running (the message names the process, and `ps -fp` with that number shows it), or when started as `root` (run it as your own user, without `sudo`). Without a terminal, pass `--remove --yes`.
 
 What it deletes: the version folders that the script made (including `nono` and `pixi` inside them), the administrator files from `sandyard setup`, and `~/.local/bin/sandyard`. The script keeps your settings in `~/.config/sandyard`, your logs in `~/.local/state/sandyard`, and your stored API keys, bindings, push settings and yards with their sign-ins in `~/.local/share/sandyard`. If set to absolute paths, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` replace the respective parent folders. Installing Sandyard again brings the yards back. Without `~/.local/lib/sandyard` the script deletes nothing of yours, also not `~/.local/bin/sandyard`.
+
+Three small files can also stay in `/run/user/UID`, the folder that `$XDG_RUNTIME_DIR` usually names: `sandyard-orders` (which yard ends first when memory runs short), and `sandyard-offline-1.lock` and `sandyard-offline-2.lock` (the queue of commands that run without network). An empty folder `sandyard`, for the sockets of the runs, can stay in `$XDG_RUNTIME_DIR`. None of them holds your work. This folder is in memory: the system empties it when you have logged out everywhere, or with linger on, when the computer restarts.
 
 To delete a yard for good, do it before you remove Sandyard: in the folder of its project, check what would be removed with `sandyard delete --dry-run --yard=NAME`, save any ignored or admitted files, files in the yard's home, or delivered commits you still need, and then run `sandyard delete --yard=NAME`. `sandyard delete` works only while Sandyard is installed. If the script already asks whether to remove Sandyard, answer `n` first.
 

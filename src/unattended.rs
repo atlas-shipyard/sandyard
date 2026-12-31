@@ -31,7 +31,8 @@ pub fn detect_run_mode(unattended_flag: bool, has_terminal: bool) -> RunMode {
 /// can say how the setting is, the owner is warned too.
 pub(crate) fn logout_warning(mode: RunMode) -> Option<String> {
     match mode {
-        RunMode::Interactive => None,
+        // A test ends with its launcher too.
+        RunMode::Interactive | RunMode::Test => None,
         RunMode::Unattended | RunMode::WaitedFor => warning_for(euid(), ask(LOGINCTL, euid())),
     }
 }

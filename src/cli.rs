@@ -29,22 +29,23 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Only archive.sh checks the checkout and supplies a commit for the version line.
+/// Only archive.sh looks at the files that a build is made from, and supplies the first digits of their
+/// checksum. Up to 0.6.0 the version line had the number of the commit here, without the word `source`.
 fn version() -> &'static str {
-    static VERSION: LazyLock<String> = LazyLock::new(|| version_of(option_env!("SANDYARD_COMMIT")));
+    static VERSION: LazyLock<String> = LazyLock::new(|| version_of(option_env!("SANDYARD_SOURCE")));
     &VERSION
 }
 
-fn version_of(commit: Option<&str>) -> String {
+fn version_of(source: Option<&str>) -> String {
     let number = env!("CARGO_PKG_VERSION");
     let suffix = if cfg!(feature = "model-trial") {
         ", trial build"
     } else {
         ""
     };
-    match commit {
-        Some(commit) if !commit.is_empty() => format!("{number} ({commit}{suffix})"),
-        _ => format!("{number} (commit unknown{suffix})"),
+    match source {
+        Some(source) if !source.is_empty() => format!("{number} (source {source}{suffix})"),
+        _ => format!("{number} (source unknown{suffix})"),
     }
 }
 
@@ -153,6 +154,9 @@ pub enum Command {
 
     /// Give a yard one task, wait for its end, and say in short how it ended. For programs.
     Task(Box<crate::task::TaskArgs>),
+
+    /// Run one command on the agent's last commit in a closed duplicate of a stopped yard.
+    Test(Box<crate::test::TestArgs>),
 
     /// Check every protection that a yard needs on this computer.
     Check {
@@ -827,6 +831,21 @@ pub fn parse_and_dispatch() -> i32 {
                 }) => {
                     return args.refuse_early(refusal, &mut stdout, &mut stderr);
                 }
+                Ok(Cli {
+                    command: Command::Test(args),
+                    ..
+                }) => {
+                    if let Err(cli_err) = args.check_cli_only() {
+                        crate::test::write_cli_refusal(&cli_err, args.json, &mut stderr);
+                        return REFUSAL_EXIT_CODE;
+                    }
+                    return crate::test::refused_before_start(
+                        args.json,
+                        &mut stdout,
+                        &mut stderr,
+                        &refusal,
+                    );
+                }
                 _ => {}
             }
             return write_refusal(&refusal, &mut stderr);
@@ -858,6 +877,15 @@ fn prune_json_requested(args: &[OsString]) -> bool {
 }
 
 fn prune_parse_error(err: &clap::Error, args: &[OsString], stderr: &mut impl Write) -> i32 {
+    // Clap's conflict usage shows tokens with --dry-run, which is itself invalid.
+    let mut flags = args.iter().skip(2).take_while(|arg| *arg != "--");
+    if err.kind() == ErrorKind::ArgumentConflict
+        && flags.clone().any(|arg| arg == "--yes")
+        && flags.any(|arg| arg == "--dry-run")
+        && let Err(refusal) = crate::prune::request(true, true, false, &[])
+    {
+        return refuse_prune(refusal, prune_json_requested(args), stderr);
+    }
     let text = err.to_string();
     let text = text.strip_prefix("error: ").unwrap_or(&text);
     let detail = escape_control_chars(text.trim_end(), true);
@@ -979,8 +1007,8 @@ fn agent_of_refused_p(args: &[OsString], err: &clap::Error) -> Option<PresetKind
 pub fn run_with_args<I, T>(
     argv: I,
     paths: &SandyardPaths,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    stdout: &mut (impl Write + Send),
+    stderr: &mut (impl Write + Send),
 ) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -994,8 +1022,11 @@ where
         },
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                let _ = write!(stdout, "{err}");
-                0
+                let result = write!(stdout, "{err}").and_then(|()| stdout.flush());
+                match crate::printed::output(result, "help or version information") {
+                    Ok(()) => 0,
+                    Err(e) => write_refusal(&e, stderr),
+                }
             }
             _ if preview_requested(&raw_args) => {
                 let refusal = Refusal::new(RefusalKind::InvalidCommand, "");
@@ -1040,8 +1071,8 @@ where
 fn run_with_args_on<I, T>(
     argv: I,
     paths: &SandyardPaths,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    stdout: &mut (impl Write + Send),
+    stderr: &mut (impl Write + Send),
     signs: WslSigns<'_>,
 ) -> i32
 where
@@ -1056,8 +1087,11 @@ where
         },
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                let _ = write!(stdout, "{err}");
-                0
+                let result = write!(stdout, "{err}").and_then(|()| stdout.flush());
+                match crate::printed::output(result, "help or version information") {
+                    Ok(()) => 0,
+                    Err(e) => write_refusal(&e, stderr),
+                }
             }
             _ => {
                 let text = err.to_string();
@@ -1075,7 +1109,7 @@ where
 }
 
 /// Dispatches a parsed CLI command and writes any refusal to `stderr`.
-pub fn dispatch_to(cli: Cli, paths: &SandyardPaths, stderr: &mut impl Write) -> i32 {
+pub fn dispatch_to(cli: Cli, paths: &SandyardPaths, stderr: &mut (impl Write + Send)) -> i32 {
     match dispatch_result(cli, paths, stderr) {
         Ok(code) => code,
         Err(refusal) => write_refusal(&refusal, stderr),
@@ -1194,7 +1228,7 @@ pub(crate) fn check_status(report: &crate::types::CheckReport) -> i32 {
 pub fn dispatch_result(
     cli: Cli,
     paths: &SandyardPaths,
-    stderr: &mut impl Write,
+    stderr: &mut (impl Write + Send),
 ) -> SandyardResult<i32> {
     dispatch_with_output(cli, paths, &mut io::stdout(), stderr, None)
 }
@@ -1216,6 +1250,7 @@ fn believes(command: &Command) -> bool {
     match command {
         Command::Run { .. }
         | Command::Task(_)
+        | Command::Test(_)
         | Command::Check { .. }
         | Command::Prove { .. }
         | Command::Approve { .. }
@@ -1258,8 +1293,8 @@ fn believes(command: &Command) -> bool {
 fn dispatch_with_output(
     cli: Cli,
     paths: &SandyardPaths,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    stdout: &mut (impl Write + Send),
+    stderr: &mut (impl Write + Send),
     signs: Option<WslSigns<'_>>,
 ) -> SandyardResult<i32> {
     // Before a check, a proof, a setup, a start or a preview asks, changes or starts anything.
@@ -1272,6 +1307,17 @@ fn dispatch_with_output(
         Command::Task(args) => {
             if let Err(refusal) = refuse_wsl_from(signs) {
                 return Ok(args.refuse_early(refusal, stdout, stderr));
+            }
+        }
+        Command::Test(args) => {
+            if let Err(refusal) = refuse_wsl_from(signs) {
+                if let Err(cli_err) = args.check_cli_only() {
+                    crate::test::write_cli_refusal(&cli_err, args.json, stderr);
+                    return Ok(REFUSAL_EXIT_CODE);
+                }
+                return Ok(crate::test::refused_before_start(
+                    args.json, stdout, stderr, &refusal,
+                ));
             }
         }
         Command::Check { json: false }
@@ -1290,6 +1336,15 @@ fn dispatch_with_output(
         return match &cli.command {
             Command::Run { dry_run: true, .. } => Err(run::preview::refusal(refusal)),
             Command::Task(args) => Ok(args.refuse_early(refusal, stdout, stderr)),
+            Command::Test(args) => {
+                if let Err(cli_err) = args.check_cli_only() {
+                    crate::test::write_cli_refusal(&cli_err, args.json, stderr);
+                    return Ok(REFUSAL_EXIT_CODE);
+                }
+                Ok(crate::test::refused_before_start(
+                    args.json, stdout, stderr, &refusal,
+                ))
+            }
             Command::Prune { json, .. } => Ok(refuse_prune(refusal, *json, stderr)),
             Command::Check { json: true }
             | Command::Prove { json: true, .. }
@@ -1314,6 +1369,8 @@ fn dispatch_with_output(
     if let Some(place) = cli.command.place() {
         printed::set_project(place.project.as_deref());
     } else if let Command::Task(args) = &cli.command {
+        printed::set_project(args.project.as_deref());
+    } else if let Command::Test(args) = &cli.command {
         printed::set_project(args.project.as_deref());
     } else if let Command::Run { project, .. }
     | Command::Approve { project, .. }
@@ -1417,6 +1474,7 @@ fn dispatch_with_output(
             Ok(outcome_exit_code(outcome, stderr))
         }
         Command::Task(args) => crate::task::run_task_command(paths, *args, stdout, stderr),
+        Command::Test(args) => crate::test::run_test_command(paths, *args, stdout, stderr),
         Command::Approve { project, action } => {
             crate::project_settings::run_approve(paths, project.as_deref(), action.action())
         }
@@ -2782,6 +2840,12 @@ mod tests {
         ] {
             assert!(parse_args(words).is_err(), "{words:?}");
         }
+        let (code, out, err) = said(&["prune", "--dry-run", "--yes", "abc"]);
+        assert_eq!((code, &*out), (crate::prune::USAGE_EXIT_CODE, ""), "{err}");
+        assert!(
+            err.contains("--dry-run and --yes do not go together") && !err.contains("Usage:"),
+            "{err}"
+        );
         let (code, out, err) = said(&["prune", "--dry-run", "--yes"]);
         assert_eq!((code, &*out), (crate::prune::USAGE_EXIT_CODE, ""), "{err}");
         assert!(
@@ -2804,7 +2868,7 @@ mod tests {
     }
 
     #[test]
-    fn the_version_names_the_commit_when_the_build_knows_it() {
+    fn the_version_names_the_source_when_the_build_knows_it() {
         let number = env!("CARGO_PKG_VERSION");
         let suffix = if cfg!(feature = "model-trial") {
             ", trial build"
@@ -2813,15 +2877,15 @@ mod tests {
         };
         assert_eq!(
             version_of(None),
-            format!("{number} (commit unknown{suffix})")
+            format!("{number} (source unknown{suffix})")
         );
         assert_eq!(
             version_of(Some("")),
-            format!("{number} (commit unknown{suffix})")
+            format!("{number} (source unknown{suffix})")
         );
         assert_eq!(
             version_of(Some("0123456789ab, changed")),
-            format!("{number} (0123456789ab, changed{suffix})")
+            format!("{number} (source 0123456789ab, changed{suffix})")
         );
         assert_eq!(said(&["--version"]).1, format!("sandyard {}\n", version()));
     }

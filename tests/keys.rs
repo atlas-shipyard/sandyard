@@ -3156,6 +3156,286 @@ fn key_rm_checks_both_stores_deletes_completely_and_key_ls_shows_orphans() {
 }
 
 // ---------------------------------------------------------------------------
+// Read a marker afterwards through the slave, just as the next program would. Even
+// an unfinished last line would be joined to the marker. No shell sees any input.
+#[test]
+fn interactive_pty_keeps_the_whole_paste_at_the_key_prompt() {
+    let over = "Q".repeat(MAX_SECRET_BYTES + 1);
+    check_pty_pastes(
+        [
+            ("xQ9t\n", "mL7Z\nuP3k", "more than one line"),
+            ("xQ9t\n", "  \t", "more than one line"),
+            ("xQ9t\x03", "mL7Z\n", "cancelled"),
+            ("xQ9t\x1a", "mL7Z\n", "cancelled"),
+            (over.as_str(), "mL7Z\n", "exceeds"),
+            ("\x1b[200~xQ9t\n", "mL7Z\x1b[201~\n", "more than one line"),
+            ("\x1b[200~xQ9t", "\x1b[201~\n", "Stored key"),
+        ]
+        .map(|(first, rest, reason)| (first, PasteEnd::Type(rest), reason)),
+    );
+}
+
+enum PasteEnd<'a> {
+    Type(&'a str),
+    Wrapped(&'a str),
+    Signal(libc::c_int),
+    Close,
+}
+
+const OPEN_PASTE: &str = "\x1b[200~xQ9t";
+const CANCELLED: &str = "Key input cancelled. Nothing was stored.";
+
+#[test]
+fn interactive_pty_wrapper_does_not_receive_ctrl_z() {
+    check_pty_pastes([("xQ9t\x1a", PasteEnd::Wrapped("mL7Z\n"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_wrapper_does_not_receive_ctrl_backslash() {
+    check_pty_pastes([("xQ9t\x1c", PasteEnd::Wrapped("mL7Z\n"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_wrapper_does_not_receive_ctrl_c() {
+    check_pty_pastes([("xQ9t\x03", PasteEnd::Wrapped("mL7Z\n"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_lone_escape() {
+    check_pty_pastes([("xQ9t\x1b", PasteEnd::Type(""), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_escape_before_closing_marker() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Type("\x1b\x1b[201~"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_unfinished_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Type(""), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_ctrl_c_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Type("\x03mL7Z"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_ctrl_z_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Type("\x1amL7Z"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_ctrl_backslash_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Type("\x1cmL7Z"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_sigint_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Signal(libc::SIGINT), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_sigterm_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Signal(libc::SIGTERM), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_sighup_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Signal(libc::SIGHUP), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_sigquit_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Signal(libc::SIGQUIT), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_sigtstp_during_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Signal(libc::SIGTSTP), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_ctrl_d_inside_paste() {
+    check_pty_pastes([(OPEN_PASTE, PasteEnd::Type("\x04\x1b[201~"), CANCELLED)]);
+}
+
+#[test]
+fn interactive_pty_aborts_on_window_close_without_sighup() {
+    check_pty_pastes([("xQ9t", PasteEnd::Close, CANCELLED)]);
+}
+
+fn check_pty_pastes<'a>(cases: impl IntoIterator<Item = (&'a str, PasteEnd<'a>, &'a str)>) {
+    let tmp = target_tempdir();
+    let proj_dir = tmp.path().join("project");
+    init_git_project(&proj_dir);
+    let base = tmp.path().join("store");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let settings = |slave: &File| {
+        // SAFETY: the slave is open and the termios output is writable.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &raw mut t), 0);
+            (t.c_lflag, t.c_iflag, t.c_cc)
+        }
+    };
+    for (first, rest, reason) in cases {
+        let (mut master, display) = open_pty_pair();
+        // A separate display survives closing the input window, so we can
+        // still check the refusal and bracketed-paste reset on that path.
+        let (input, mut slave) = if matches!(rest, PasteEnd::Close) {
+            open_pty_pair()
+        } else {
+            (master.try_clone().unwrap(), display.try_clone().unwrap())
+        };
+        let mut window = Some(input);
+        let orig = settings(&slave);
+        let mut cmd = cli_command(
+            &base,
+            &[
+                "key",
+                "add",
+                "paste",
+                "--project",
+                proj_dir.to_str().unwrap(),
+                "--host",
+                "api.example.com",
+                "--header",
+                "x-api-key",
+                "--path",
+                "/v1/",
+            ],
+            &[],
+            None,
+        );
+        if matches!(rest, PasteEnd::Wrapped(_)) {
+            // Put the wrapper and key prompt in the same foreground group.
+            // Trap the signals so a regression is observable without stopping
+            // the wrapper or handing its terminal to an interactive shell.
+            let script = r#"
+                trap 'echo wrapper-got-TSTP' TSTP
+                trap 'echo wrapper-got-QUIT' QUIT
+                trap 'echo wrapper-got-INT' INT
+                "$@"
+                status=$?
+                echo wrapper-finished
+                exit "$status"
+            "#;
+            let mut wrapper = Command::new("/usr/bin/setsid");
+            wrapper
+                .env_clear()
+                .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+                .args(["--ctty", "/bin/sh", "-c", script, "wrapper"])
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
+            cmd = wrapper;
+        }
+        let mut child = cmd
+            .stdin(slave.try_clone().unwrap())
+            .stdout(Stdio::piped())
+            .stderr(display)
+            .spawn()
+            .unwrap();
+        // SAFETY: master is an open PTY. Only reads and writes of this test use it.
+        unsafe {
+            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+            assert_eq!(
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK),
+                0
+            );
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut screen = Vec::new();
+        let mut left = first.as_bytes();
+        let mut sent = false;
+        let mut next = None;
+        let mut prompt_flags = 0;
+        loop {
+            let mut buf = [0; 512];
+            while let Ok(n @ 1..) = master.read(&mut buf) {
+                screen.extend_from_slice(&buf[..n]);
+            }
+            if !sent && String::from_utf8_lossy(&screen).contains("Enter key value:") {
+                prompt_flags = settings(&slave).0;
+                assert_eq!(prompt_flags & libc::ECHO, 0);
+                if let Ok(n) = window.as_mut().unwrap().write(left) {
+                    left = &left[n..];
+                }
+                if left.is_empty() {
+                    sent = true;
+                    next = Some(
+                        Instant::now()
+                            + if first.starts_with('\x1b') && reason != CANCELLED {
+                                Duration::from_millis(1200)
+                            } else {
+                                Duration::from_millis(150)
+                            },
+                    );
+                }
+            }
+            if next.is_some_and(|when| Instant::now() >= when) {
+                match rest {
+                    PasteEnd::Type(bytes) | PasteEnd::Wrapped(bytes) => {
+                        master.write_all(bytes.as_bytes()).unwrap()
+                    }
+                    PasteEnd::Signal(sig) => {
+                        // SAFETY: the PID belongs to our unreaped child.
+                        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
+                    }
+                    PasteEnd::Close => drop(window.take()),
+                }
+                next = None;
+            }
+            if sent && next.is_none() && child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() > end {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("key prompt timed out");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = child.wait_with_output().unwrap();
+        let mut buf = [0; 512];
+        while let Ok(n @ 1..) = master.read(&mut buf) {
+            screen.extend_from_slice(&buf[..n]);
+        }
+        screen.extend_from_slice(&output.stdout);
+        let text = String::from_utf8_lossy(&screen);
+        if !matches!(rest, PasteEnd::Close) {
+            assert_eq!(settings(&slave), orig);
+            master.write_all(b"next\n").unwrap();
+            let n = slave.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"next\n", "input left for next reader");
+        }
+        assert!(text.contains(reason), "{text}");
+        assert!(text.contains("\x1b[?2004h") && text.contains("\x1b[?2004l"));
+        if matches!(rest, PasteEnd::Wrapped(_)) {
+            assert!(text.contains("wrapper-finished"), "{text}");
+            assert!(!text.contains("wrapper-got-"), "{text}");
+        }
+        assert_eq!(prompt_flags & libc::ISIG, 0);
+        for part in ["xQ9t", "mL7Z", "uP3k", "QQQQ"] {
+            assert!(!text.contains(part));
+        }
+        if reason == "Stored key" {
+            assert!(output.status.success());
+            assert!(load_stored_key(&paths, "paste").is_ok());
+        } else {
+            assert_eq!(output.status.code(), Some(REFUSAL_EXIT_CODE));
+            assert!(load_stored_key(&paths, "paste").is_err());
+            assert!(
+                !secrets_dir_path(&paths)
+                    .unwrap()
+                    .join("api-key.paste")
+                    .exists()
+            );
+        }
+    }
+}
+
 // 7. Interactive PTY: no-echo, > 4,095 bytes whole, > 64 KiB refused (M12),
 //    and Ctrl-C restores ECHO
 // ---------------------------------------------------------------------------
@@ -6696,28 +6976,168 @@ fn key_ls_puts_removal_first_for_an_unassigned_key_with_an_empty_file() {
 }
 
 #[test]
-fn key_ls_treats_an_empty_secret_as_missing_in_text_and_json() {
+fn key_ls_reports_a_missing_header_or_payload_and_an_oversized_raw_key() {
     let lab = KeyLab::new();
     lab.start("scoped");
     let file = secrets_dir_path(&lab.paths()).unwrap().join("api-key.k");
-    for (state, projects) in [("ready", "AB"), ("missing-secret", "")] {
-        if state == "missing-secret" {
-            fs::write(&file, b"").unwrap();
+    let enc_header = b"sandyard-secret-v1:systemd-creds\n";
+    let raw_header = b"sandyard-secret-v1:raw\n";
+    let raw_max = [raw_header.as_slice(), &vec![b'a'; MAX_SECRET_BYTES]].concat();
+    let raw_over = [raw_header.as_slice(), &vec![b'a'; MAX_SECRET_BYTES + 1]].concat();
+    for (label, bytes, state, projects) in [
+        ("valid", None, "ready", Some("AB")),
+        ("raw-at-max", Some(raw_max.as_slice()), "ready", None),
+        ("empty", Some(&b""[..]), "missing-secret", Some("")),
+        (
+            "mid-header",
+            Some(&b"sandyard-secret"[..]),
+            "missing-secret",
+            Some(""),
+        ),
+        (
+            "raw-header-only",
+            Some(raw_header.as_slice()),
+            "missing-secret",
+            Some(""),
+        ),
+        (
+            "raw-over-max",
+            Some(raw_over.as_slice()),
+            "missing-secret",
+            Some(""),
+        ),
+        (
+            "encrypted-header-only",
+            Some(enc_header.as_slice()),
+            "missing-secret",
+            Some(""),
+        ),
+        (
+            "non-header",
+            Some(&b"not-a-sandyard-secret"[..]),
+            "missing-secret",
+            Some(""),
+        ),
+    ] {
+        if let Some(bytes) = bytes {
+            fs::write(&file, bytes).unwrap();
         }
-        assert_eq!(lab.usable(state), projects);
+        if let Some(expected) = projects {
+            assert_eq!(lab.usable(label), expected, "{label}");
+        } else {
+            let loaded = read_scoped_with_creds_bin(
+                &lab.paths(),
+                SecretScope::ApiKey,
+                "k",
+                Path::new("/nonexistent/systemd-creds"),
+            )
+            .unwrap();
+            assert_eq!(loaded.as_bytes().len(), MAX_SECRET_BYTES);
+        }
         let (json, _) = lab.run(&["ls", "--json"], "", None);
-        assert!(json.status.success(), "{}", said(&json));
+        assert!(json.status.success(), "{label}: {}", said(&json));
         let wire: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-        assert_eq!(wire["data"]["keys"][0]["state"], state);
+        assert_eq!(wire["data"]["keys"][0]["state"], state, "{label}");
         let (plain, _) = lab.run(&["ls"], "", None);
-        assert!(plain.status.success(), "{}", said(&plain));
+        assert!(plain.status.success(), "{label}: {}", said(&plain));
         let text = String::from_utf8(plain.stdout).unwrap();
         assert_eq!(
             text.contains("(missing secret)"),
             state == "missing-secret",
-            "{text}"
+            "{label}: {text}"
         );
     }
+
+    // An unassigned legacy key with a cut-off file also puts removal first.
+    let legacy = KeyLab::new();
+    legacy.start("old");
+    fs::write(
+        secrets_dir_path(&legacy.paths()).unwrap().join("api-key.k"),
+        b"sandyard-secret-v1:raw\n",
+    )
+    .unwrap();
+    let (json, _) = legacy.run(&["ls", "--json"], "", None);
+    assert!(json.status.success(), "{}", said(&json));
+    let wire: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(wire["data"]["keys"][0]["state"], "missing-secret");
+    assert_eq!(wire["data"]["keys"][0]["unassigned"], true);
+    let (plain, _) = legacy.run(&["ls"], "", None);
+    assert!(plain.status.success(), "{}", said(&plain));
+    let text = String::from_utf8(plain.stdout).unwrap();
+    let commands: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("  sandyard key "))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            "rm k",
+            "add k --project FOLDER --host HOST --header HEADER --path PREFIX --port PORT --method METHOD"
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn key_ls_reports_encrypted_file_presence_without_promising_decryption() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("owner");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let repo = tmp.path().join("repo");
+    let _ = init_git_project(&repo);
+    let creds = tmp.path().join("mock-systemd-creds");
+    fs::write(&creds, MOCK_CREDS).unwrap();
+    fs::set_permissions(&creds, Permissions::from_mode(0o700)).unwrap();
+    run_key_add_scoped_with(
+        &paths,
+        &sample_binding("enc"),
+        &[repo],
+        false,
+        &mut &b"planted-enc-secret\n"[..],
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&creds),
+        None,
+    )
+    .unwrap();
+    let file = secrets_dir_path(&paths).unwrap().join("api-key.enc");
+    let full = fs::read(&file).unwrap();
+    let header = b"sandyard-secret-v1:systemd-creds\n";
+    assert!(full.starts_with(header));
+    let read = || read_scoped_with_creds_bin(&paths, SecretScope::ApiKey, "enc", &creds);
+    let listed = |want: &str| {
+        let out = run_cli_with_stdin(&base, &["key", "ls", "--json"], b"");
+        assert!(out.status.success(), "{}", said(&out));
+        let wire: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(wire["data"]["keys"][0]["state"], want, "{wire}");
+        assert_eq!(wire["data"]["secret_values_checked"], false, "{wire}");
+        let plain = run_cli_with_stdin(&base, &["key", "ls"], b"");
+        assert!(plain.status.success(), "{}", said(&plain));
+        let text = String::from_utf8(plain.stdout).unwrap();
+        assert_eq!(
+            text.contains("(missing secret)"),
+            want == "missing-secret",
+            "{text}"
+        );
+        assert!(text.contains("Key values have not been checked."), "{text}");
+    };
+    assert_eq!(read().unwrap().as_bytes(), b"planted-enc-secret");
+    listed("ready");
+    fs::write(&file, header).unwrap();
+    listed("missing-secret");
+    // These all have a payload. Only the reader can check that the value decrypts.
+    for len in [1, 47, 48, full.len() - header.len() - 1] {
+        fs::write(&file, &full[..header.len() + len]).unwrap();
+        listed("ready");
+        let err = read().expect_err("the cut-off key must be refused");
+        assert_eq!(err.kind, RefusalKind::MissingProtection, "{err:?}");
+    }
+    let file = File::options().write(true).open(file).unwrap();
+    file.set_len(192 * 1024).unwrap();
+    listed("ready");
+    file.set_len(192 * 1024 + 1).unwrap();
+    listed("missing-secret");
 }
 
 /// The hint after a failed `key revoke` names the project as `grant` does, by the folder in the
@@ -7656,4 +8076,73 @@ fn a_grant_from_a_linked_worktree_is_revoked_by_its_path_after_it_is_gone() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn failed_revoke_omits_repeat_when_another_granted_repo_occupies_the_revoked_folder() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = tmp.path().join("store");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let no_creds = tmp.path().join("no-systemd-creds");
+
+    let dir_a = tmp.path().join("repo-a");
+    let wt_a = tmp.path().join("wt-a");
+    let dir_b = tmp.path().join("repo-b");
+    let _repo_a = init_git_project(&dir_a);
+    let repo_b = init_git_project(&dir_b);
+    let status = test_git::git_command(&dir_a)
+        .args(["worktree", "add", "-b", "wt"])
+        .arg(&wt_a)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Grant key `moved` via repo A's linked worktree (recording `dir_a` as main folder and `wt_a`
+    // in `worktrees`) and via repo B.
+    let binding = sample_binding("moved");
+    run_key_add_scoped_with(
+        &paths,
+        &binding,
+        &[wt_a.clone(), dir_b.clone()],
+        false,
+        &mut Cursor::new(b"secret-moved\n".to_vec()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&no_creds),
+        None,
+    )
+    .unwrap();
+
+    // Remove repo A and its worktree, then place a linked worktree of granted repo B at `dir_a`.
+    fs::remove_dir_all(&wt_a).unwrap();
+    fs::remove_dir_all(&dir_a).unwrap();
+    let status = test_git::git_command(&dir_b)
+        .args(["worktree", "add", "-b", "b-at-a"])
+        .arg(&dir_a)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Revoking repo A by its gone worktree path `wt_a` sets the hint folder to A's recorded main
+    // folder `dir_a`. Repo B (whose recorded path is `dir_b`) now lives at `dir_a`, so repeating
+    // `key revoke --project dir_a` would revoke repo B's grant.
+    let err = run_key_grant_change_with(
+        &paths,
+        "moved",
+        Some(&wt_a),
+        GrantChange::Revoke,
+        &mut Vec::new(),
+        Some(KeyFault::AfterScopedPublish),
+    )
+    .unwrap_err();
+    assert!(err.message.contains("already in effect"), "{err}");
+    let hint = err.hint.unwrap();
+    assert!(
+        hint.contains("sandyard key ls") && !hint.contains("sandyard key revoke"),
+        "{hint}"
+    );
+    let left = load_stored_key(&paths, "moved").unwrap().projects.unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].is_project(&repo_b));
 }

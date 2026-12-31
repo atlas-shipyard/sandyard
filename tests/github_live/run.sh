@@ -44,7 +44,13 @@ check() { # check NAME COMMAND...
         fails=$((fails + 1))
     fi
 }
-ref() { gh api "repos/$repo/git/ref/heads/$1" --jq .object.sha; }
+# The commit of a branch. Nothing and exit code 1 when GitHub gave no commit, so a comparison needs `-n` too.
+ref() {
+    local sha
+    sha=$(gh api "repos/$repo/git/ref/heads/$1" --jq .object.sha) && [[ $sha =~ ^[0-9a-f]{40}$ ]] && echo "$sha"
+}
+# For what must not be there: `check NAME none COMMAND...` passes only when the command ran and found nothing.
+. "$root/tests/ci/none.sh"
 refs() { gh api "repos/$repo/git/matching-refs/$1" --jq '.[] | "\(.object.sha) \(.ref)"'; }
 waits() { # waits FILE WORDS SECONDS
     for _ in $(seq "$3"); do
@@ -65,7 +71,7 @@ push_on() {
 token_forms='(gh[pousr]_|github_pat_)[A-Za-z0-9_.-]{20,}'
 limits=(--memory 1G --max-processes 100)
 
-main_at_start=$(ref main)
+main_at_start=$(ref main) || { echo "GitHub does not say where main is." >&2; exit 2; }
 echo "main at the start: $main_at_start"
 
 start_hour() {
@@ -94,9 +100,9 @@ end_hour() {
 
 part_yard() {
     say "1-4, 9. fetch, pushes, refusals, pull requests, the search for tokens"
-    local y="live-$stamp" marker out="$logs/yard.log" tags
+    local y="live-$stamp" marker out="$logs/yard.log" tags tags_after
     marker="ghs_$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 36)"
-    tags=$(refs tags)
+    tags=$(refs tags) || tags="not read"
     # Sandyard refuses a value of this form for `-e`, so the marker is set inside the yard.
     sy run --yard "$y" "${limits[@]}" --time-limit 10m -e YARD_NAME="$y" \
         -- bash -c 'export LIVE_MARKER=$4 ROUTE=http://git.sandyard.internal/$3.git; bash -c "$1" work "$3"; echo "== 4. the search for tokens"; python3 -I -c "$2"' \
@@ -106,10 +112,11 @@ part_yard() {
     check "1. the forced push is on GitHub" test -n "$last" -a "$(ref "agent/$y/work")" = "$last"
     check "2. refs seen from the yard unchanged" grep -qx "REFS UNCHANGED" "$out"
     check "2. main unchanged on GitHub" test "$(ref main)" = "$main_at_start"
-    check "2. no new tag on GitHub" test "$(refs tags)" = "$tags"
-    check "2. no branch of another yard" test -z "$(refs heads/agent/another-yard/)"
+    tags_after=$(refs tags) || tags_after="not read again"
+    check "2. no new tag on GitHub" test "$tags_after" = "$tags"
+    check "2. no branch of another yard" none refs heads/agent/another-yard/
     check "4. the search for tokens" grep -qx "SCAN OK" "$out"
-    check "9. no workflow branch on GitHub" test -z "$(refs "heads/agent/$y/workflow")"
+    check "9. no workflow branch on GitHub" none refs "heads/agent/$y/workflow"
     pr_head="agent/$y/work"
     gh pr list -R "$repo" --head "$pr_head" --json number,headRefName,baseRefName,author,state |
         tee "$logs/pr.json"
@@ -121,10 +128,12 @@ part_yard() {
     file_marker=$(sed -n 's/^file marker: //p' "$out")
     check "5. the log names the pushes" grep -q "agent/$y/work" "$logs/yard.sandyard.log"
     check "5. the record of nono was checked" grep -q "record of nono: intact" "$logs/yard.sandyard.log"
-    check "5. no file content in the log" bash -c '! grep -qF -- "$1" "$2"' _ "${file_marker:?}" "$logs/yard.sandyard.log"
-    check "5. no token form in the log" bash -c '! grep -qE -- "$1" "$2"' _ "$token_forms" "$logs/yard.sandyard.log"
-    check "4. no token form in what the run printed, but the marker" \
-        bash -c '! grep -vF -- "$2" "$3" | grep -qE -- "$1"' _ "$token_forms" "$marker" "$out"
+    check "5. no file content in the log" none grep -F -- "${file_marker:?}" "$logs/yard.sandyard.log"
+    check "5. no token form in the log" none grep -E -- "$token_forms" "$logs/yard.sandyard.log"
+    local rest
+    rest=$(grep -vF -- "$marker" "$out") || rest=
+    check "4. what the run printed was read" test -n "$rest"
+    check "4. no token form in what the run printed, but the marker" none grep -E -- "$token_forms" <<<"$rest"
     sy delete --yard "$y" --force
 }
 
@@ -140,7 +149,7 @@ part_offon() {
         waits "$out" "waiting for on" 90
         local while_off
         while_off=$(ref "agent/$y/work")
-        check "7. the refused push did not arrive" test "$while_off" = "$(sed -n 's/^push 1 exit=0 commit=//p' "$out")"
+        check "7. the refused push did not arrive" test -n "$while_off" -a "$while_off" = "$(sed -n 's/^push 1 exit=0 commit=//p' "$out")"
         push_on
         touch "$data/sandyard/yards/$y/home/switched-on"
     fi
@@ -157,7 +166,8 @@ part_offon() {
     sy run --yard "$y" "${limits[@]}" --time-limit 10m -e YARD_NAME="$y" \
         -- bash -c "$(cat "$here/yard/off-on.sh")" off-on "$repo" second >"$out2" 2>&1
     cat "$out2"
-    check "7. a new start pushes again" test "$(ref "agent/$y/work")" = "$(sed -n 's/^push 4 exit=0 commit=//p' "$out2")"
+    push1=$(sed -n 's/^push 4 exit=0 commit=//p' "$out2")
+    check "7. a new start pushes again" test -n "$push1" -a "$(ref "agent/$y/work")" = "$push1"
     sy log --yard "$y" | tee "$logs/offon.sandyard.log"
     sy delete --yard "$y" --force
 }
@@ -173,7 +183,8 @@ part_warning() {
         return
     fi
     push_on >"$out"
-    check "12. no warning without the workflow" bash -c '! grep -q "warning: workflow" "$1"' _ "$out"
+    check "12. push on works without the workflow" grep -q "^Pushing on:" "$out"
+    check "12. no warning without the workflow" none grep "warning: workflow" "$out"
     body=$(base64 -w0 "$made")
     gh api -X PUT "repos/$repo/contents/$workflow" -f message="Live test: a workflow that does nothing" \
         -f content="$body" -f branch=main --jq .commit.sha
@@ -186,9 +197,9 @@ part_warning() {
     rmdir "$project/.github/workflows" "$project/.github" 2>/dev/null
     gh api -X DELETE "repos/$repo/contents/$workflow" -f message="Live test: the workflow goes away" \
         -f sha="$(gh api "repos/$repo/contents/$workflow" --jq .sha)" -f branch=main --jq .commit.sha
-    check "12. the workflow is gone" bash -c '! gh api "repos/$1/contents/$2" >/dev/null 2>&1' _ "$repo" "$workflow"
+    check "12. the workflow is gone" bash -c 'gh api "repos/$1/contents/$2" 2>&1 >/dev/null | grep -qF "(HTTP 404)"' _ "$repo" "$workflow"
     # `main` has moved, by the admin's own two commits.
-    main_at_start=$(ref main)
+    main_at_start=$(ref main) || main_at_start="not read"
     echo "main after the workflow came and went: $main_at_start"
     gh api "repos/$repo/actions/runs" --jq '.workflow_runs[] | "\(.name) \(.head_branch) \(.status) \(.conclusion)"'
 }
@@ -230,8 +241,9 @@ part_rules() {
             check "11. $case: push on works" grep -q "^Pushing on:" "$logs/rules.$case.on"
             check "11. $case: a yard starts" test "$started" = 0
         else
-            check "11. $case: push on refuses" bash -c '! grep -q "^Pushing on:" "$1"' _ "$logs/rules.$case.on"
-            check "11. $case: a yard does not start" bash -c 'test "$1" != 0 && ! grep -q "Yard ready" "$2"' _ "$started" "$logs/rules.$case.start"
+            check "11. $case: push on refuses" none grep "^Pushing on:" "$logs/rules.$case.on"
+            check "11. $case: a yard does not start" test "$started" != 0
+            check "11. $case: no yard was ready" none grep "Yard ready" "$logs/rules.$case.start"
         fi
         sy delete --yard "rule-$stamp-$case" --force >/dev/null 2>&1
         restore
@@ -246,7 +258,7 @@ part_rules() {
 part_direct() {
     say "8-10. straight to GitHub with the two tokens"
     local before
-    before=$(ref main)
+    before=$(ref main) || before="not read"
     (. "$envfile" && cd "$project" &&
         SANDYARD_GITHUB_LIVE_REPO=$repo "$program" direct "${pr_head:-${PR_HEAD:?name the branch of the open pull request}}") |
         tee "$logs/direct.log"
@@ -294,12 +306,14 @@ part_commands() {
         shows ls --json
         reach
         shows allow api.github.com --yard "$y"
-        local opened
+        local opened closed
         opened=$(reach)
         check "$which: allow reaches the running yard" test "$opened" = "reach: 200 200"
         shows deny api.github.com --yard "$y"
-        # Only a yard that was opened shows that `deny` closes it.
-        check "$which: deny reaches the running yard" test "$opened" = "reach: 200 200" -a "$(reach)" != "reach: 200 200"
+        # Only a yard that was opened shows that `deny` closes it, and only an answer shows that it is closed.
+        closed=$(reach)
+        check "$which: deny reaches the running yard" \
+            test "$opened" = "reach: 200 200" -a -n "$closed" -a "$closed" != "reach: 200 200"
         echo "\$ sandyard log --follow (6 seconds)"
         (. "$envfile" && cd "$dir" && exec timeout 6 sandyard log --follow --yard "$y") >"$said" 2>&1
         head -20 "$said"

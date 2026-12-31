@@ -1,0 +1,3 @@
+# Last release with the full round of checks: <version> <x86_64-archive-sha256> <published-commit>.
+# Fast releases run only from the public repository after that full release is published there.
+0.6.0 40e7f5f7ecc8114abc73498ba11a786569d14d92e995f972ba66a6ca29716703 78985c089037474e6f5a6d6c813c521536c7e555

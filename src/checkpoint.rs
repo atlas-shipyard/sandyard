@@ -84,10 +84,13 @@ const LOOK_TIME: Duration = Duration::from_secs(3 * 60);
 /// The beginning of the name of an old copy that is being deleted.
 const GOING: &str = ".gone-";
 
-#[derive(Clone, Copy)]
-enum Action {
+/// What a duplicate is made for.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Action {
     Checkpoint,
     Undo,
+    /// A test of the last commit, see [`crate::test::copy`]. It is thrown away.
+    Test,
 }
 
 /// Stored beside `checkpoints/ID/` as `checkpoints/ID.json` (`0600`), so `checkpoints/ID/` holds
@@ -379,9 +382,9 @@ pub(crate) struct Saved {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DiskUsage {
-    bytes: u64,
-    entries: u64,
+pub(crate) struct DiskUsage {
+    pub(crate) bytes: u64,
+    pub(crate) entries: u64,
 }
 
 /// Saves the copy of the stopped yard of this place.
@@ -810,6 +813,8 @@ pub(crate) fn restored_note(mut saved: CopyMetadata, mut current: CopyMetadata) 
     saved.landing_started = current.landing_started;
     saved.landing_unsure = current.landing_unsure;
     saved.last_run = current.last_run;
+    // Also when there is none. The one of the checkpoint would say that an older landing was the last.
+    saved.last_landing = current.last_landing;
     // What has landed since then can be nowhere else one day, although this copy does not have it.
     // Nothing is between two same ends, so such a note does not hide the one of the checkpoint.
     let (landing, none) = match current.landed {
@@ -1058,7 +1063,7 @@ fn copy_dir_name(layout: &YardLayout) -> SandyardResult<&str> {
         .ok_or_else(|| refuse("Invalid copy name."))
 }
 
-fn inspect_copy_for_checkpoint(
+pub(crate) fn inspect_copy_for_checkpoint(
     layout: &YardLayout,
     project: &ProjectIdentity,
 ) -> SandyardResult<(CheckedDir, CopyMetadata)> {
@@ -2014,7 +2019,7 @@ fn name_kept_within(
 // Offline duplication and disk reserve
 // ---------------------------------------------------------------------------
 
-fn load_disk_reserve(paths: &SandyardPaths, layout: &YardLayout) -> SandyardResult<u64> {
+pub(crate) fn load_disk_reserve(paths: &SandyardPaths, layout: &YardLayout) -> SandyardResult<u64> {
     let rules = rules::load_rules_of_the_files(paths, Some(&layout.yard_rules_file))?;
     Ok(rules.disk_reserve_bytes)
 }
@@ -2025,7 +2030,7 @@ fn load_disk_reserve(paths: &SandyardPaths, layout: &YardLayout) -> SandyardResu
 /// Holds at most one open descriptor per active ancestor level (bounded by [`MAX_WALK_DEPTH`])
 /// rather than one per sibling directory, so wide trees such as `node_modules/` with thousands of
 /// subdirectories never exhaust open file descriptors.
-fn walk_usage(root: &CheckedDir) -> SandyardResult<DiskUsage> {
+pub(crate) fn walk_usage(root: &CheckedDir) -> SandyardResult<DiskUsage> {
     walk_usage_within(root, u64::MAX, None).map(|(usage, _)| usage)
 }
 
@@ -2134,7 +2139,7 @@ fn unreadable_tree(root: &Path, err: io::Error) -> Refusal {
     ))
 }
 
-fn check_space_for_duplicate(
+pub(crate) fn check_space_for_duplicate(
     yard_dir: &Path,
     reserve_bytes: u64,
     usage: DiskUsage,
@@ -2213,10 +2218,25 @@ fn space_for_duplicate(
                  of {reserve} (the yard disk has {available}).",
                 usage.entries
             ),
+            Action::Test => {
+                let missing = if short_entries {
+                    format!("{} free entries", required_entries - free)
+                } else {
+                    let bytes = required_bytes - avail_bytes;
+                    format!("{} MiB", bytes.div_ceil(1 << 20))
+                };
+                format!(
+                    "A test needs up to {needed_mib} MiB and {} entries for a second copy of the \
+                     agent's folder and of its package folders. With the disk reserve of {reserve}, \
+                     {missing} are missing on the yard disk.",
+                    usage.entries
+                )
+            }
         };
         let unchanged = match action {
             Action::Checkpoint => "Nothing was changed.",
             Action::Undo => "The agent's copy is as it was.",
+            Action::Test => NOT_TESTED,
         };
         return Err(Refusal::new(RefusalKind::DiskReserveLow, message)
             .with_hint(format!("{hint}\n{unchanged}")));
@@ -2247,13 +2267,15 @@ fn warn_about_old_lock(source: &CheckedDir, branch: &str) {
     }
 }
 
+const NOT_TESTED: &str = "No test has started, and the agent's copy is as it was.";
+
 /// Only this exact line is forwarded from the offline service. The lock name comes from the copy.
 pub(crate) const LOCK_KEPT: &str = "Sandyard could not remove an import lock from the duplicate. \
     If sync stays busy after undo, ask the agent to check for a stale Git lock. Move it aside only \
     when no Git command is using it.";
 
 #[allow(clippy::too_many_arguments)]
-fn duplicate_with_reserve(
+pub(crate) fn duplicate_with_reserve(
     source: CheckedDir,
     dest: CheckedDir,
     source_path: &Path,
@@ -2273,7 +2295,11 @@ fn duplicate_with_reserve(
     // Only the idle source still has the file numbers in the import journal. A kept copy
     // reached its checkpoint by rename, so this works on the way back from it too.
     let original = File::from(source.as_fd().try_clone_to_owned().map_err(error)?);
-    let locks = crate::starter::import_locks(&original);
+    // The Git folder of a test keeps none of these files.
+    let locks = match action {
+        Action::Test => vec![],
+        _ => crate::starter::import_locks(&original),
+    };
     // Open from the beginning, because `syncfs` reports only the write errors since then.
     let written = File::open(pinned(&dest.as_fd())).map_err(error)?;
     let trouble: Arc<Mutex<Option<Refusal>>> = Arc::new(Mutex::new(None));
@@ -2317,6 +2343,7 @@ fn duplicate_with_reserve(
         let what = match action {
             Action::Checkpoint => "The agent's copy could not be duplicated into a checkpoint.",
             Action::Undo => "The checkpoint could not be duplicated into a fresh copy.",
+            Action::Test => "A folder of the yard could not be duplicated for the test.",
         };
         let detail = escape_untrusted(output.stderr.trim_ascii(), 1000);
         let message = if detail.is_empty() {
@@ -2354,6 +2381,10 @@ fn duplicate_with_reserve(
     if kept_lock {
         let _ = writeln!(io::stderr(), "{LOCK_KEPT}");
     }
+    // Nobody needs a duplicate for a test after a power loss.
+    if action == Action::Test {
+        return Ok(());
+    }
     // A checkpoint gets its name after this, and `undo` deletes the old copy. So the files must be
     // on the disk, and not only their names. The offline yard has ended by now. This is one call for
     // the whole filesystem, so it also waits for what other programs write. One for each file would
@@ -2365,10 +2396,11 @@ fn duplicate_with_reserve(
     Ok(())
 }
 
-fn with_unchanged_hint(mut refusal: Refusal, action: Action) -> Refusal {
+pub(crate) fn with_unchanged_hint(mut refusal: Refusal, action: Action) -> Refusal {
     let more = match action {
         Action::Checkpoint => "Nothing was saved, and the agent's copy is as it was.",
         Action::Undo => "The agent's copy is as it was.",
+        Action::Test => NOT_TESTED,
     };
     let prefix = refusal
         .hint
@@ -2556,6 +2588,35 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_test_without_room_hears_how_much_is_missing() {
+        let usage = DiskUsage {
+            bytes: 5 << 20,
+            entries: 7,
+        };
+        let check =
+            |bytes, free| space_for_duplicate(1 << 20, usage, Action::Test, bytes, 1 << 20, free);
+        check(6 << 20, FREE_ENTRIES + 7).unwrap();
+        for (bytes, free, missing) in [
+            (
+                3 << 20,
+                FREE_ENTRIES + 7,
+                "reserve of 1 MiB, 3 MiB are missing",
+            ),
+            (
+                6 << 20,
+                FREE_ENTRIES + 2,
+                "reserve of 4096 entries, 5 free entries are missing",
+            ),
+        ] {
+            let e = check(bytes, free).unwrap_err();
+            assert_eq!(e.kind, RefusalKind::DiskReserveLow);
+            assert!(e.message.contains("up to 5 MiB and 7 entries"), "{e}");
+            assert!(e.message.contains(missing), "{e}");
+            assert!(e.hint.unwrap().ends_with(NOT_TESTED));
+        }
+    }
+
     thread_local! {
         /// After so many changes [`finish_keeping`] ends. Without a number it goes to its end.
         pub(super) static CHANGES_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
@@ -2602,6 +2663,7 @@ pub(crate) mod tests {
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         }
     }
 

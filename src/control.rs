@@ -1856,7 +1856,26 @@ pub fn run_allow_command(
                 unlisted = Some(e.message);
                 Vec::new()
             });
-            now.stays_closed = with_yard_commands(&server, &still_closed);
+            let here = identify_project(Path::new(".")).ok();
+            now.stays_closed = still_closed
+                .iter()
+                .map(|yard| {
+                    let command = || allow_cmd_for_scope(DenialScope::Yard, &server, Some(yard));
+                    let root = crate::yards::recorded_root(paths, yard);
+                    let line = match root {
+                        Some(root)
+                            if here
+                                .as_ref()
+                                .and_then(|project| project.git_common_dir.parent())
+                                != Some(root.as_path()) =>
+                        {
+                            printed::in_project_path(&root, command)
+                        }
+                        _ => command(),
+                    };
+                    (yard.clone(), line)
+                })
+                .collect();
             // The name stays closed in a yard of its own accord, or in a project whose exclusion
             // stands or cannot be read, so the first line says what was written and not "Allowed".
             if !still_closed.is_empty()

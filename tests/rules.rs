@@ -3291,7 +3291,7 @@ fn allow_never_says_allowed_where_the_server_stays_closed() {
     // 2. A yard has an exclusion of its own beside the exclusion of the project. Taking
     //    the project's back opens the second yard only. The project had one yard when it excluded
     //    the server; the second yard came later, so it has no exclusion of its own.
-    let proj_own = tmp.path().join("proj-own");
+    let proj_own = tmp.path().join("proj own");
     make_fake_git_repo(&proj_own);
     let o1 = make_yard(&paths, &proj_own, "o1", None);
     for args in [
@@ -3364,7 +3364,11 @@ fn allow_never_says_allowed_where_the_server_stays_closed() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(
         out,
-        "wide.example:443 is on the global list from the next start.\nIt stays closed in yard o1, yard y1, yard y2 and yard z1: to open it there, run `sandyard allow --yard o1 wide.example`, `sandyard allow --yard y1 wide.example`, `sandyard allow --yard y2 wide.example` and `sandyard allow --yard z1 wide.example`.\n"
+        format!(
+            "wide.example:443 is on the global list from the next start.\nIt stays closed in yard o1, yard y1, yard y2 and yard z1: to open it there, run `sandyard allow --yard o1 wide.example --project '{}'`, `sandyard allow --yard y1 wide.example`, `sandyard allow --yard y2 wide.example` and `sandyard allow --yard z1 wide.example --project {}`.\n",
+            proj_own.display(),
+            proj_zero.display()
+        )
     );
     for (layout, open) in [
         (&o1, false),

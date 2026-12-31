@@ -419,25 +419,48 @@ fn with_both_folders<T>(
     if result.is_ok() {
         step_of(steps, steps.len());
     }
-    // Both in any case. The first one ends the yards.
-    let removed = [(folder, &base), (sockets, &runtime)].map(|(folder, at)| {
-        let removed = clear(&folder).and_then(|()| folder.remove());
-        removed.map_err(|e| (e, at))
-    });
-    let removed = removed.into_iter().collect::<Result<(), _>>();
-    let removed = removed.map_err(|(e, at)| {
-        let at = escape_untrusted(at.as_os_str().as_encoded_bytes(), 300);
-        let reason = format!(
-            "Not everything of this try could be removed from {at}. {}",
-            e.message
-        );
-        let hint = e
-            .hint
-            .unwrap_or("The next `sandyard prove` tries it again.".into());
-        Refusal::new(e.kind, reason).with_hint(hint)
-    });
+    let removed = finish_folders([(folder, &base), (sockets, &runtime)], clear);
+    // A prior refusal takes precedence, and after Ctrl-C the signal ends us
+    // before the caller can show any result. Say what stayed while we can.
+    if let Err(e) = &removed
+        && (result.is_err() || asked_to_end().is_err())
+    {
+        let _ = writeln!(io::stderr(), "sandyard: warning: {}", e.message);
+        if let Some(hint) = &e.hint {
+            let _ = writeln!(io::stderr(), "{hint}");
+        }
+    }
     let result = result?;
     removed.map(|()| result)
+}
+
+/// Try both even after an error. A problem with either can prevent the next try from starting.
+fn finish_folders(
+    folders: [(Folder, &Path); 2],
+    clear: impl Fn(&Folder) -> SandyardResult<()>,
+) -> SandyardResult<()> {
+    let removed = folders.map(|(folder, at)| {
+        let cleared = clear(&folder);
+        // A failed remove can already have taken away the marker.
+        let retry = cleared.is_err() && folder.can_retry();
+        let removed = cleared.and_then(|()| folder.remove());
+        removed.map_err(|e| (e, at, retry))
+    });
+    let retry = removed
+        .iter()
+        .all(|r| matches!(r, Ok(()) | Err((_, _, true))));
+    let Some((mut e, at, _)) = removed.into_iter().find_map(Result::err) else {
+        return Ok(());
+    };
+    let at = escape_untrusted(at.as_os_str().as_encoded_bytes(), 300);
+    e.message = format!(
+        "Not everything of this try could be removed from {at}. {}",
+        e.message
+    );
+    if retry {
+        e.message += " The next `sandyard prove` tries it again.";
+    }
+    Err(e)
 }
 
 /// A service of systemd that belongs to a yard of this folder.
@@ -540,7 +563,9 @@ fn end_services(systemctl: &str, base: &Path, runtime: &Path) -> SandyardResult<
     let by = Instant::now() + END_TIME;
     let mut told: Vec<String> = Vec::new();
     loop {
-        let mut found = services(systemctl, base, runtime)?;
+        // A standstill can use up the five seconds of a read-only question.
+        let ask = || services(systemctl, base, runtime);
+        let mut found = ask().or_else(|_| ask())?;
         // The rest of one that is not written here has nothing that could still work.
         found.retain(|service| service.runs || service.is_written);
         let Some(first) = found.first() else {
@@ -1595,6 +1620,55 @@ mod tests {
         let stop = |n| format!("--user --no-block stop sandyard-{}.service", number(n));
         let reset = format!("--user reset-failed sandyard-{}.service", number(4));
         assert_eq!(orders, [stop(1), stop(2), stop(3), reset.clone(), reset]);
+        dir.close().unwrap();
+    }
+
+    #[test]
+    fn only_recognizable_folders_get_the_retry_message() {
+        let (dir, home, session) = false_home();
+        let base = home.join(PLACE);
+        let runtime = session.join(SOCKETS);
+        let extra = runtime.join("unexpected");
+        for foreign in [false, true] {
+            let folder = Folder::open(&base, &NAMES).unwrap();
+            let sockets = Folder::open(&runtime, &SOCKET_NAMES).unwrap();
+            fs::write(base.join("out"), "left behind").unwrap();
+            if foreign {
+                fs::write(&extra, "keep").unwrap();
+            }
+            let busy = || Err(Refusal::new(RefusalKind::YardRunning, "Still running."));
+            let folders = [(folder, base.as_path()), (sockets, runtime.as_path())];
+            let e = finish_folders(folders, |f| f.clear(busy)).unwrap_err();
+            assert_eq!(e.kind, RefusalKind::YardRunning);
+            let retry = "The next `sandyard prove` tries it again.";
+            assert_eq!(e.message.contains(retry), !foreign, "{e}");
+            if foreign {
+                assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+                fs::remove_file(&extra).unwrap();
+            }
+            with_place_in(&home, &session, |_| Ok(())).unwrap();
+            assert!(!base.exists() && !runtime.exists());
+        }
+        dir.close().unwrap();
+    }
+
+    #[test]
+    fn cleanup_asks_again_after_a_timeout() {
+        let (dir, home, session) = false_home();
+        let tool = home.join("systemctl");
+        let attempts = home.join("attempts");
+        let script = "#!/usr/bin/sh\ncd \"${0%/*}\" || exit 1\n\
+                      echo \"$2\" >>attempts\n[ -e again ] && exit 0\n: >again\nexit 124\n";
+        write_program(&tool, script);
+        let end = || end_services(tool.to_str().unwrap(), &home, &session);
+        end().unwrap();
+        assert_eq!(fs::read_to_string(&attempts).unwrap(), "show\nshow\n");
+        write_program(&tool, "#!/usr/bin/sh\nexit 124\n");
+        let e = end().unwrap_err();
+        assert_eq!(
+            e.message,
+            "User systemd did not answer within five seconds."
+        );
         dir.close().unwrap();
     }
 

@@ -968,7 +968,7 @@ fn ctrl_c_ends_only_the_question() {
     let mut launcher = window.start(&mut owner.run(&command));
     window.read_to("No new commits");
     let unit = question(launcher.0.id());
-    systemctl(&["kill", "--signal=STOP", &unit]);
+    signal_unit("--signal=STOP", &unit);
     window.type_in("\x03\x03");
     assert_eq!(launcher.end().code(), Some(7));
     while window.look(50) {}
@@ -979,16 +979,61 @@ fn ctrl_c_ends_only_the_question() {
     assert!(!err.contains("stays"), "{err}");
 }
 
-fn systemctl(words: &[&str]) {
-    let mut command = Command::new("/usr/bin/systemctl");
-    assert!(
-        command
-            .arg("--user")
-            .args(words)
-            .status()
-            .unwrap()
-            .success()
+fn signal_unit(signal: &str, unit: &str) {
+    let process = (signal == "--signal=KILL").then(|| {
+        let pid: u32 = property(unit, "MainPID").parse().unwrap();
+        assert_ne!(pid, 0);
+        let path = PathBuf::from(format!("/proc/{pid}"));
+        assert!(path.try_exists().unwrap());
+        path
+    });
+    let out = Command::new("/usr/bin/systemctl")
+        .env("LC_ALL", "C")
+        .args(["--user", "kill", signal, unit])
+        .output()
+        .unwrap();
+    let gone = process.is_some_and(|path| {
+        let ended = || !path.try_exists().unwrap();
+        until("the program has ended", PATIENCE, ended);
+        true
+    });
+    let sent = signal_sent(unit, signal, out.status.code(), &out.stderr, gone);
+    assert!(out.stdout.is_empty() && sent, "{out:?}");
+}
+
+fn signal_sent(unit: &str, signal: &str, code: Option<i32>, err: &[u8], gone: bool) -> bool {
+    // Some versions report an error for the auxiliary processes after killing the main one.
+    let error = format!(
+        "Failed to kill unit {unit}: Failed to send signal SIGKILL to auxiliary processes: \
+         Invalid argument\n"
     );
+    code == Some(0)
+        || (signal == "--signal=KILL" && code == Some(1) && gone && err == error.as_bytes())
+}
+
+#[test]
+fn only_the_exact_auxiliary_error_after_death_counts_as_a_kill() {
+    let unit = "sandyard-offline-123.service";
+    let error = b"Failed to kill unit sandyard-offline-123.service: Failed to send signal SIGKILL \
+                  to auxiliary processes: Invalid argument\n";
+    let short = b"Failed to send signal SIGKILL to auxiliary processes: Invalid argument\n";
+    let kill = "--signal=KILL";
+    let other = "sandyard-offline-124.service";
+    assert!(signal_sent(unit, kill, Some(0), b"", true));
+    assert!(!signal_sent(unit, kill, Some(1), error, false));
+    assert!(!signal_sent(unit, "--signal=STOP", Some(1), error, true));
+    assert!(!signal_sent(unit, kill, Some(2), error, true));
+    assert!(!signal_sent(
+        unit,
+        kill,
+        Some(1),
+        b"Invalid argument\n",
+        true
+    ));
+    assert!(!signal_sent(unit, kill, Some(1), &error.repeat(2), true));
+    assert!(!signal_sent(unit, kill, Some(1), short, true));
+    assert!(!signal_sent(other, kill, Some(1), error, true));
+    assert!(signal_sent(unit, kill, Some(1), error, true));
 }
 
 #[test]
@@ -1001,7 +1046,7 @@ fn ctrl_c_during_the_report_leaves_room_for_the_question() {
     window.read_to("ready\r\n");
     fs::write(owner.home("yard-1").join("done"), "").unwrap();
     let unit = question(launcher.0.id());
-    systemctl(&["kill", "--signal=STOP", &unit]);
+    signal_unit("--signal=STOP", &unit);
     window.type_in("\x03");
     window.read_to("There is no short report. You have ended it.");
     assert_eq!(launcher.end().code(), Some(7));
@@ -1058,7 +1103,7 @@ fn nothing_is_called_deleted_that_is_still_there() {
             true => window.type_in("\x03"),
             false => {
                 let unit = question(launcher.0.id());
-                systemctl(&["kill", "--signal=KILL", &unit]);
+                signal_unit("--signal=KILL", &unit);
             }
         }
         assert_eq!(launcher.end().code(), Some(7));

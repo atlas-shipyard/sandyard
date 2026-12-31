@@ -318,6 +318,45 @@ struct Admitted {
 }
 
 impl Facts {
+    /// Why something that was noted in this state does not count in the state `now`. Nothing if it still
+    /// does. The note of a look and the record of the last test ask in the same way.
+    pub(crate) fn outdated(&self, now: &Self) -> Option<Why> {
+        if self.copy_birth.is_none() || now.copy_birth.is_none() {
+            // The number of the folder alone can come back with another one.
+            Some(Why::CannotBeRead)
+        } else if now.is_landing_open {
+            Some(Why::LandingOpen)
+        } else if self == now {
+            None
+        } else if self.landed != now.landed && now.landed.is_some() {
+            Some(Why::LandedSince)
+        } else {
+            Some(Why::ChangedSince)
+        }
+    }
+
+    /// Whether all else is as it was, and the copy continues another commit of the owner now.
+    pub(crate) fn only_the_base_differs(&self, now: &Self) -> bool {
+        let base_commit = now.base_commit.clone();
+        let there = Self {
+            base_commit,
+            ..self.clone()
+        };
+        self != now && there == *now
+    }
+
+    /// Whether both are about the same folder. An `undo` and an update put another one in its place, with the
+    /// same name. The number of the folder alone can come back with another one.
+    pub(crate) fn is_of_same_copy(&self, now: &Self) -> bool {
+        self.copy_birth.is_some()
+            && (self.copy_number, self.copy_birth) == (now.copy_number, now.copy_birth)
+    }
+
+    /// Whether this commit of the owner is noted as the one that the copy continues.
+    pub(crate) fn continues(&self, base: &str) -> bool {
+        self.base_commit == base
+    }
+
     fn same_except_landing(&self, other: &Self) -> bool {
         self.last_run == other.last_run
             && self.uncertain == other.uncertain
@@ -366,17 +405,8 @@ impl Note {
     /// What the note says about a yard that has the state `now`. Whoever asks looks first whether the yard
     /// runs, and reads the state again afterwards.
     pub fn looked(self, now: &Facts) -> Looked {
-        let why = if self.facts.copy_birth.is_none() || now.copy_birth.is_none() {
-            // The number of the folder alone can come back with another one.
-            Why::CannotBeRead
-        } else if now.is_landing_open {
-            Why::LandingOpen
-        } else if self.facts != *now {
-            if self.facts.landed != now.landed && now.landed.is_some() {
-                Why::LandedSince
-            } else {
-                Why::ChangedSince
-            }
+        let why = if let Some(why) = self.facts.outdated(now) {
+            why
         } else if !self.has_all_landings {
             Why::EarlierLanding
         } else {
@@ -402,7 +432,8 @@ fn copy_name(layout: &YardLayout) -> SandyardResult<OsString> {
         .to_owned())
 }
 
-fn beside(layout: &YardLayout, end: &str) -> SandyardResult<String> {
+/// The name of a file that lies beside the copy and belongs to it.
+pub(crate) fn beside(layout: &YardLayout, end: &str) -> SandyardResult<String> {
     let name = copy_name(layout)?.into_string();
     let name = name.map_err(|_| refuse("The name of the copy is no text."))?;
     Ok(format!("{name}.{end}"))
@@ -2356,6 +2387,9 @@ mod tests {
             panic!("it counts");
         };
         assert_eq!(why, Why::CannotBeRead);
+        // Without them nothing says that the copy is still the same folder.
+        assert!(!facts.is_of_same_copy(&facts));
+        assert!(now(&case).is_of_same_copy(&now(&case)), "the control");
     }
 
     #[test]

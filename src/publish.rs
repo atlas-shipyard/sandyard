@@ -1526,6 +1526,16 @@ mod tests {
         assert_eq!(done, 0, "{}", io::Error::last_os_error());
     }
 
+    /// Releases every bound loopback listener in `listeners` via [`let_go`] so a sibling test's
+    /// concurrent `fork` cannot keep the port occupied until `exec`.
+    fn let_go_listeners(listeners: PublishedListeners) {
+        for entry in listeners.entries {
+            for socket in entry.sockets {
+                let_go(socket.listener);
+            }
+        }
+    }
+
     fn assert_both_addresses_closed(port: u16) {
         assert_port_closed_soon(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
         assert_port_closed_soon(SocketAddr::V6(SocketAddrV6::new(
@@ -2112,31 +2122,100 @@ mod tests {
         }
     }
 
+    fn non_ephemeral_ports() -> &'static [u16] {
+        use std::sync::OnceLock;
+        static PORTS: OnceLock<Vec<u16>> = OnceLock::new();
+        PORTS.get_or_init(|| {
+            let (low, high) = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+                .ok()
+                .and_then(|text| {
+                    let mut parts = text.split_whitespace();
+                    let low = parts.next()?.parse::<u16>().ok()?;
+                    let high = parts.next()?.parse::<u16>().ok()?;
+                    (low <= high).then_some((low, high))
+                })
+                .unwrap_or((32_768, 60_999));
+            let mut ports = Vec::new();
+            if high < u16::MAX {
+                ports.extend((high + 1)..=u16::MAX);
+            }
+            if low > 20_000 {
+                ports.extend(20_000..low);
+            }
+            ports
+        })
+    }
+
+    fn skip_without_ipv6(error: &io::Error) {
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            panic!("[::1] could not be bound, but this machine must have IPv6 loopback: {error}");
+        }
+        eprintln!(
+            "SKIPPED publish::tests::ipv6_loopback_binds_with_ipv4_refuses_explicit_v6_clash_and_auto_picks_around_it: [::1] is not available here ({error})."
+        );
+    }
+
     /// Returns `None` on a computer without IPv6 loopback, after printing `SKIPPED`.
+    /// Picks a port outside Linux's ephemeral `ip_local_port_range` when available so tests that
+    /// release and rebind the port cannot collide with a sibling test's `bind(0)` or outbound TCP
+    /// connection.
     fn keep_port() -> Option<KeptPort> {
-        // `127.0.0.1` is bound first and the listener kept, so no test running at the same time can
-        // take the number on the IPv4 side; `[::1]` follows on the same number. A number only asked
-        // from `[::1]:0` says nothing about `127.0.0.1`, where the publishes below bind it as well,
-        // and a listener of another test there made the first of them refuse for another reason.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_PORT: AtomicUsize = AtomicUsize::new(0);
+
+        let busy =
+            |e: &io::Error| matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied);
+        let candidates = non_ephemeral_ports();
+        let start_bias = (std::process::id() as usize).wrapping_mul(997);
+        for _ in 0..candidates.len() {
+            let next = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            let port = candidates[start_bias.wrapping_add(next) % candidates.len()];
+            let v4 = match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)) {
+                Ok(listener) => listener,
+                Err(e) if busy(&e) => continue,
+                Err(e) => panic!("127.0.0.1:{port} could not be bound: {e}"),
+            };
+            match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
+                Ok(v6) => {
+                    return Some(KeptPort {
+                        port,
+                        v4: Some(v4),
+                        v6,
+                    });
+                }
+                Err(error) if is_ipv6_loopback_unavailable(&error) => {
+                    let_go(v4);
+                    skip_without_ipv6(&error);
+                    return None;
+                }
+                Err(e) if busy(&e) => {
+                    let_go(v4);
+                    continue;
+                }
+                Err(error) => {
+                    let_go(v4);
+                    panic!(
+                        "[::1]:{port} could not be bound although this test keeps the number: {error}"
+                    );
+                }
+            }
+        }
+
+        // Fallback if no port outside `ip_local_port_range` was free.
         let v4 = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = v4.local_addr().unwrap().port();
         let v6 = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
             Ok(listener) => listener,
             Err(error) if is_ipv6_loopback_unavailable(&error) => {
-                if std::env::var_os("GITHUB_ACTIONS").is_some() {
-                    panic!(
-                        "[::1] could not be bound, but this machine must have IPv6 loopback: {error}"
-                    );
-                }
-                eprintln!(
-                    "SKIPPED publish::tests::ipv6_loopback_binds_with_ipv4_refuses_explicit_v6_clash_and_auto_picks_around_it: [::1] is not available here ({error})."
-                );
+                let_go(v4);
+                skip_without_ipv6(&error);
                 return None;
             }
             Err(error) => {
+                let_go(v4);
                 panic!(
                     "[::1]:{port} could not be bound although this test keeps the number: {error}"
-                )
+                );
             }
         };
         Some(KeptPort {
@@ -2876,7 +2955,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pub_neighbour.host_port, neighbour_a);
-        drop(live);
+        let_go_listeners(live);
 
         // 200 automatic picks from a tiny 3-port pool where `reserved_port` is offered first:
         // must never even attempt to bind `reserved_port`, must leave `reserved_port` free
@@ -2912,7 +2991,7 @@ mod tests {
                             "reserved model port must stay free throughout automatic \
                                      selection",
                         );
-                        drop(probe);
+                        let_go(probe);
                         TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
                     },
                 )
@@ -2923,6 +3002,7 @@ mod tests {
                 "unexpected port {}",
                 published.host_port
             );
+            let_go_listeners(listeners);
         }
     }
 
@@ -3003,7 +3083,7 @@ mod tests {
         // Once binding returns, the shared lock is released so `model add` can acquire it; while
         // the exclusive lock is held, both `bind_startup_for` and `publish_for` block until the
         // concurrent model-list update finishes.
-        drop(startup);
+        let_go_listeners(startup.listeners);
         let dir_file = File::open(&models).unwrap();
         dir_file
             .try_lock()
@@ -3026,7 +3106,7 @@ mod tests {
         drop(dir_file);
         let bound = startup_waiter.join().unwrap().unwrap();
         assert_eq!(bound.mappings[0].host_port, port);
-        drop(bound);
+        let_go_listeners(bound.listeners);
 
         let dir_file = File::open(&models).unwrap();
         dir_file.try_lock().unwrap();
@@ -3034,14 +3114,16 @@ mod tests {
         let live_waiter = std::thread::spawn(move || {
             let mut live = PublishedListeners::default();
             let (stream, _caller) = waiting_caller();
-            live.publish_for(
+            let res = live.publish_for(
                 &paths_live,
                 PublishSpec {
                     host_port: Some(port),
                     yard_port: 3000,
                 },
                 &stream,
-            )
+            );
+            let_go_listeners(live);
+            res
         });
         std::thread::sleep(Duration::from_millis(60));
         assert!(

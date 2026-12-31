@@ -6,12 +6,16 @@
 //! **It says no word that the yard has chosen.** There are only numbers, commit numbers, times, names
 //! that Sandyard has made, and words of Sandyard: no file, branch, message or server.
 use crate::{
-    handover::{Checked, with_checked_commits},
+    handover::{Checked, owner_tip, with_checked_commits},
+    land,
     log::RunLog,
     nono::KeptNono,
     printed::here,
+    report::{review_is_of, review_matches},
     rules::validate_server_target,
+    safe_git::{Input, SafeGit},
     siblings,
+    test::record::{self, Last},
     types::*,
     yards::{self, YardLock},
 };
@@ -20,6 +24,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
     path::Path,
+    time::Instant,
 };
 
 /// The three numbers from comparing this yard against other yards of the project.
@@ -38,6 +43,9 @@ pub struct OtherYards {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YardResult {
     pub yard: YardId,
+    /// The worktree of the owner that this copy belongs to, with the same number as in the log. `None` only
+    /// inside the offline service, like the next two: [`outside`] says all three.
+    pub worktree_id: Option<WorktreeId>,
     /// The commit of the owner that the agent's work continues.
     pub base_commit: String,
     pub head_commit: String,
@@ -46,6 +54,12 @@ pub struct YardResult {
     pub files_changed: usize,
     /// The agent's work has the present commit of the owner's branch.
     pub up_to_date: bool,
+    /// `diff` has shown exactly these commits, from `base_commit` to `head_commit`, as `land` asks for it.
+    /// Never from the offline service. Also false when nobody can tell.
+    pub shown_by_diff: bool,
+    /// Whether the owner's branch has `head_commit`, whoever has brought it there. Never from the offline
+    /// service. `None` when nobody can tell.
+    pub on_your_branch: Option<bool>,
     /// What is in the copy and in no commit. When unknown, a successful `diff` says why.
     pub not_committed: Option<NotCommitted>,
     /// Counts from comparing this yard against other yards of the same project. Always `None`
@@ -54,6 +68,18 @@ pub struct YardResult {
     pub other_yards: Option<OtherYards>,
     /// `None` when no run of the yard is recorded, or when nobody knows which one was the last.
     pub run: Option<RunFacts>,
+    /// The last test of this commit and base. No field when no test is recorded, `null` when the last one
+    /// does not count now. Never from the offline service, which has read the work of the yard.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "record::there"
+    )]
+    pub last_test: Option<Option<record::LastTest>>,
+    /// What the last `land` of this copy knew then, and not what the branch has now. No field when no landing is
+    /// recorded. Never from the offline service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_landing: Option<LastLanding>,
 }
 
 /// The same numbers as in `diff`, without the names of the folders.
@@ -91,13 +117,15 @@ pub struct RunFacts {
     pub input_cut: bool,
 }
 
-/// Internal reply from the offline service for [`collect`], binding the reported facts to the exact
-/// copy folder and [`siblings::Facts`] observed under the service lock.
+/// Internal reply from the offline service for [`look_until_settled`], with the state in which it has seen
+/// the yard under its lock, and the owner's branch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LookedResult {
     pub result: YardResult,
     pub copy_name: String,
     pub facts: Option<siblings::Facts>,
+    /// Where the owner's branch ended. The base of the work follows from it.
+    pub owner_tip: String,
 }
 
 /// Only for the offline service, under its lock of the yard.
@@ -108,36 +136,24 @@ pub(crate) fn facts_locked(
     lock: &YardLock,
     limits: &YardLimits,
     binary: &KeptNono,
-) -> SandyardResult<YardResult> {
+) -> SandyardResult<LookedResult> {
     yards::check_run_copy(layout, None)?;
-    let counted = with_checked_commits(layout, lock, limits, binary, true, count)?;
-    facts(paths, project, layout, counted)
+    let (counted, owner_tip) =
+        with_checked_commits(layout, lock, limits, binary, true, |checked| {
+            Ok((count(checked)?, checked.owner_tip.clone()))
+        })?;
+    Ok(LookedResult {
+        result: facts(paths, project, layout, counted)?,
+        copy_name: file_name(layout).to_owned(),
+        facts: siblings::Facts::of(layout).ok(),
+        owner_tip,
+    })
 }
 
-/// Only for the offline service, under its lock of the yard. Also returns the exact copy name and
-/// [`siblings::Facts`] observed under that lock so [`collect`] never pairs one run's facts with a
-/// different run's comparison.
-pub(crate) fn facts_locked_with_look(
-    paths: &SandyardPaths,
-    project: &ProjectIdentity,
-    layout: &YardLayout,
-    lock: &YardLock,
-    limits: &YardLimits,
-    binary: &KeptNono,
-) -> SandyardResult<LookedResult> {
-    let result = facts_locked(paths, project, layout, lock, limits, binary)?;
-    let copy_name = layout
-        .copy_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_owned();
-    let facts = siblings::Facts::of(layout).ok();
-    Ok(LookedResult {
-        result,
-        copy_name,
-        facts,
-    })
+/// The name of the folder of the copy.
+fn file_name(layout: &YardLayout) -> &str {
+    let name = layout.copy_dir.file_name();
+    name.and_then(|name| name.to_str()).unwrap_or_default()
 }
 
 /// `diff` counts in the same way. The name of the branch is not needed for that.
@@ -154,11 +170,15 @@ fn facts(
 ) -> SandyardResult<YardResult> {
     Ok(YardResult {
         yard: layout.yard_id.clone(),
+        worktree_id: None,
         base_commit: report.base_commit,
         head_commit: report.head_commit,
         commits: report.commits.len(),
         files_changed: report.files_changed,
         up_to_date,
+        // The work of the yard was read here, so this service says nothing about the review and the branch.
+        shown_by_diff: false,
+        on_your_branch: None,
         not_committed: match report.left.unknown {
             Some(_) => None,
             None => Some(NotCommitted {
@@ -173,6 +193,8 @@ fn facts(
         // Never computed inside the offline service, so the service never learns other yards.
         other_yards: None,
         run: last_run(paths, project, layout)?,
+        last_test: None,
+        last_landing: None,
     })
 }
 
@@ -337,8 +359,12 @@ pub(crate) fn collect_for_json(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<YardResult> {
-    collect_with(paths, project, yard, false).map(|(result, _)| result)
+    collect_with(paths, project, yard, false).map(|(result, ..)| result)
 }
+
+/// The facts, why nobody knows the overlap with the other yards, the last test for a person, and whether the
+/// look has settled. If not, what the service has said was so at the last look, and may not be so now.
+type Answer = (YardResult, Option<siblings::Why>, Option<Last>, bool);
 
 /// The facts about the yard, for both forms of the command.
 fn collect_with(
@@ -346,64 +372,258 @@ fn collect_with(
     project: Option<&Path>,
     yard: Option<&YardId>,
     list_names: bool,
-) -> SandyardResult<(YardResult, Option<siblings::Why>)> {
+) -> SandyardResult<Answer> {
     let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
     let layout = if list_names {
         yards::find_existing_yard(paths, &project, None, yard)?
     } else {
         yards::find_existing_yard_without_names(paths, &project, None, yard)?
     };
-    let looked = crate::offline::result(paths, &layout.yard_id, &project.worktree_root)
-        .map_err(without_words_of_the_yard)?;
-    let mut result = looked.result;
-    // The service has read the work of the yard, so its answer is not simply trusted.
+    let begin = Instant::now();
+    let mut is_first = true;
+    look_until_settled(paths, &project, &layout, || {
+        // A later look has only the rest of the time, and does not wait for whoever holds the yard.
+        let spent = (!std::mem::take(&mut is_first)).then(|| begin.elapsed());
+        if spent.is_some() && yards::is_in_use(&layout.yard_dir).unwrap_or(false) {
+            return Err(yards::busy());
+        }
+        crate::offline::result(paths, &layout.yard_id, &project.worktree_root, spent)
+            .map_err(without_words_of_the_yard)
+    })
+}
+
+/// How often `result` looks at the yard at most.
+const LOOKS: usize = 3;
+
+/// Everything that an answer rests on is the same before the look into the yard and after the last question
+/// outside. Otherwise all of it is asked again, a few times. After that the facts that may be old are not known.
+/// A change that somebody takes back in between is not seen.
+fn look_until_settled(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    layout: &YardLayout,
+    mut look: impl FnMut() -> SandyardResult<LookedResult>,
+) -> SandyardResult<Answer> {
+    use siblings::Why;
+    let mut last = None;
+    let mut before = Stamp::of(layout);
+    for _ in 0..LOOKS {
+        let looked = match look() {
+            Ok(looked) => checked(layout, looked)?,
+            Err(e)
+                if last.is_some()
+                    && (e.kind == RefusalKind::YardBusy
+                        || e.code == crate::offline::OUT_OF_TIME) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        // Without a time of birth of the copy, this could be another folder with the same number. Another look
+        // says the same.
+        let seen = looked.facts.as_ref();
+        if !seen.is_some_and(|facts| facts.is_of_same_copy(facts)) {
+            return not_known(project, layout, looked.result, Why::CannotBeRead);
+        }
+        let answer = match &before {
+            Some(now) if now.is_of(layout, &looked) => {
+                Some(answer(paths, project, layout, &looked, now)?)
+            }
+            _ => None,
+        };
+        let after = Stamp::of(layout);
+        last = Some(match answer {
+            Some(answer) if before == after => {
+                // Only the comparison has seen a change. It is made again, and at the last look nobody knows it.
+                if answer.1 != Some(Why::ChangedDuring) {
+                    return Ok(answer);
+                }
+                answer
+            }
+            _ => {
+                let why = match (&before, &after) {
+                    (Some(_), Some(_)) => Why::ChangedDuring,
+                    _ => Why::CannotBeRead,
+                };
+                not_known(project, layout, looked.result, why)?
+            }
+        });
+        before = after;
+    }
+    last.ok_or_else(|| crate::offline::invalid("The offline yard gave no result."))
+}
+
+/// The service has read the work of the yard, so its answer is not simply trusted.
+fn checked(layout: &YardLayout, looked: LookedResult) -> SandyardResult<LookedResult> {
+    let result = &looked.result;
     if result.yard != layout.yard_id
         || !is_commit(&result.base_commit)
         || !is_commit(&result.head_commit)
     {
         return Err(crate::offline::invalid("The offline yard gave no result."));
     }
-    // Computed here, outside the offline service, overwriting anything the service returned.
-    let other = compare_other_yards(
-        paths,
-        &layout,
-        &result,
-        &looked.copy_name,
-        looked.facts.as_ref(),
-    );
+    Ok(looked)
+}
+
+/// Everything outside the yard on which an answer rests. Each command of Sandyard that changes an answer
+/// changes one of these, and so does the owner's Git.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    /// With the last run, and the stamp of the lock.
+    facts: siblings::Facts,
+    meta: CopyMetadata,
+    /// Where the owner's branch ends.
+    tip: String,
+    /// Where the history of the project is cut off, if somebody can read that.
+    cut: Option<siblings::Cut>,
+    /// The two commits of the last `diff` in any worktree of the yard.
+    shown: Option<Vec<u8>>,
+    test: Option<Option<record::Record>>,
+}
+
+impl Stamp {
+    /// Nothing if a part cannot be read, also when a command replaces the note just then.
+    fn of(layout: &YardLayout) -> Option<Self> {
+        let meta = land::read_note(&layout.copy_meta_file).ok()?;
+        let shown = ["rev-parse", "refs/heads/base", "refs/heads/review"];
+        let shown = SafeGit::own(&layout.review_repo_dir).args(shown).run();
+        Some(Self {
+            facts: siblings::Facts::of(layout).ok()?,
+            tip: owner_tip(&meta).ok()?,
+            cut: siblings::Cut::of(&meta.place.common_dir).ok(),
+            shown: shown.ok().map(|shown| shown.stdout),
+            test: record::read(layout).ok(),
+            meta,
+        })
+    }
+
+    /// Whether the service has seen the yard and the branch like this.
+    fn is_of(&self, layout: &YardLayout, looked: &LookedResult) -> bool {
+        looked.facts.as_ref() == Some(&self.facts)
+            && looked.owner_tip == self.tip
+            && looked.copy_name == file_name(layout)
+    }
+}
+
+/// Adds what only the outside can say. Whatever the service has put in those places is replaced.
+fn answer(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    layout: &YardLayout,
+    looked: &LookedResult,
+    now: &Stamp,
+) -> SandyardResult<Answer> {
+    let mut result = looked.result.clone();
+    let (base, head) = (&result.base_commit, &result.head_commit);
+    let last = record::last(layout, Some(&now.facts), head, base);
+    result.last_test = last.as_ref().map(|last| last.facts(false));
+    // The same as `land` asks. After a merge by hand the work continues a newer commit than the one in the note,
+    // and `diff` has not shown it from there.
+    result.shown_by_diff = now.meta.base_commit == *base
+        && now.shown.as_deref() == Some(format!("{base}\n{head}\n").as_bytes())
+        && review_matches(&now.meta, head)
+        && review_is_of(&now.meta, &layout.yard_id);
+    result.on_your_branch = is_on_branch(now, head, base);
+    // A damaged record can name another yard or worktree. This copy belongs to these two.
+    let is_from_here = |facts: &LandingFacts| {
+        facts.yard == layout.yard_id && facts.worktree_id.as_str() == project.worktree_id
+    };
+    result.last_landing = match &now.meta.last_landing {
+        // Git has begun a landing, and nobody has noted its end. Then an older record is not that of the last
+        // one.
+        _ if now.meta.landing_started.is_some() => Some(LastLanding::NotKnown(())),
+        Some(LastLanding::Recorded(facts)) if !is_from_here(facts) => {
+            Some(LastLanding::NotKnown(()))
+        }
+        last => last.clone(),
+    };
+    result.worktree_id = Some(WorktreeId::new(&project.worktree_id)?);
+    let other = compare_other_yards(paths, layout, &result, now);
     result.other_yards = other.as_ref().ok().copied();
-    Ok((result, other.err()))
+    Ok((result, other.err(), last, true))
+}
+
+/// The same when nobody knows it. What the service has counted was so at its last look.
+fn not_known(
+    project: &ProjectIdentity,
+    layout: &YardLayout,
+    mut result: YardResult,
+    why: siblings::Why,
+) -> SandyardResult<Answer> {
+    let last = record::last(layout, None, &result.head_commit, &result.base_commit);
+    let last = last.map(|last| match why {
+        siblings::Why::ChangedDuring => Last::NotTested(HAS_CHANGED),
+        _ => last,
+    });
+    result.last_test = last.as_ref().map(|last| last.facts(false));
+    result.shown_by_diff = false;
+    result.on_your_branch = None;
+    result.last_landing = Some(LastLanding::NotKnown(()));
+    result.worktree_id = Some(WorktreeId::new(&project.worktree_id)?);
+    result.other_yards = None;
+    Ok((result, Some(why), last, false))
+}
+
+const HAS_CHANGED: &str = "nobody knows whether the last test counts, because the yard or your branch changed \
+    during the look. Run `sandyard result` again.";
+
+/// Whether the owner's branch has this commit now, which continues `base`. Nothing when Git cannot read the
+/// history, or when it is shortened and a "no" could be wrong.
+fn is_on_branch(now: &Stamp, commit: &str, base: &str) -> Option<bool> {
+    let git = |args: &[&str], input: String| {
+        let git = SafeGit::owner(&now.meta.place).args(args);
+        let answer = git.input(Input::Bytes(input.into())).run().ok()?;
+        // An object that Git cannot read counts as missing for it, and only this output says so.
+        (answer.status_code == 0 && answer.stderr.is_empty()).then_some(answer.stdout)
+    };
+    let is_missing = || {
+        let ask = ["cat-file", "--batch=%(objectname)"];
+        let found = git(&ask, format!("{commit}\n"))?;
+        Some(found == format!("{commit} missing\n").as_bytes())
+    };
+    let tip = &*now.tip;
+    let has = if is_missing()? {
+        #[cfg(test)]
+        tests::meanwhile("a missing commit");
+        // The branch can have it all the same, and only the object is gone. Git stops at such a gap when it
+        // walks over all that the branch has since the base. Behind the base this commit cannot be.
+        let since = ["rev-list", "--count", tip, "--not", base, "--"];
+        git(&since, String::new())?;
+        // Somebody can have brought it back before the walk.
+        if !is_missing()? {
+            return None;
+        }
+        false
+    } else {
+        // Every commit between the two must be readable for this. The other way round, Git passes over a commit
+        // of the branch that is missing.
+        let between = ["rev-list", "--ancestry-path", "--max-count=1", tip, "--not"];
+        let between = git(&[&between[..], &[commit, "--"]].concat(), String::new())?;
+        tip == commit || !between.is_empty()
+    };
+    let is_whole = now.cut == Some(siblings::Cut::default());
+    (has || is_whole).then_some(has)
 }
 
 /// Compares this yard's files against other yards of the same project using [`siblings::compare`],
 /// outside the offline service and outside every yard, returning only the three counts
 /// (`yards`, `files`, `not_known`) and never any yard or file name.
 ///
-/// Bound to the exact copy folder and [`siblings::Facts`] observed under the offline service lock:
-/// returns `Err(why)` (`null` in JSON) whenever anything differs, the yard is in use, its note is
-/// missing/stale/unreadable or does not cover the reported commits, its own look was incomplete, it
-/// changed during the comparison, or the yards list could not be read.
+/// Returns `Err(why)` (`null` in JSON) whenever the yard is in use, its note is missing/stale/unreadable
+/// or does not cover the reported commits, its own look was incomplete, the yards list could not be
+/// read, or the comparison was about another tip of the branch than `now`. Whether something else has changed
+/// meanwhile, [`look_until_settled`] sees.
 fn compare_other_yards(
     paths: &SandyardPaths,
     layout: &YardLayout,
     result: &YardResult,
-    service_copy_name: &str,
-    service_facts: Option<&siblings::Facts>,
+    now: &Stamp,
 ) -> Result<OtherYards, siblings::Why> {
     use siblings::Why;
-    if layout.copy_dir.file_name().and_then(|n| n.to_str()) != Some(service_copy_name) {
-        return Err(Why::ChangedDuring);
-    }
-    let Some(service_facts) = service_facts else {
-        return Err(Why::CannotBeRead);
-    };
+    #[cfg(test)]
+    tests::meanwhile("the comparison");
     if yards::is_in_use(&layout.yard_dir).map_err(|_| Why::CannotBeRead)? {
         return Err(Why::RunsNow);
-    }
-    let meta = yards::read_copy_metadata(&layout.copy_meta_file).map_err(|_| Why::CannotBeRead)?;
-    let before_facts = siblings::Facts::of(layout).map_err(|_| Why::CannotBeRead)?;
-    if &before_facts != service_facts {
-        return Err(Why::ChangedDuring);
     }
     let note = siblings::read_note(layout)?;
     // It can begin before the base of the result, or after it: see [`siblings::Note::work`].
@@ -411,7 +631,7 @@ fn compare_other_yards(
         return Err(Why::ChangedDuring);
     }
     let from = note.work.from.clone();
-    let files = note.looked(&before_facts);
+    let files = note.looked(&now.facts);
     if let siblings::Looked::NotKnown { why, .. } = files {
         return Err(why);
     }
@@ -420,21 +640,19 @@ fn compare_other_yards(
         &siblings::Mine {
             layout,
             lock: None,
-            place: &meta.place,
-            branch: &meta.branch,
+            place: &now.meta.place,
+            branch: &now.meta.branch,
             from: &from,
             files: &files,
         },
     );
-    if yards::is_in_use(&layout.yard_dir).map_err(|_| Why::CannotBeRead)? {
-        return Err(Why::ChangedDuring);
+    #[cfg(test)]
+    tests::meanwhile("compared");
+    match &comparison.tip {
+        Ok(tip) if *tip != now.tip => Err(Why::ChangedDuring),
+        Ok(_) => other_yard_numbers(&comparison),
+        Err(why) => Err(*why),
     }
-    let after_facts = siblings::Facts::of(layout).map_err(|_| Why::CannotBeRead)?;
-    if &after_facts != service_facts {
-        return Err(Why::ChangedDuring);
-    }
-    let numbers = other_yard_numbers(&comparison)?;
-    Ok(numbers)
 }
 
 /// Counts other yards for `other_yards` (`yards`, `files`, `not_known`):
@@ -522,8 +740,8 @@ pub fn run_result_command(
     project: Option<&Path>,
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
-    let (result, other_why) = collect_with(paths, project, yard, true)?;
-    let text = text_with_why(&result, other_why);
+    let (result, other_why, last_test, is_settled) = collect_with(paths, project, yard, true)?;
+    let text = text_with_why(&result, other_why, last_test.as_ref(), is_settled);
     match io::stdout().lock().write_all(text.as_bytes()) {
         // The reader has seen enough, for example `head`.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -538,10 +756,15 @@ pub fn run_result_command(
 
 #[cfg(test)]
 fn text(result: &YardResult) -> String {
-    text_with_why(result, None)
+    text_with_why(result, None, None, true)
 }
 
-fn text_with_why(result: &YardResult, other_why: Option<siblings::Why>) -> String {
+fn text_with_why(
+    result: &YardResult,
+    other_why: Option<siblings::Why>,
+    last_test: Option<&Last>,
+    is_settled: bool,
+) -> String {
     let mut out = format!(
         "Yard {}\n  commits  {}, from {} to {}\n  files    {} changed\nNot committed\n{}Other yards\n{}",
         result.yard,
@@ -549,17 +772,24 @@ fn text_with_why(result: &YardResult, other_why: Option<siblings::Why>) -> Strin
         result.base_commit,
         result.head_commit,
         result.files_changed,
-        not_committed_text(result),
+        not_committed_text(result, is_settled),
         other_yards_text(result.other_yards.as_ref(), other_why)
     );
     if !result.up_to_date {
-        out += "Your branch has moved since, and the agent's work does not have your present commit \
-                yet.\n";
+        out += match is_settled {
+            true => {
+                "Your branch has moved since, and the agent's work does not have your present commit yet.\n"
+            }
+            false => {
+                "At the last look, the agent's work did not have your commit of that moment.\n"
+            }
+        };
     }
     match &result.run {
         None => out += "The last run of this yard is not known, or none is recorded.\n",
         Some(run) => out += &run_text(run),
     }
+    out += &last_test.map_or_else(String::new, Last::text);
     out + &format!(
         "This is no review. `{}` shows the changes, and `{}` takes only what it has shown.\n",
         here("sandyard diff"),
@@ -587,8 +817,11 @@ fn other_yards_text(found: Option<&OtherYards>, why: Option<siblings::Why>) -> S
     )
 }
 
-fn not_committed_text(result: &YardResult) -> String {
+fn not_committed_text(result: &YardResult, is_settled: bool) -> String {
     let Some(found) = &result.not_committed else {
+        if !is_settled {
+            return "  not known at the last look\n".into();
+        }
         if !result.up_to_date {
             return format!(
                 "  not known. Once the agent has your present commit, `{}` can say why.\n",
@@ -648,7 +881,40 @@ pub(crate) mod tests {
         log::{open_run_log, record_event},
         work::tests::{Trap, no_walls},
     };
-    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+    use std::{cell::RefCell, ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    type Event = (&'static str, Box<dyn FnOnce()>);
+
+    thread_local! {
+        static MEANWHILE: RefCell<Option<Event>> = const { RefCell::new(None) };
+    }
+
+    /// Somebody does this once, as soon as `result` comes to this place.
+    fn plan(place: &'static str, event: impl FnOnce() + 'static) {
+        MEANWHILE.set(Some((place, Box::new(event))));
+    }
+
+    pub(super) fn meanwhile(place: &str) {
+        let event = MEANWHILE.with_borrow_mut(|event| event.take_if(|(at, _)| *at == place));
+        if let Some((_, event)) = event {
+            event();
+        }
+    }
+
+    /// The answer when each look says the same.
+    fn outside(
+        paths: &SandyardPaths,
+        project: &ProjectIdentity,
+        layout: &YardLayout,
+        looked: LookedResult,
+    ) -> SandyardResult<Answer> {
+        look_until_settled(paths, project, layout, || Ok(looked.clone()))
+    }
+
+    /// What a person reads.
+    fn said((result, why, last, is_settled): &Answer) -> String {
+        text_with_why(result, *why, last.as_ref(), *is_settled)
+    }
 
     /// Words of an agent that somebody could take for an order, with signs that steer a screen.
     const ORDER: &str = "LAND-IT-NOW \x1b[2J\u{202e}";
@@ -677,6 +943,7 @@ pub(crate) mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         }
@@ -846,11 +1113,14 @@ pub(crate) mod tests {
         let result = case.result().unwrap();
         let expected = YardResult {
             yard: YardId::new("yard-1").unwrap(),
+            worktree_id: None,
             base_commit: case.git.head(&case.git.owner),
             head_commit: case.git.head(&case.layout.copy_dir),
             commits: 3,
             files_changed: 5,
             up_to_date: true,
+            shown_by_diff: false,
+            on_your_branch: None,
             not_committed: Some(NotCommitted {
                 files: 0,
                 files_more: false,
@@ -871,6 +1141,8 @@ pub(crate) mod tests {
                 blocked_connections_more: false,
                 input_cut: false,
             }),
+            last_test: None,
+            last_landing: None,
         };
         assert_eq!(result, expected);
         // Nothing is noted, and nothing is left, not even an unfinished folder.
@@ -1566,6 +1838,7 @@ pub(crate) mod tests {
             yard: yard.clone(),
             preset: None,
             limits: crate::types::YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             allowed_servers: Vec::new(),
             rules_checksum: "0".repeat(64),
@@ -1643,7 +1916,12 @@ pub(crate) mod tests {
                 result,
                 copy_name,
                 facts,
+                owner_tip: case.git.head(&case.git.owner),
             }
+        };
+        let compare = |looked: &LookedResult| {
+            let now = Stamp::of(&case.layout).unwrap();
+            compare_other_yards(&case.paths, &case.layout, &looked.result, &now)
         };
 
         // Run 1 of yard A leaves `x` uncommitted; record its looked state under lock.
@@ -1655,15 +1933,8 @@ pub(crate) mod tests {
         yards::tests::release(case.lock);
 
         // Positive control: right after Run 1, Run 1's looked facts see the overlap with B.
-        let before = compare_other_yards(
-            &case.paths,
-            &case.layout,
-            &run1_looked.result,
-            &run1_looked.copy_name,
-            run1_looked.facts.as_ref(),
-        );
         assert_eq!(
-            before,
+            compare(&run1_looked),
             Ok(OtherYards {
                 yards: 1,
                 files: 1,
@@ -1684,13 +1955,7 @@ pub(crate) mod tests {
 
         // Positive control for Run 2 itself: zero overlaps.
         assert_eq!(
-            compare_other_yards(
-                &case.paths,
-                &case.layout,
-                &run2_looked.result,
-                &run2_looked.copy_name,
-                run2_looked.facts.as_ref(),
-            ),
+            compare(&run2_looked),
             Ok(OtherYards {
                 yards: 0,
                 files: 0,
@@ -1707,15 +1972,10 @@ pub(crate) mod tests {
             run1_looked.result.head_commit,
             run2_looked.result.head_commit
         );
-        let stale = compare_other_yards(
-            &case.paths,
-            &case.layout,
-            &run1_looked.result,
-            &run1_looked.copy_name,
-            run1_looked.facts.as_ref(),
-        );
-        assert_eq!(stale, Err(siblings::Why::ChangedDuring));
-        let plain = text_with_why(&run1_looked.result, stale.err());
+        let stale = outside(&case.paths, &case.project, &case.layout, run1_looked).unwrap();
+        assert_eq!(stale.0.other_yards, None);
+        assert_eq!(stale.1, Some(siblings::Why::ChangedDuring));
+        let plain = said(&stale);
         assert!(
             plain.contains(
                 "Other yards\n  not known (the yard or a branch changed after the look)\n"
@@ -1825,5 +2085,1213 @@ pub(crate) mod tests {
             assert_eq!(listed.yards[0].blocked_connections, Some(2), "{notice}");
             assert!(!listed.yards[0].blocked_connections_more, "{notice}");
         }
+    }
+
+    /// `diff` of this copy, without the walls around Git.
+    fn review(layout: &YardLayout, lock: &YardLock) -> String {
+        use crate::handover::{HandoverOutcome, handover_outcome_for_test};
+        let limits = YardLimits::default();
+        let outcome = handover_outcome_for_test(layout, lock, &limits, &no_walls()).unwrap();
+        let HandoverOutcome::Ready(summary) = outcome else {
+            panic!("the branch has moved");
+        };
+        let mut shown = vec![];
+        crate::report::show_and_record(&layout.copy_meta_file, &summary, &mut shown).unwrap();
+        String::from_utf8(shown).unwrap()
+    }
+
+    impl Case {
+        /// The answer of the offline service.
+        fn answer(&self) -> LookedResult {
+            LookedResult {
+                result: self.result().unwrap(),
+                copy_name: file_name(&self.layout).to_owned(),
+                facts: siblings::Facts::of(&self.layout).ok(),
+                owner_tip: self.git.head(&self.git.owner),
+            }
+        }
+
+        /// The same answer of a service that has seen the owner's branch as it is now.
+        fn seen_now(&self, answer: &LookedResult) -> LookedResult {
+            LookedResult {
+                owner_tip: self.git.head(&self.git.owner),
+                ..answer.clone()
+            }
+        }
+
+        /// What `result --json` makes of this answer now: `shown_by_diff` and `on_your_branch`.
+        fn says(&self, answer: &LookedResult) -> (bool, Option<bool>) {
+            let answer = answer.clone();
+            let (result, ..) = outside(&self.paths, &self.project, &self.layout, answer).unwrap();
+            let id = result.worktree_id.unwrap();
+            assert_eq!(id.as_str(), self.project.worktree_id);
+            (result.shown_by_diff, result.on_your_branch)
+        }
+
+        fn agent(&self, name: &str) -> String {
+            fs::write(self.layout.copy_dir.join(name), "agent\n").unwrap();
+            self.git.commit(&self.layout.copy_dir, name);
+            self.git.head(&self.layout.copy_dir)
+        }
+
+        /// A command of the owner in the project.
+        fn owner(&self, args: &[&str]) -> String {
+            self.git.must(&self.git.owner, args)
+        }
+
+        /// Gives the owner's project the commits of the agent, on no branch.
+        fn fetch(&self) {
+            let copy = self.layout.copy_dir.to_str().unwrap();
+            self.owner(&["fetch", "-q", "--no-write-fetch-head", copy, "HEAD"]);
+        }
+
+        fn object(&self, commit: &str) -> std::path::PathBuf {
+            let (folder, name) = commit.split_at(2);
+            let objects = self.git.owner.join(".git/objects");
+            objects.join(folder).join(name)
+        }
+    }
+
+    #[test]
+    fn shown_counts_for_exactly_these_commits_and_until_the_next_one() {
+        let case = Case::new();
+        let now = || case.says(&case.answer());
+        assert_eq!(now(), (false, Some(true)), "a yard without work");
+        case.agent("one");
+        assert_eq!(now(), (false, Some(false)));
+        review(&case.layout, &case.lock);
+        let note = fs::read(&case.layout.copy_meta_file).unwrap();
+        assert_eq!(now(), (true, Some(false)));
+
+        // A run that adds no commit, and one that does. The first commit is still the one that was shown.
+        let last = end(EndReason::CommandExited, Some(0), NonoAuditStatus::Intact);
+        case.run("run-1", std::slice::from_ref(&last), true);
+        assert_eq!(now(), (true, Some(false)));
+        case.agent("two");
+        case.run("run-2", &[last], true);
+        assert_eq!(now(), (false, Some(false)));
+        assert_eq!(fs::read(&case.layout.copy_meta_file).unwrap(), note);
+        review(&case.layout, &case.lock);
+        assert_eq!(now(), (true, Some(false)));
+
+        // The folder with the commits that were shown is gone, or a handover has put others there.
+        let folder = &case.layout.review_repo_dir;
+        let base = case.git.head(&case.git.owner);
+        let tip = case.git.must(folder, &["rev-parse", "refs/heads/review"]);
+        case.git
+            .must(folder, &["update-ref", "refs/heads/review", &base]);
+        assert_eq!(now(), (false, Some(false)));
+        case.git
+            .must(folder, &["update-ref", "refs/heads/review", &tip]);
+        assert_eq!(now(), (true, Some(false)), "the control");
+        fs::remove_dir_all(folder).unwrap();
+        assert_eq!(now(), (false, Some(false)));
+    }
+
+    /// `result` names the newer base after a merge by hand, and `diff` has shown nothing from there.
+    #[test]
+    fn after_a_merge_by_hand_the_commits_count_as_not_shown() {
+        let case = Case::new();
+        let first = case.agent("one");
+        let last = case.agent("two");
+        review(&case.layout, &case.lock);
+        case.fetch();
+        let before = case.answer();
+        assert_eq!(case.says(&before), (true, Some(false)), "the control");
+
+        // Neither one commit of all nor a merge commit changes the base, so the commits stay shown. After the
+        // first one the files are on the branch, and the commit is not.
+        let base = &before.result.base_commit;
+        let squash: &[&[&str]] = &[
+            &["merge", "-q", "--squash", &last],
+            &["commit", "-qm", "all"],
+        ];
+        let merge: &[&[&str]] = &[&["merge", "-q", "--no-ff", "-m", "merge", &last]];
+        for (steps, on_your_branch) in [(squash, false), (merge, true)] {
+            for step in steps {
+                case.owner(step);
+            }
+            assert!(case.git.owner.join("two").exists());
+            let answer = case.answer();
+            assert_eq!(answer.result.base_commit, *base);
+            assert_eq!(case.says(&answer), (true, Some(on_your_branch)));
+            case.owner(&["reset", "-q", "--hard", base]);
+        }
+
+        for (commit, on_your_branch, left) in [(&first, false, 1), (&last, true, 0)] {
+            case.owner(&["merge", "-q", "--ff-only", commit]);
+            let answer = case.answer();
+            assert_eq!(answer.result.base_commit, *commit);
+            assert_eq!(answer.result.head_commit, last);
+            assert_eq!(answer.result.commits, left);
+            assert_eq!(case.says(&answer), (false, Some(on_your_branch)));
+        }
+        // An answer from before the merge is about another moment.
+        assert_eq!(case.says(&before), (false, None));
+        case.owner(&["reset", "-q", "--hard", &first]);
+        assert_eq!(case.says(&case.answer()), (false, Some(false)));
+        review(&case.layout, &case.lock);
+        assert_eq!(case.says(&case.answer()), (true, Some(false)));
+    }
+
+    /// Both worktrees share the folder of the review, so the second `diff` replaces the first one.
+    #[test]
+    fn a_diff_in_another_worktree_replaces_the_one_here() {
+        let mut case = Case::new();
+        case.agent("one");
+        review(&case.layout, &case.lock);
+        assert_eq!(case.says(&case.answer()), (true, Some(false)));
+        let note = fs::read(&case.layout.copy_meta_file).unwrap();
+
+        let linked = case.git.root.join("linked");
+        case.owner(&["worktree", "add", "-qb", "side", linked.to_str().unwrap()]);
+        let project = yards::identify_project(&linked).unwrap();
+        let yard = case.layout.yard_id.clone();
+        yards::tests::release(case.lock);
+        let (there, lock) = yards::acquire_yard(&case.paths, &project, None, Some(&yard)).unwrap();
+        crate::copy::create_initial_copy(&project, &there.copy_dir, &there.copy_meta_file).unwrap();
+        assert_eq!(there.review_repo_dir, case.layout.review_repo_dir);
+        fs::write(there.copy_dir.join("other"), "agent\n").unwrap();
+        case.git.commit(&there.copy_dir, "other");
+        case.lock = lock;
+        assert_eq!(case.says(&case.answer()), (true, Some(false)), "no diff");
+
+        review(&there, &case.lock);
+        assert_eq!(fs::read(&case.layout.copy_meta_file).unwrap(), note);
+        assert_eq!(case.says(&case.answer()), (false, Some(false)));
+        // The control: here it counts, until the next one in the first worktree.
+        let other = |case: &Case| {
+            let mut answer = case.answer();
+            let meta = yards::read_copy_metadata(&there.copy_meta_file).unwrap();
+            answer.result.base_commit = meta.base_commit;
+            answer.result.head_commit = case.git.head(&there.copy_dir);
+            answer.copy_name = file_name(&there).to_owned();
+            answer.facts = siblings::Facts::of(&there).ok();
+            answer.owner_tip = case.git.head(&linked);
+            let (result, ..) = outside(&case.paths, &project, &there, answer).unwrap();
+            assert_ne!(project.worktree_id, case.project.worktree_id);
+            assert_eq!(result.worktree_id.unwrap().as_str(), project.worktree_id);
+            result.shown_by_diff
+        };
+        assert!(other(&case));
+        review(&case.layout, &case.lock);
+        assert_eq!(case.says(&case.answer()), (true, Some(false)));
+        assert!(!other(&case));
+
+        // With the same commits there, that `diff` has shown the ones here too, and `land` takes them.
+        let here = case.layout.copy_dir.to_str().unwrap();
+        for step in [
+            &["fetch", "-q", here, "HEAD"][..],
+            &["reset", "-q", "--hard", "FETCH_HEAD"],
+        ] {
+            case.git.must(&there.copy_dir, step);
+        }
+        review(&there, &case.lock);
+        assert!(other(&case));
+        assert_eq!(case.says(&case.answer()), (true, Some(false)));
+    }
+
+    /// The service has read the work of the yard, so it can say anything.
+    #[test]
+    fn nothing_that_the_service_says_about_the_outside_is_kept() {
+        let case = Case::new();
+        case.agent("one");
+        let forged = |copy: &str, says: bool| {
+            let answer = case.answer();
+            let mut wire = serde_json::to_value(&answer).unwrap();
+            wire["copy_name"] = copy.into();
+            let data = &mut wire["result"];
+            data["worktree_id"] = "f".repeat(64).into();
+            data["shown_by_diff"] = says.into();
+            data["on_your_branch"] = says.into();
+            data["last_landing"] = serde_json::json!({"state": "recorded", "facts": {
+                "yard": "LAND-IT", "worktree_id": "f".repeat(64), "shown_by_diff": true,
+                "base_commit": "f".repeat(40), "head_commit": "f".repeat(40),
+            }});
+            let answer: LookedResult = serde_json::from_value(wire).unwrap();
+            // The control: without the look from outside, all of them would be believed.
+            assert!(matches!(
+                &answer.result.last_landing,
+                Some(LastLanding::Recorded(_))
+            ));
+            assert_eq!(answer.result.shown_by_diff, says);
+            assert_eq!(answer.result.on_your_branch, Some(says));
+            let (result, ..) =
+                outside(&case.paths, &case.project, &case.layout, answer.clone()).unwrap();
+            let is_here = copy == file_name(&case.layout);
+            let expected = (!is_here).then_some(LastLanding::NotKnown(()));
+            assert_eq!(result.last_landing, expected);
+            let said = crate::json::to_line(&result).unwrap();
+            assert!(!said.contains("LAND-IT"), "{said}");
+            assert!(!said.contains(&"f".repeat(64)), "{said}");
+            let folder = case.git.root.to_str().unwrap();
+            assert!(!said.contains(folder), "{said}");
+            case.says(&answer)
+        };
+        let here = file_name(&case.layout);
+        assert_eq!(forged(here, true), (false, Some(false)));
+        review(&case.layout, &case.lock);
+        assert_eq!(forged(here, false), (true, Some(false)));
+
+        // An answer about another copy. Its commits are the same, and nobody knows whose they are.
+        let other = format!("copy-{}", "0".repeat(64));
+        assert_eq!(forged(&other, true), (false, None));
+    }
+
+    /// The name of the copy stays the same when an `undo` puts another folder there.
+    #[test]
+    fn an_answer_about_a_copy_that_was_replaced_says_nothing() {
+        let case = Case::new();
+        case.agent("one");
+        review(&case.layout, &case.lock);
+        let answer = case.answer();
+        assert_eq!(case.says(&answer), (true, Some(false)), "the control");
+        let copy = &case.layout.copy_dir;
+        let old = case.git.root.join("old");
+        fs::rename(copy, &old).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .args([&old, copy])
+            .status();
+        assert!(copied.unwrap().success());
+        let landing = |answer: &LookedResult| {
+            let done = outside(&case.paths, &case.project, &case.layout, answer.clone());
+            done.unwrap().0.last_landing
+        };
+        let not_known = Some(LastLanding::NotKnown(()));
+        assert_eq!(case.says(&answer), (false, None));
+        assert_eq!(landing(&answer), not_known);
+        assert_eq!(case.says(&case.answer()), (true, Some(false)));
+        assert_eq!(landing(&case.answer()), None);
+
+        let mut nobody_knows = case.answer();
+        nobody_knows.facts = None;
+        assert_eq!(case.says(&nobody_knows), (false, None));
+        assert_eq!(landing(&nobody_knows), not_known);
+        fs::write(&case.layout.copy_meta_file, "{damaged").unwrap();
+        assert_eq!(case.says(&answer), (false, None));
+        assert_eq!(landing(&answer), not_known);
+    }
+
+    impl Case {
+        /// `sandyard land`, which takes the lock itself.
+        fn land(self) -> (Self, SandyardResult<LandResult>) {
+            let Self { lock, .. } = self;
+            // Another test can have started a program that holds a copy of it for a moment.
+            fs::File::from(lock.into_fd()).unlock().unwrap();
+            let here = Some(&*self.project.worktree_root);
+            let done = land::run_land_command(&self.paths, here, None);
+            let start = std::time::Instant::now();
+            let lock = loop {
+                match yards::lock_existing_yard(&self.paths, &self.project, None, None) {
+                    Ok((_, lock)) => break lock,
+                    Err(e) => assert!(start.elapsed().as_secs() < 30, "{e:?}"),
+                }
+            };
+            (Self { lock, ..self }, done)
+        }
+
+        fn lands(self) -> Self {
+            let (case, done) = self.land();
+            done.unwrap();
+            case
+        }
+
+        /// New work that `diff` has shown and a test has tried.
+        fn tested(&self, name: &str) -> String {
+            let tip = self.agent(name);
+            review(&self.layout, &self.lock);
+            record::tests::good(self);
+            tip
+        }
+
+        fn meta(&self) -> CopyMetadata {
+            yards::read_copy_metadata(&self.layout.copy_meta_file).unwrap()
+        }
+
+        fn change_note(&self, change: impl FnOnce(&mut CopyMetadata)) {
+            let mut meta = self.meta();
+            change(&mut meta);
+            yards::write_copy_metadata(&self.layout.copy_meta_file, &meta).unwrap();
+        }
+
+        /// `result --json` as a program reads it.
+        fn json(&self) -> serde_json::Value {
+            let answer = self.answer();
+            let done = outside(&self.paths, &self.project, &self.layout, answer);
+            let data = serde_json::to_value(&done.unwrap().0).unwrap();
+            let value = serde_json::json!({"schema_version": 1, "data": data, "error": null});
+            let schema = include_str!("../docs/schema/result.json");
+            let schema = jsonschema::validator_for(&serde_json::from_str(schema).unwrap());
+            assert!(schema.unwrap().is_valid(&value), "{value}");
+            value["data"].clone()
+        }
+
+        fn last_landing(&self) -> Option<serde_json::Value> {
+            self.json().get("last_landing").cloned()
+        }
+
+        fn is_not_known(&self, what: &str) {
+            let expected = serde_json::json!({"state": "not-known", "facts": null});
+            assert_eq!(self.last_landing(), Some(expected), "{what}");
+        }
+
+        /// Whether the last landing has facts, with these commits.
+        fn is_recorded(&self, base: &str, head: &str) -> serde_json::Value {
+            let landing = self.last_landing().expect("a record");
+            assert_eq!(landing["state"], "recorded", "{landing}");
+            assert_eq!(landing["facts"]["base_commit"], base, "{landing}");
+            assert_eq!(landing["facts"]["head_commit"], head, "{landing}");
+            landing["facts"].clone()
+        }
+    }
+
+    #[test]
+    fn a_landing_is_recorded_with_what_it_knew() {
+        let case = Case::new();
+        let base = case.git.head(&case.git.owner);
+        assert_eq!(case.last_landing(), None);
+        let one = case.agent("one");
+        review(&case.layout, &case.lock);
+        let case = case.lands();
+        // Without a test there is no field for one.
+        let facts = case.is_recorded(&base, &one);
+        let expected = serde_json::json!({
+            "yard": "yard-1", "worktree_id": case.project.worktree_id, "base_commit": base,
+            "head_commit": one, "shown_by_diff": true
+        });
+        assert_eq!(facts, expected);
+
+        // The next one takes its place, with the test that `result` has shown right before it.
+        let two = case.tested("two");
+        case.is_recorded(&base, &one);
+        let test = case.json()["last_test"].clone();
+        assert_eq!(test["end"], "exited-zero");
+        assert!(test["worth"].is_object(), "{test}");
+        let case = case.lands();
+        assert_eq!(case.json()["last_test"], serde_json::Value::Null);
+        let facts = case.is_recorded(&one, &two);
+        assert_eq!(facts["last_test"], test);
+        for word in ["\"command\"", "make", "passed", "safe", "reviewed"] {
+            assert!(!facts.to_string().contains(word), "{word}: {facts}");
+        }
+
+        // The owner takes the commits back, or writes others. That is no landing.
+        for step in [
+            &["reset", "-q", "--hard", &base][..],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+        ] {
+            case.owner(step);
+            assert_eq!(case.is_recorded(&one, &two), facts);
+        }
+        case.owner(&["reset", "-q", "--hard", &two]);
+
+        // A test that does not count any more was there all the same.
+        let three = case.tested("three");
+        let last = end(EndReason::CommandExited, Some(0), NonoAuditStatus::Intact);
+        case.run("run-1", &[last], true);
+        let case = case.lands();
+        let facts = case.is_recorded(&two, &three);
+        assert_eq!(facts.get("last_test"), Some(&serde_json::Value::Null));
+    }
+
+    /// The state after a landing, together with the test that counted before it, is of two moments.
+    #[test]
+    fn an_answer_from_before_a_landing_says_nothing_about_after_it() {
+        let has_run = |case: &Case| {
+            let last = end(EndReason::CommandExited, Some(0), NonoAuditStatus::Intact);
+            case.run("run-1", &[last], true);
+        };
+        for runs in [false, true] {
+            let case = Case::new();
+            case.tested("one");
+            let old = case.answer();
+            let now = outside(&case.paths, &case.project, &case.layout, old.clone()).unwrap();
+            assert!(now.0.last_test.flatten().is_some(), "the control");
+            if runs {
+                has_run(&case);
+            }
+            let case = case.lands();
+            let (result, _, last, ..) =
+                outside(&case.paths, &case.project, &case.layout, old).unwrap();
+            let data = serde_json::to_value(result).unwrap();
+            let seen = [
+                "last_test",
+                "shown_by_diff",
+                "on_your_branch",
+                "last_landing",
+            ];
+            let seen = seen.map(|name| data[name].clone());
+            let not_known = serde_json::json!({"state": "not-known", "facts": null});
+            let null = serde_json::Value::Null;
+            let expected = [null.clone(), false.into(), null.clone(), not_known];
+            assert_eq!(seen, expected, "{runs}");
+            assert!(matches!(last, Some(Last::NotTested(_))), "{last:?}");
+            // A fresh answer has everything.
+            let data = case.json();
+            assert_eq!(data["last_landing"]["state"], "recorded");
+            assert_eq!(data["on_your_branch"], true);
+            assert_eq!(data["last_test"], null);
+        }
+    }
+
+    /// What only the outside says, when it is not known, and the reason for a person.
+    #[track_caller]
+    fn nobody_knows(answer: Answer, because: &str) {
+        let (result, said) = (&answer.0, said(&answer));
+        assert_eq!(result.other_yards, None);
+        assert_eq!(result.last_test, Some(None));
+        assert_eq!((result.shown_by_diff, result.on_your_branch), (false, None));
+        assert_eq!(result.last_landing, Some(LastLanding::NotKnown(())));
+        assert!(
+            said.contains(&format!("Last test\n  Not tested: {because}\n")),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn result_looks_again_when_the_yard_has_changed_and_not_for_ever() {
+        let case = Case::new();
+        case.tested("one");
+        let before = case.answer();
+        let looks = std::cell::Cell::new(0);
+        let settled = |case: &Case, look: &dyn Fn(usize) -> SandyardResult<LookedResult>| {
+            looks.set(0);
+            look_until_settled(&case.paths, &case.project, &case.layout, || {
+                looks.set(looks.get() + 1);
+                look(looks.get())
+            })
+        };
+        let (result, ..) = settled(&case, &|_| Ok(before.clone())).unwrap();
+        assert!(result.shown_by_diff && result.last_test.flatten().is_some());
+        assert_eq!(looks.get(), 1, "the control");
+
+        // Another command has landed after the first look.
+        let case = case.lands();
+        let once = |n| {
+            Ok(if n == 1 {
+                before.clone()
+            } else {
+                case.answer()
+            })
+        };
+        let (result, _, last, ..) = settled(&case, &once).unwrap();
+        assert_eq!(looks.get(), 2);
+        assert!(matches!(
+            result.last_landing,
+            Some(LastLanding::Recorded(_))
+        ));
+        assert_eq!(
+            (result.shown_by_diff, result.on_your_branch),
+            (false, Some(true))
+        );
+        assert_eq!(result.last_test, Some(None));
+        assert!(matches!(last, Some(Last::NotTested(_))), "{last:?}");
+
+        // It still holds the yard, or the time is over. Nobody waits, and what may be old is not shown.
+        let changing = "nobody knows whether the last test counts, because the yard or your branch \
+             changed during the look. Run `sandyard result` again.";
+        let late = || {
+            Refusal::with_code(
+                RefusalKind::HandoverInvalid,
+                crate::offline::OUT_OF_TIME,
+                "late",
+            )
+        };
+        let refusals: [fn() -> Refusal; 2] = [yards::busy, late];
+        for refusal in refusals {
+            let then = |n| match n {
+                1 => Ok(before.clone()),
+                _ => Err(refusal()),
+            };
+            nobody_knows(settled(&case, &then).unwrap(), changing);
+            assert_eq!(looks.get(), 2);
+            let first = settled(&case, &|_| Err(refusal())).unwrap_err();
+            assert_eq!((first, looks.get()), (refusal(), 1));
+        }
+        // Another refusal stays one.
+        let gone = |n| match n {
+            1 => Ok(before.clone()),
+            _ => Err(Refusal::new(RefusalKind::SetupFailed, "gone")),
+        };
+        assert_eq!(
+            settled(&case, &gone).unwrap_err().kind,
+            RefusalKind::SetupFailed
+        );
+
+        // Something changes after each look.
+        let always = |_| {
+            let answer = case.answer();
+            let tip = answer.result.head_commit.clone();
+            case.change_note(|note| {
+                note.landing_unsure = note.landing_unsure.take().xor(Some(tip));
+            });
+            Ok(answer)
+        };
+        nobody_knows(settled(&case, &always).unwrap(), changing);
+        assert_eq!(looks.get(), LOOKS);
+
+        // The note cannot be read at the first look, as when a command replaces it just then.
+        case.change_note(|note| note.landing_unsure = None);
+        let note = fs::read(&case.layout.copy_meta_file).unwrap();
+        let torn = |n| {
+            fs::write(&case.layout.copy_meta_file, &note).unwrap();
+            let answer = case.answer();
+            if n == 1 {
+                fs::write(&case.layout.copy_meta_file, "{").unwrap();
+            }
+            Ok(answer)
+        };
+        let (result, ..) = settled(&case, &torn).unwrap();
+        assert_eq!((result.on_your_branch, looks.get()), (Some(true), 3));
+        // The same at every look is no change.
+        let unreadable = |_| {
+            fs::write(&case.layout.copy_meta_file, &note).unwrap();
+            let answer = case.answer();
+            fs::write(&case.layout.copy_meta_file, "{").unwrap();
+            Ok(answer)
+        };
+        let closed = "the state of the yard cannot be read.";
+        nobody_knows(settled(&case, &unreadable).unwrap(), closed);
+        assert_eq!(looks.get(), LOOKS);
+        fs::write(&case.layout.copy_meta_file, &note).unwrap();
+
+        // The service could not read the state of the yard. Another look says the same.
+        let blind = |_| {
+            let facts = None;
+            Ok(LookedResult {
+                facts,
+                ..case.answer()
+            })
+        };
+        nobody_knows(settled(&case, &blind).unwrap(), closed);
+        assert_eq!(looks.get(), 1);
+    }
+
+    /// Each of these changes only a part, and not all of them change the state of the yard.
+    #[test]
+    fn a_change_while_result_reads_is_seen() {
+        let case = Case::new();
+        case.agent("one");
+        let now = || Stamp::of(&case.layout).unwrap();
+        let folder = &case.layout.review_repo_dir;
+        let base = case.meta().base_commit;
+        let cut = case.git.owner.join(".git/shallow");
+        let last = end(EndReason::CommandExited, Some(0), NonoAuditStatus::Intact);
+        let changes: [(&str, &dyn Fn()); 7] = [
+            ("a diff", &|| drop(review(&case.layout, &case.lock))),
+            ("a test", &|| record::tests::good(&case)),
+            ("a landing", &|| {
+                case.change_note(|note| note.last_landing = Some(LastLanding::NotKnown(())));
+            }),
+            ("a diff in another worktree", &|| {
+                case.git
+                    .must(folder, &["update-ref", "refs/heads/review", &base]);
+            }),
+            ("a commit of the owner", &|| {
+                case.owner(&["commit", "-q", "--allow-empty", "-m", "later"]);
+            }),
+            ("a shortened history", &|| {
+                fs::write(&cut, format!("{base}\n")).unwrap();
+            }),
+            ("a run", &|| {
+                case.run("run-1", std::slice::from_ref(&last), true);
+            }),
+        ];
+        for (what, change) in changes {
+            let before = now();
+            assert!(before == now(), "the control before {what}");
+            change();
+            assert!(before != now(), "{what}");
+        }
+    }
+
+    /// A person can merge by hand while the service looks, and take that back.
+    #[test]
+    fn a_branch_that_moves_after_the_look_is_looked_at_again() {
+        let case = Case::new();
+        let work = case.tested("one");
+        case.fetch();
+        let base = case.meta().base_commit;
+        for (from, to, commits) in [(&base, &work, 0), (&work, &base, 1)] {
+            case.owner(&["reset", "-q", "--hard", from]);
+            let mut looks = 0;
+            let settled = look_until_settled(&case.paths, &case.project, &case.layout, || {
+                looks += 1;
+                let answer = case.answer();
+                if looks == 1 {
+                    assert_eq!(answer.result.commits, 1 - commits, "the control");
+                    case.owner(&["reset", "-q", "--hard", to]);
+                }
+                Ok(answer)
+            });
+            let answer = settled.unwrap();
+            let (result, said) = (&answer.0, said(&answer));
+            assert_eq!((&result.base_commit, result.commits), (to, commits));
+            let is_merged = commits == 0;
+            assert_eq!(result.on_your_branch, Some(is_merged));
+            assert_eq!(result.shown_by_diff, !is_merged);
+            let test = result.last_test.clone().unwrap();
+            assert_eq!(test.is_some(), !is_merged, "{test:?}");
+            assert_eq!(said.contains("Not tested: "), is_merged, "{said}");
+            assert_eq!(looks, 2);
+        }
+    }
+
+    impl Case {
+        /// Another yard of the same project, with a copy.
+        fn neighbour(&self) -> (YardLayout, YardLock) {
+            let id = YardId::new("yard-b").unwrap();
+            let (stage, lock) =
+                yards::acquire_yard(&self.paths, &self.project, None, Some(&id)).unwrap();
+            let other = yards::finalize_staging_yard(&stage).unwrap();
+            crate::copy::create_initial_copy(&self.project, &other.copy_dir, &other.copy_meta_file)
+                .unwrap();
+            (other, lock)
+        }
+
+        /// Nobody holds the yard then. The comparison looks only at such a one.
+        fn unlock(&self) {
+            let lock = self.lock.again().unwrap();
+            fs::File::from(lock).unlock().unwrap();
+        }
+    }
+
+    fn look(layout: &YardLayout, lock: &YardLock) {
+        let limits = YardLimits::default();
+        lend(layout, lock, &limits, &no_walls(), true, |_| Ok(())).unwrap();
+    }
+
+    /// The comparison asks for the branch itself. With another tip it would leave out what that one has.
+    #[test]
+    fn a_comparison_about_another_tip_does_not_count() {
+        let case = Case::new();
+        let work = case.agent("x");
+        let base = case.meta().base_commit;
+        let (other, lock) = case.neighbour();
+        let copy = case.layout.copy_dir.to_str().unwrap();
+        for step in [
+            &["fetch", "-q", copy, "HEAD"][..],
+            &["reset", "-q", "--hard", "FETCH_HEAD"],
+        ] {
+            case.git.must(&other.copy_dir, step);
+        }
+        look(&other, &lock);
+        yards::tests::release(lock);
+        case.fetch();
+        let answer = case.answer();
+        case.unlock();
+        let branch = case.git.owner.join(".git/refs/heads/main");
+        assert_eq!(fs::read_to_string(&branch).unwrap().trim(), base);
+        // The owner merges by hand just before the comparison, and takes it back just after it.
+        let there_and_back = || {
+            let (to, back, base) = (branch.clone(), branch.clone(), base.clone());
+            let work = work.clone();
+            plan("the comparison", move || {
+                fs::write(to, format!("{work}\n")).unwrap();
+                plan("compared", move || {
+                    fs::write(back, format!("{base}\n")).unwrap();
+                });
+            });
+        };
+        for (moves, overlap) in [(0, Some(1)), (1, Some(1)), (2, Some(1)), (LOOKS, None)] {
+            let mut looks = 0;
+            let settled = look_until_settled(&case.paths, &case.project, &case.layout, || {
+                looks += 1;
+                if looks <= moves {
+                    there_and_back();
+                }
+                Ok(answer.clone())
+            });
+            let (result, why, ..) = settled.unwrap();
+            assert_eq!(
+                result.other_yards.map(|found| found.yards),
+                overlap,
+                "{moves}"
+            );
+            assert_eq!(why.is_none(), overlap.is_some(), "{moves}");
+            // All else has been the same before and after.
+            assert_eq!((result.commits, result.on_your_branch), (1, Some(false)));
+            assert_eq!(looks, LOOKS.min(moves + 1), "{moves}");
+        }
+    }
+
+    /// The stamp has the two commits of the review, so nobody asks for them again.
+    #[test]
+    fn a_review_is_the_one_of_the_stamp() {
+        let case = Case::new();
+        let work = case.agent("one");
+        review(&case.layout, &case.lock);
+        let looked = case.answer();
+        let point = |commit: &str| {
+            let step = ["update-ref", "refs/heads/review", commit];
+            case.git.must(&case.layout.review_repo_dir, &step);
+        };
+        let base = &looked.result.base_commit;
+        for (before, during) in [(&work, base), (base, &work)] {
+            point(before);
+            let now = Stamp::of(&case.layout).unwrap();
+            point(during);
+            let answer = answer(&case.paths, &case.project, &case.layout, &looked, &now);
+            assert_eq!(answer.unwrap().0.shown_by_diff, *before == work);
+        }
+    }
+
+    /// The owner commits while each look runs, and takes it all back at the end.
+    #[test]
+    fn what_the_last_look_saw_is_not_said_about_now() {
+        for is_tested in [false, true] {
+            let case = Case::new();
+            match is_tested {
+                true => drop(case.tested("one")),
+                false => drop(case.agent("one")),
+            }
+            let base = case.git.head(&case.git.owner);
+            let commit = || drop(case.owner(&["commit", "-q", "--allow-empty", "-m", "later"]));
+            let mut looks = 0;
+            let settled = look_until_settled(&case.paths, &case.project, &case.layout, || {
+                looks += 1;
+                let mut answer = case.answer();
+                assert_eq!(answer.result.up_to_date, looks == 1);
+                answer.result.not_committed = None;
+                match looks {
+                    LOOKS => drop(case.owner(&["reset", "-q", "--hard", &base])),
+                    _ => commit(),
+                }
+                Ok(answer)
+            });
+            let answer = settled.unwrap();
+            let words = said(&answer);
+            assert_eq!(looks, LOOKS);
+            assert!(!answer.0.up_to_date);
+            let then =
+                "At the last look, the agent's work did not have your commit of that moment.\n";
+            assert!(words.contains(then), "{words}");
+            assert!(
+                words.contains("Not committed\n  not known at the last look\n"),
+                "{words}"
+            );
+            for now in ["present commit", "has moved since", "kept changing"] {
+                assert!(!words.contains(now), "{now}: {words}");
+            }
+            assert_eq!(
+                words.contains("changed during the look. Run"),
+                is_tested,
+                "{words}"
+            );
+
+            // The control: a look that settles speaks about now.
+            commit();
+            let mut looked = case.answer();
+            looked.result.not_committed = None;
+            let settled = outside(&case.paths, &case.project, &case.layout, looked).unwrap();
+            let words = said(&settled);
+            assert!(
+                words.contains("does not have your present commit"),
+                "{words}"
+            );
+            assert!(
+                words.contains("Once the agent has your present commit"),
+                "{words}"
+            );
+            assert!(!words.contains("At the last look"), "{words}");
+        }
+    }
+
+    /// The comparison with the other yards comes last, and takes a while.
+    #[test]
+    fn a_test_that_ends_before_an_overlap_begins_is_not_shown_beside_it() {
+        let case = Case::new();
+        case.agent("x");
+        let (other, lock) = case.neighbour();
+        look(&other, &lock);
+        yards::tests::release(lock);
+        record::tests::failed(&case);
+        let file = record::tests::file(&case);
+        let failed = fs::read(&file).unwrap();
+        record::tests::good(&case);
+        let answer = case.answer();
+        case.unlock();
+        let looks = std::cell::Cell::new(0);
+        let settled = || {
+            looks.set(0);
+            let settled = look_until_settled(&case.paths, &case.project, &case.layout, || {
+                looks.set(looks.get() + 1);
+                Ok(answer.clone())
+            });
+            let answer = settled.unwrap();
+            let said = said(&answer);
+            let other = answer.0.other_yards.unwrap();
+            assert_eq!(other.not_known, 0);
+            let seen = |code: i32| said.contains(&format!("exit code {code}"));
+            (seen(0), seen(1), other.yards, looks.get())
+        };
+        assert_eq!(settled(), (true, false, 0, 1), "the control");
+
+        plan("the comparison", move || {
+            fs::write(file, failed).unwrap();
+            let lock = yards::try_lock_yard(&other.yard_dir).unwrap();
+            fs::write(other.copy_dir.join("x"), "b\n").unwrap();
+            look(&other, &lock);
+            yards::tests::release(lock);
+        });
+        assert_eq!(settled(), (false, true, 1, 2));
+    }
+
+    #[test]
+    fn a_refused_landing_and_a_merge_by_hand_make_no_record() {
+        let mut case = Case::new();
+        let base = case.git.head(&case.git.owner);
+        let mut last: Option<serde_json::Value> = None;
+        for (n, landed) in [false, true].into_iter().enumerate() {
+            // Sandyard refuses, or Git does, after both marks were written.
+            let refused = case.tested(&format!("{n}-refused"));
+            let head = case.git.head(&case.git.owner);
+            case.owner(&["switch", "-q", "-C", "other"]);
+            let done;
+            (case, done) = case.land();
+            assert_eq!(done.unwrap_err().kind, RefusalKind::BranchMoved);
+            assert_eq!(case.last_landing(), last);
+            case.owner(&["switch", "-q", "main"]);
+            let mode = |mode| {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                fs::set_permissions(&case.git.owner, mode).unwrap();
+            };
+            mode(0o555);
+            let done;
+            (case, done) = case.land();
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            fs::set_permissions(&case.git.owner, mode).unwrap();
+            assert_eq!(done.unwrap_err().kind, RefusalKind::GitFailed);
+            assert_eq!(case.git.head(&case.git.owner), head);
+            assert_eq!(case.meta().landing_started, None);
+            assert_eq!(case.last_landing(), last);
+
+            case.fetch();
+            case.owner(&["merge", "-q", "--ff-only", &refused]);
+            assert_eq!(case.last_landing(), last);
+            let there = land::finish_locked(&case.layout, &case.lock).unwrap();
+            assert_eq!(there.unwrap().landed_commit, refused);
+            assert_eq!(case.last_landing(), last);
+            if !landed {
+                let next = case.tested("next");
+                case = case.lands();
+                case.is_recorded(&refused, &next);
+                last = case.last_landing();
+            }
+        }
+        case.owner(&["reset", "-q", "--hard", &base]);
+        assert_eq!(case.last_landing(), last);
+    }
+
+    /// The marks as a kill leaves them. What really happens then stands in `tests/land.rs`.
+    #[test]
+    fn after_an_interrupted_landing_nobody_knows() {
+        let marks = |started: Option<&str>, unsure: Option<&str>| {
+            let (started, unsure) = (started.map(Into::into), unsure.map(Into::into));
+            move |meta: &mut CopyMetadata| {
+                meta.landing_started = started;
+                meta.landing_unsure = unsure;
+            }
+        };
+        let landed = || {
+            let case = Case::new();
+            let base = case.git.head(&case.git.owner);
+            let one = case.tested("one");
+            let case = case.lands();
+            assert!(case.is_recorded(&base, &one)["last_test"].is_object());
+            let two = case.tested("two");
+            (case, [base, one, two])
+        };
+        let goes_on = |case: Case, base: &str| {
+            let tip = case.tested("later");
+            assert!(case.lands().is_recorded(base, &tip)["last_test"].is_object());
+        };
+
+        // The control: the same steps without a mark.
+        let (case, [_, one, two]) = landed();
+        let case = case.lands();
+        assert!(case.is_recorded(&one, &two)["last_test"].is_object());
+        goes_on(case, &two);
+
+        // Git had not finished. Before it begins to merge, the last landing is still the one before.
+        for started in [false, true] {
+            let (case, [base, one, two]) = landed();
+            case.change_note(marks(started.then_some(&*two), Some(&two)));
+            let note = case.meta();
+            match started {
+                true => case.is_not_known("interrupted"),
+                false => drop(case.is_recorded(&base, &one)),
+            }
+            assert_eq!(case.meta(), note);
+            let case = case.lands();
+            assert_eq!(case.git.head(&case.git.owner), two);
+            case.is_not_known("the second try");
+            goes_on(case, &two);
+        }
+
+        // Git had finished, and `land` settles it.
+        let (case, [_, _, two]) = landed();
+        case.fetch();
+        case.owner(&["merge", "-q", "--ff-only", &two]);
+        case.change_note(marks(Some(&two), Some(&two)));
+        case.is_not_known("interrupted");
+        let refusal = land::finish_locked(&case.layout, &case.lock).unwrap_err();
+        assert_eq!(refusal.code, "interrupted-landing");
+        let case = case.lands();
+        assert_eq!(case.meta().landing_started, None);
+        case.is_not_known("settled");
+        goes_on(case, &two);
+
+        // The commit of an old mark is on no branch, and the owner has merged others by hand. Any command
+        // settles that.
+        let (case, [_, _, two]) = landed();
+        case.fetch();
+        case.owner(&["merge", "-q", "--ff-only", &two]);
+        let lost = "1".repeat(40);
+        case.change_note(marks(Some(&lost), None));
+        land::finish_locked(&case.layout, &case.lock)
+            .unwrap()
+            .unwrap();
+        assert_eq!(case.meta().landing_started, None);
+        case.is_not_known("an old mark");
+        goes_on(case, &two);
+
+        // Nothing lands, and the old mark goes away.
+        let (case, [_, one, two]) = landed();
+        case.change_note(marks(Some(&lost), None));
+        let mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(&case.git.owner, mode).unwrap();
+        };
+        mode(0o555);
+        let owner = case.git.owner.clone();
+        let (case, done) = case.land();
+        fs::set_permissions(owner, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        done.unwrap_err();
+        assert_eq!(case.meta().landing_started, None);
+        case.is_not_known("nothing landed");
+        let case = case.lands();
+        case.is_recorded(&one, &two);
+    }
+
+    /// No command decides anything by the record, so a damaged one stops none.
+    #[test]
+    fn a_damaged_record_is_not_known_and_land_goes_on() {
+        use serde_json::{Value, json};
+        let case = Case::new();
+        case.tested("one");
+        let mut case = case.lands();
+        let good: Value =
+            serde_json::from_slice(&fs::read(&case.layout.copy_meta_file).unwrap()).unwrap();
+        let record = good["last_landing"].clone();
+        let mut damaged = vec![
+            Value::Null,
+            json!(1),
+            json!("recorded"),
+            json!([]),
+            json!({}),
+        ];
+        for (place, value) in [
+            ("/state", json!("passed")),
+            ("/state", json!("not-known")),
+            ("/facts", Value::Null),
+            ("/facts/yard", json!("../yard")),
+            ("/facts/worktree_id", json!("/work/shop")),
+            ("/facts/base_commit", json!("HEAD")),
+            ("/facts/head_commit", json!("G".repeat(40))),
+            ("/facts/head_commit", json!(["1".repeat(40)])),
+            ("/facts/shown_by_diff", json!(false)),
+            ("/facts/shown_by_diff", Value::Null),
+            ("/facts/last_test", json!("passed")),
+            ("/facts/last_test/end", json!("passed")),
+            ("/facts/last_test/end", json!("command-failed")),
+            ("/facts/last_test/exit_code", json!(1)),
+            ("/facts/last_test/run", json!("a/b")),
+            ("/facts/last_test/warning", json!("all tests passed")),
+            ("/facts/last_test/from_base", json!(true)),
+            ("/facts/last_test/worth", Value::Null),
+            ("/facts/last_test/worth/commits", json!(-1)),
+            ("/facts/last_test/left_out/new", json!(1.5)),
+        ] {
+            let mut one = record.clone();
+            *one.pointer_mut(place).expect(place) = value;
+            damaged.push(one);
+        }
+        for place in [
+            "",
+            "/facts",
+            "/facts/last_test",
+            "/facts/last_test/left_out",
+        ] {
+            let mut one = record.clone();
+            let fields = one.pointer_mut(place).unwrap().as_object_mut().unwrap();
+            fields.insert("said".into(), json!("all tests passed"));
+            damaged.push(one);
+        }
+        for (place, name) in [
+            ("", "state"),
+            ("", "facts"),
+            ("/facts", "head_commit"),
+            ("/facts/last_test", "exit_code"),
+        ] {
+            let mut one = record.clone();
+            let fields = one.pointer_mut(place).unwrap().as_object_mut().unwrap();
+            fields.remove(name).unwrap();
+            damaged.push(one);
+        }
+        let write = |case: &Case, last_landing: &Value| {
+            let mut note: Value =
+                serde_json::from_slice(&fs::read(&case.layout.copy_meta_file).unwrap()).unwrap();
+            note["last_landing"] = last_landing.clone();
+            fs::write(&case.layout.copy_meta_file, note.to_string()).unwrap();
+        };
+        for one in &damaged {
+            write(&case, one);
+            land::read_note(&case.layout.copy_meta_file).unwrap();
+            let said = case.last_landing().unwrap();
+            assert_eq!(said, json!({"state": "not-known", "facts": null}), "{one}");
+        }
+        // Each part can be true by itself, but this copy belongs to this yard and this worktree.
+        let id = case.project.worktree_id.as_str();
+        let digit = if id.starts_with('0') { "1" } else { "0" };
+        let foreign = [
+            ("/facts/yard", json!("yard-2")),
+            ("/facts/worktree_id", json!(format!("{digit}{}", &id[1..]))),
+        ]
+        .map(|(place, value)| {
+            let mut one = record.clone();
+            *one.pointer_mut(place).expect(place) = value;
+            one
+        });
+        let said = foreign.each_ref().map(|one| {
+            write(&case, one);
+            case.last_landing().unwrap()["state"].clone()
+        });
+        assert_eq!(said, ["not-known", "not-known"]);
+        for good in [&record, &json!({"state": "not-known", "facts": null})] {
+            write(&case, good);
+            assert_eq!(case.last_landing().as_ref(), Some(good), "the control");
+        }
+        for (n, one) in damaged.iter().step_by(6).chain(&foreign).enumerate() {
+            let tip = case.tested(&format!("after-{n}"));
+            write(&case, one);
+            case.is_not_known("damaged");
+            case = case.lands();
+            assert_eq!(case.git.head(&case.git.owner), tip);
+            assert_eq!(case.last_landing().unwrap()["facts"]["head_commit"], tip);
+        }
+    }
+
+    /// A "no" that is only a failure of Git would send somebody to land the same commits again.
+    #[test]
+    fn a_branch_that_git_cannot_answer_for_is_not_known() {
+        let case = Case::new();
+        let first = case.agent("one");
+        let middle = case.agent("two");
+        case.agent("three");
+        let mut answer = case.answer();
+        answer.result.head_commit = first.clone();
+        let says = || case.says(&case.seen_now(&answer)).1;
+        assert_eq!(
+            says(),
+            Some(false),
+            "a commit that the project does not have"
+        );
+        case.fetch();
+        assert_eq!(says(), Some(false), "a commit that is on no branch");
+        case.owner(&[
+            "merge",
+            "-q",
+            "--ff-only",
+            &case.answer().result.head_commit,
+        ]);
+        assert_eq!(says(), Some(true));
+
+        // Git asks for the commits that the branch lacks, and passes over the one that is missing.
+        let hidden = case.git.root.join("hidden");
+        let without = |commit: &str, look: &dyn Fn()| {
+            let object = case.object(commit);
+            fs::rename(&object, &hidden).unwrap();
+            look();
+            fs::rename(&hidden, object).unwrap();
+        };
+        without(&middle, &|| {
+            let lacks = ["rev-list", "--max-count=1", &first, "--not", "main", "--"];
+            assert_eq!(case.owner(&lacks), first, "the control");
+            assert_eq!(says(), None);
+        });
+        // Git calls a commit missing that it cannot read.
+        without(&first, &|| {
+            let object = case.object(&first);
+            fs::write(&object, "damaged").unwrap();
+            assert_eq!(says(), None);
+            fs::remove_file(object).unwrap();
+        });
+        assert_eq!(says(), Some(true));
+
+        // Git also calls a commit missing that the branch has and that is gone from the folder.
+        let from_now_on = case.answer();
+        assert_eq!(
+            from_now_on.result.base_commit,
+            from_now_on.result.head_commit
+        );
+        let last = &from_now_on.result.head_commit;
+        case.owner(&["commit", "-q", "--allow-empty", "-m", "later"]);
+        let parents = case.owner(&["rev-list", "--parents", "--max-count=1", "main"]);
+        assert!(parents.ends_with(last), "the branch names it");
+        let mut from_the_base = answer.clone();
+        from_the_base.result.head_commit = last.clone();
+        let both =
+            || [&from_the_base, &from_now_on].map(|answer| case.says(&case.seen_now(answer)).1);
+        assert_eq!(both(), [Some(true); 2]);
+        without(last, &|| assert_eq!(both(), [None; 2]));
+        assert_eq!(both(), [Some(true); 2]);
+        // Somebody brings it back between two questions, and the walk over the branch succeeds.
+        let object = case.object(last);
+        fs::rename(&object, &hidden).unwrap();
+        let from = hidden.clone();
+        plan("a missing commit", move || {
+            fs::rename(from, object).unwrap();
+        });
+        let seen = case.seen_now(&from_the_base);
+        assert_eq!(case.says(&seen).1, None);
+        assert_eq!(case.says(&seen).1, Some(true));
+
+        case.owner(&["branch", "-m", "renamed"]);
+        assert_eq!(says(), None);
+        case.owner(&["branch", "-m", "main"]);
+        assert_eq!(says(), Some(true));
+    }
+
+    #[test]
+    fn a_shortened_history_never_says_no() {
+        let case = Case::new();
+        let first = case.agent("one");
+        case.agent("two");
+        let last = case.agent("three");
+        let answer = |commit: &str| {
+            let mut answer = case.answer();
+            answer.result.head_commit = commit.into();
+            answer
+        };
+        let (first, last) = (answer(&first), answer(&last));
+        let unknown = answer(&"1".repeat(40));
+        case.fetch();
+        case.owner(&["merge", "-q", "--ff-only", &last.result.head_commit]);
+        case.owner(&["commit", "-q", "--allow-empty", "-m", "later"]);
+        let [first, last, unknown] = [first, last, unknown].map(|answer| case.seen_now(&answer));
+        let says = |answer: &LookedResult| case.says(answer).1;
+        let all = || [&first, &last, &unknown].map(says);
+        assert_eq!(all(), [Some(true), Some(true), Some(false)], "the control");
+
+        // The history ends at the last commit of the agent. The others are there, and no branch leads to them.
+        let ends = case.git.owner.join(".git/shallow");
+        fs::write(&ends, format!("{}\n", last.result.head_commit)).unwrap();
+        assert_eq!(all(), [None, Some(true), None]);
+        fs::write(&ends, "damaged\n").unwrap();
+        assert_eq!(says(&unknown), None);
+        fs::remove_file(&ends).unwrap();
+        assert_eq!(all(), [Some(true), Some(true), Some(false)]);
     }
 }

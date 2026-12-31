@@ -2195,11 +2195,10 @@ if srv.getsockname()[1] == {host_secret_port}:
     srv.close()
     srv = srv2
 srv.listen(4)
-# Reserve an unused port number inside the yard by binding and immediately closing a socket.
+# Keep a second port bound without listening until the refusal has been checked.
 closed_sock = socket.socket()
 closed_sock.bind(('127.0.0.1', 0))
 closed_port = closed_sock.getsockname()[1]
-closed_sock.close()
 print(srv.getsockname()[1], closed_port, flush=True)
 conn, _ = srv.accept()
 data = b''

@@ -896,6 +896,17 @@ pub fn read_only_places(folders: &[PathBuf]) -> Vec<PathBuf> {
     folders.iter().map(place).collect()
 }
 
+/// The agent's own `~/env`, for reading, in the new home of a test. `env` was opened without following a
+/// link, and a home that already has something there is not a new one.
+pub(crate) fn env_for_a_test(env: CheckedDir, home: &CheckedDir) -> SandyardResult<VerifiedMount> {
+    let place = Path::new(crate::conda::INSIDE_PIXI_HOME);
+    let name = place.strip_prefix(INSIDE_YARD_HOME).map_err(refuse)?;
+    mkdir(&File::open(home.fd_path()).map_err(error)?, name)
+        .map_err(error)
+        .map_err(at(&home.path().join(name)))?;
+    Ok(read_only(CheckedHandle::Dir(env), place))
+}
+
 /// The folders of `--read-only`, read-only below `/var/ro`.
 fn read_only_mounts(dirs: Vec<CheckedDir>) -> SandyardResult<Vec<VerifiedMount>> {
     let paths: Vec<_> = dirs.iter().map(|dir| dir.path().to_owned()).collect();

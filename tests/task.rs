@@ -707,8 +707,18 @@ fn a_caller_that_stood_still_hears_the_exit_code() {
         until("the command works", PATIENCE, || begun.exists());
         fs::remove_file(begun).unwrap();
 
-        signal(caller.pid(), libc::SIGSTOP);
-        until("the output is dropped", PATIENCE, || was_dropped(&run));
+        // Allow for filling the pipes and scheduling, separately from the
+        // much longer wait for a whole start.
+        let limit = Duration::from_secs(LET_GO + 10);
+        let stopped = Instant::now();
+        pause(caller.pid());
+        until("the output is dropped", limit, || was_dropped(&run));
+        assert!(
+            stopped.elapsed() <= limit,
+            "output dropped too late: {what}"
+        );
+        let lock = File::open(owner.paths().yards_dir.join(YARD).join(".lock")).unwrap();
+        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
         if wakes_first {
             signal(caller.pid(), libc::SIGCONT);
             // Long enough to see that the supervisor has let go.
@@ -718,6 +728,9 @@ fn a_caller_that_stood_still_hears_the_exit_code() {
         fs::write(&finish, "").unwrap();
         if !wakes_first {
             proof(&owner, &run, None, Instant::now());
+            lock.try_lock()
+                .expect("yard still locked with caller stopped");
+            drop(lock);
             signal(caller.pid(), libc::SIGCONT);
         }
         let status = caller.end();
@@ -1069,7 +1082,7 @@ fn a_task_needs_a_time_limit_and_keeps_its_files() {
 /// Every one of a hundred stops has to be over in time, beside two other tasks. It takes long, so it
 /// is started alone.
 #[test]
-#[ignore = "takes a quarter of an hour, and the times mean something only when nothing else runs"]
+#[ignore = "not in ci.yml: only by hand, takes a quarter of an hour, and the times mean something only when nothing else runs"]
 fn a_hundred_stops_are_each_over_in_thirty_seconds() {
     let Some(owner) = Owner::with_patience(LET_GO) else {
         return;
@@ -2864,7 +2877,7 @@ fn undo_while_offline_question_waits_reports_not_known() {
                 "--",
                 "/bin/sh",
                 "-c",
-                "touch \"$HOME/started\" && sleep 1",
+                "touch ~/started && until test -e ~/finish; do sleep 0.05; done",
             ],
         ),
         b"",
@@ -2872,8 +2885,8 @@ fn undo_while_offline_question_waits_reports_not_known() {
     let run3 = new_run(&owner, &known);
     until("run3 command started", PATIENCE, || started_marker.exists());
     let pid = running.pid();
-    // SAFETY: `pid` is the owned `sandyard task` child process.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    pause(pid);
+    fs::write(owner.home("y-undo").join("finish"), "").unwrap();
     // Wait for the supervisor service of run3 to finish and release the yard lock.
     until("run3 service ended", PATIENCE, || {
         property(&unit(&run3), "ActiveState") == "inactive"
@@ -2887,8 +2900,7 @@ fn undo_while_offline_question_waits_reports_not_known() {
     assert_eq!(u_code, Some(0), "{u_out}{u_err}");
 
     // Resume the launcher: its offline question must detect the copy swap and report `not-known`.
-    // SAFETY: `pid` is still our paused child process.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    go_on(pid);
     let r3 = Harness::outcome(running, PATIENCE);
     assert_eq!(r3.status.code(), Some(15), "{:?}", r3.report);
     assert_eq!(r3.report.end, TaskEnd::NotKnown);

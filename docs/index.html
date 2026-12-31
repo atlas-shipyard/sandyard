@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sandyard — Isolated workspaces for coding agents on Linux</title>
-  <meta name="description" content="Run Claude Code, Codex, Grok Build, OMP or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Version 0.6.0.">
+  <meta name="description" content="Run Claude Code, Codex, Grok Build, OMP or another command-line agent in its own project copy. Control which servers it reaches and review commits before landing them. Version 0.7.0.">
   <meta property="og:title" content="Sandyard — Give your agent its own yard">
-  <meta property="og:description" content="An open-source Linux launcher for coding agents. Version 0.6.0.">
+  <meta property="og:description" content="An open-source Linux launcher for coding agents. Version 0.7.0.">
   <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
   <meta property="og:image:alt" content="Sandyard’s orange robot in a fenced island workspace">
   <link rel="icon" href="assets/fence.svg">
@@ -44,7 +44,7 @@
           <a href="install.html">Install <span aria-hidden="true">→</span></a>
           <a href="guide.html">Read the guide</a>
         </div>
-        <small><b>Version 0.6.0</b>. Before you rely on it, read <a href="limits.html">the limits of a yard</a>.</small>
+        <small><b>Version 0.7.0</b>. For this fast release we ran the complete tests on Ubuntu 24.04 and 26.04. We tried a first installation and run on both, on Arch and on Debian 13 desktop and server. We did not try Omarchy or run overnight tests. The last release with the full round of checks was 0.6.0. Before you rely on it, read <a href="limits.html">the limits of a yard</a>.</small>
       </div>
       <div class="scene" role="img" aria-label="Two fenced yards and the owner’s house. In the big yard, an orange robot works at its computer. In the second yard, a violet robot runs at its fence, which is there to stop it. At the gate of the big yard, the owner reads the finished work before it crosses the bridge to the house.">
         <img src="assets/scene.png" width="275" height="262" alt="">
@@ -99,7 +99,7 @@ Not committed, so the agent does not get:
         <section class="chapter">
           <div class="label">03 / Review</div>
           <h3>Look before it lands</h3>
-          <p>The agent commits inside the yard. Before anything touches your project folder, inspect the commits offline with <code>diff</code>, risks first.</p>
+          <p>The agent commits inside the yard. Before anything touches your project folder, inspect the commits offline with <code>diff</code>, risks first. With <code>test</code> you can run your tests on them first, in a closed copy without network.</p>
           <a href="guide.html">Follow a complete run →</a>
           <pre class="shell" style="--n:13"><code><b>sandyard diff</b>
 <span>Risks

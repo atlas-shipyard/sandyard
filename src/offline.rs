@@ -158,7 +158,7 @@ pub(crate) fn run_watched(
     run_watched_with_input(spec, binary, scratch, None, check, read)
 }
 
-fn run_watched_with_input(
+pub(crate) fn run_watched_with_input(
     spec: OfflineYardSpec,
     binary: &CheckedFile,
     scratch: &Path,
@@ -502,6 +502,9 @@ enum Job {
     Report,
     /// Only the facts about it for `sandyard result`. It records nothing either.
     Result,
+    /// The same once more in one command, because something has changed meanwhile. It has the rest of the time,
+    /// and does not wait for a yard that somebody holds.
+    ResultAgain { seconds: u64 },
     /// Read a stopped copy once, without finishing an exchange or preparing a review.
     Waiting {
         caller: u32,
@@ -517,6 +520,8 @@ enum Job {
     /// Duplicates a checkpoint of one copy into a fresh folder and swaps it in: the one with this
     /// number, or the newest.
     Undo { asked: Option<u64> },
+    /// Makes the duplicate and the package folders for a test, see [`crate::test::copy`].
+    TestCopy,
     /// Removes the yard of a run that has ended, unless something in it speaks against it.
     AfterRun,
     /// Finds every reason to keep a stopped yard, and repairs, writes and removes nothing in it.
@@ -534,7 +539,8 @@ impl Job {
             | Self::Result
             | Self::TaskFacts
             | Self::Checkpoint
-            | Self::Undo { .. } => LIMITS,
+            | Self::Undo { .. }
+            | Self::TestCopy => LIMITS,
             Self::Report => Self::Look { seconds: 120 }.limits(),
             Self::Waiting { seconds, .. } => Self::Look {
                 seconds: seconds.clamp(1, 4),
@@ -544,7 +550,7 @@ impl Job {
             Self::AfterRun | Self::Inspect | Self::Recheck | Self::Confirm => {
                 Self::Look { seconds: 300 }.limits()
             }
-            Self::Look { seconds } => YardLimits {
+            Self::Look { seconds } | Self::ResultAgain { seconds } => YardLimits {
                 runtime_limit_secs: seconds,
                 ..LIMITS
             },
@@ -562,11 +568,47 @@ impl Job {
             Self::Handover
             | Self::Report
             | Self::Result
+            | Self::ResultAgain { .. }
             | Self::Waiting { .. }
             | Self::TaskFacts
             | Self::Look { .. }
             | Self::Checkpoint
-            | Self::Undo { .. } => 1..=slots,
+            | Self::Undo { .. }
+            | Self::TestCopy => 1..=slots,
+        }
+    }
+
+    /// Takes the yard in the way that this job needs.
+    fn lock(
+        self,
+        paths: &SandyardPaths,
+        project: &ProjectIdentity,
+        yard: &YardId,
+    ) -> SandyardResult<(YardLayout, crate::yards::YardLock)> {
+        match self {
+            Self::Waiting { .. } => crate::yards::try_lock_yard_as_it_is(paths, project, yard),
+            // Repairs nothing, and finishes nothing that another command has begun.
+            Self::Inspect | Self::Recheck | Self::Confirm => {
+                crate::yards::lock_yard_as_it_is(paths, project, yard)
+            }
+            Self::ResultAgain { .. } => crate::yards::try_lock_existing_yard(paths, project, yard),
+            _ => crate::yards::lock_existing_yard(paths, project, None, Some(yard)),
+        }
+    }
+
+    /// The look for `sandyard result`, which has `spent` this time on earlier ones. All of them together have
+    /// the time of one.
+    fn result(spent: Option<Duration>) -> SandyardResult<Self> {
+        let Some(spent) = spent else {
+            return Ok(Self::Result);
+        };
+        match LIMITS.runtime_limit_secs.saturating_sub(spent.as_secs()) {
+            0 => Err(Refusal::with_code(
+                RefusalKind::HandoverInvalid,
+                OUT_OF_TIME,
+                "There is no time left for another look at the yard.",
+            )),
+            seconds => Ok(Self::ResultAgain { seconds }),
         }
     }
 }
@@ -723,6 +765,22 @@ struct Request {
     /// Only for [`Job::TaskFacts`].
     #[serde(default)]
     task: Option<TaskQuery>,
+    /// Only for [`Job::TestCopy`]: the empty folder for it.
+    #[serde(default)]
+    folder: Option<PathBuf>,
+    /// Only for [`Job::TestCopy`]: what comes from the owner's commit, see [`crate::test::from_base`].
+    #[serde(default)]
+    from_base: Vec<Vec<u8>>,
+}
+
+/// What only some jobs need to know, see [`Request`].
+#[derive(Default)]
+struct More {
+    after: Option<AfterRun>,
+    token: Option<String>,
+    task: Option<TaskQuery>,
+    folder: Option<PathBuf>,
+    from_base: Vec<Vec<u8>>,
 }
 
 fn encode(value: &impl serde::Serialize, limit: u64) -> SandyardResult<Vec<u8>> {
@@ -772,7 +830,13 @@ pub fn role() -> SandyardResult<()> {
         let nono = nono::KeptNono::at(&request.nono);
         nono.for_a_wall()?;
         let project = match request.job {
-            Job::Handover | Job::Report | Job::Result | Job::Waiting { .. } | Job::TaskFacts => {
+            Job::Handover
+            | Job::Report
+            | Job::Result
+            | Job::ResultAgain { .. }
+            | Job::Waiting { .. }
+            | Job::TaskFacts
+            | Job::TestCopy => {
                 crate::yards::identify_project_to_use(&request.paths, &request.project)?
             }
             Job::Checkpoint | Job::Undo { .. } => crate::yards::identify_project(&request.project)?,
@@ -784,21 +848,7 @@ pub fn role() -> SandyardResult<()> {
                 )?
             }
         };
-        let (layout, lock) = match request.job {
-            Job::Waiting { .. } => {
-                crate::yards::try_lock_yard_as_it_is(&request.paths, &project, &request.yard)?
-            }
-            // Repairs nothing, and finishes nothing that another command has begun.
-            Job::Inspect | Job::Recheck | Job::Confirm => {
-                crate::yards::lock_yard_as_it_is(&request.paths, &project, &request.yard)?
-            }
-            _ => crate::yards::lock_existing_yard(
-                &request.paths,
-                &project,
-                None,
-                Some(&request.yard),
-            )?,
-        };
+        let (layout, lock) = (request.job).lock(&request.paths, &project, &request.yard)?;
         match request.job {
             Job::Inspect => serde_json::to_value(inspect_held(
                 &request.paths,
@@ -840,14 +890,16 @@ pub fn role() -> SandyardResult<()> {
             Job::Report => serde_json::to_value(crate::report::after_a_run_locked(
                 &layout, &lock, &limits, &nono,
             )?),
-            Job::Result => serde_json::to_value(crate::result::facts_locked_with_look(
-                &request.paths,
-                &project,
-                &layout,
-                &lock,
-                &limits,
-                &nono,
-            )?),
+            Job::Result | Job::ResultAgain { .. } => {
+                serde_json::to_value(crate::result::facts_locked(
+                    &request.paths,
+                    &project,
+                    &layout,
+                    &lock,
+                    &limits,
+                    &nono,
+                )?)
+            }
             Job::Waiting { caller, serial, .. } => {
                 let stage = waiting_stage(&request.paths, caller, serial);
                 let _using_stage = hold_stage(&stage)?;
@@ -901,6 +953,18 @@ pub fn role() -> SandyardResult<()> {
                 &nono,
                 asked,
             )?),
+            Job::TestCopy => {
+                let folder = request.folder.as_ref();
+                let folder = folder.ok_or_else(|| invalid("No folder for the test."))?;
+                let yard = (&request.paths, &project, &layout, &lock);
+                serde_json::to_value(crate::test::copy::make_locked(
+                    yard,
+                    &limits,
+                    &nono,
+                    folder,
+                    &request.from_base,
+                )?)
+            }
         }
         .map_err(invalid)
     };
@@ -935,6 +999,99 @@ pub(crate) fn start_outcome(
     answer.unwrap_or_else(no_answer)
 }
 
+/// Makes the duplicate and the package folders for a test in this folder, which is private and empty.
+/// After an error the folder is empty again. Ctrl-C waits for that as for the cleanup of `diff`.
+///
+/// The yard is free again afterwards. So whoever starts the test takes the lock back, and compares the
+/// commit and [`crate::test::copy::TestCopy::facts`].
+pub fn test_copy(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    folder: &Path,
+) -> SandyardResult<crate::test::copy::TestCopy> {
+    test_copy_from_base(paths, yard, project, folder, &[])
+}
+
+/// The same, with these files and folders from the owner's base commit. The names are those of
+/// [`crate::test::from_base::names`].
+pub fn test_copy_from_base(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    folder: &Path,
+    from_base: &[Vec<u8>],
+) -> SandyardResult<crate::test::copy::TestCopy> {
+    // What is in it already is not from this call, and stays.
+    crate::test::copy::check_new(folder)?;
+    let late = terminal::LateEnd::hold();
+    let more = More {
+        folder: Some(folder.into()),
+        from_base: from_base.into(),
+        ..More::default()
+    };
+    let answer = in_a_thread_with::<crate::test::copy::CopyWithWorth>(
+        Job::TestCopy,
+        paths,
+        yard,
+        project,
+        more,
+    );
+    let (answer, _) = stop_when(&answer, || terminal::asked_to_end().is_err());
+    let mut answer = answer.unwrap_or_else(no_answer);
+    if let Err(asked) = terminal::asked_to_end() {
+        // Also when the service was faster: nobody will use what it has made.
+        answer = Err(asked);
+    }
+    if let Err(refusal) = &mut answer {
+        // A service that was stopped could not do it, and one that has done it has left nothing.
+        crate::test::copy::remove_unfinished(folder, refusal);
+    }
+    drop(late);
+    terminal::end_if_asked();
+    answer.map(|both| both.copy)
+}
+
+/// Like [`test_copy`], for `sandyard test`: runs under an active [`terminal::StopLine`] (never
+/// re-raising signals) and returns both [`crate::test::copy::TestCopy`] and its bounded
+/// [`crate::test::worth::Worth`].
+pub(crate) fn test_copy_with_worth(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    folder: &Path,
+    from_base: &[Vec<u8>],
+) -> SandyardResult<(crate::test::copy::TestCopy, crate::test::worth::Worth)> {
+    crate::test::copy::check_new(folder)?;
+    let more = More {
+        folder: Some(folder.into()),
+        from_base: from_base.into(),
+        ..More::default()
+    };
+    let answer = in_a_thread_with::<crate::test::copy::CopyWithWorth>(
+        Job::TestCopy,
+        paths,
+        yard,
+        project,
+        more,
+    );
+    let (answer, _) = stop_when(&answer, || {
+        terminal::StopLine::was_asked() || terminal::asked_to_end().is_err()
+    });
+    let mut answer = answer.unwrap_or_else(no_answer);
+    if terminal::StopLine::was_asked() || terminal::asked_to_end().is_err() {
+        answer = Err(Refusal::with_code(
+            RefusalKind::InternalError,
+            "stopped",
+            "The test was stopped before it started.",
+        ));
+    }
+    if let Err(refusal) = &mut answer {
+        crate::test::copy::remove_unfinished(folder, refusal);
+    }
+    answer.map(|both| (both.copy, crate::test::worth::Worth::from_wire(both.worth)))
+}
+
 /// Asks while the caller looks for a Ctrl-C.
 fn in_a_thread<T: serde::de::DeserializeOwned + Send + 'static>(
     job: Job,
@@ -942,12 +1099,22 @@ fn in_a_thread<T: serde::de::DeserializeOwned + Send + 'static>(
     yard: &YardId,
     project: &Path,
 ) -> Receiver<SandyardResult<T>> {
+    in_a_thread_with(job, paths, yard, project, More::default())
+}
+
+fn in_a_thread_with<T: serde::de::DeserializeOwned + Send + 'static>(
+    job: Job,
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    more: More,
+) -> Receiver<SandyardResult<T>> {
     let (send, answer) = std::sync::mpsc::channel();
     let (paths, yard, project) = (paths.clone(), yard.clone(), project.to_owned());
     let place = printed::place();
     std::thread::spawn(move || {
         printed::set(place);
-        let _ = send.send(call(job, &paths, &yard, &project));
+        let _ = send.send(call_about(job, &paths, &yard, &project, more));
     });
     answer
 }
@@ -965,15 +1132,18 @@ pub(crate) fn report(
     call(Job::Report, paths, yard, project)
 }
 
-/// The facts for [`crate::result`]. Ctrl-C waits for cleanup as for `diff`.
+/// The facts for [`crate::result`]. Ctrl-C waits for cleanup as for `diff`. `spent` is the time of the command
+/// up to here, when this is not its first look.
 pub(crate) fn result(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
+    spent: Option<Duration>,
 ) -> SandyardResult<crate::result::LookedResult> {
+    let job = Job::result(spent)?;
     // Like diff, restore the caller's signal handling before comparing yards.
     let late = terminal::LateEnd::hold();
-    let answer = in_a_thread(Job::Result, paths, yard, project);
+    let answer = in_a_thread(job, paths, yard, project);
     let (answer, _) = stop_when(&answer, || terminal::asked_to_end().is_err());
     drop(late);
     terminal::end_if_asked();
@@ -1102,15 +1272,11 @@ pub(crate) fn task_facts(
     project: &Path,
     query: TaskQuery,
 ) -> SandyardResult<crate::task::report::TaskWorkFacts> {
-    call_about(
-        Job::TaskFacts,
-        paths,
-        yard,
-        project,
-        None,
-        None,
-        Some(query),
-    )
+    let more = More {
+        task: Some(query),
+        ..More::default()
+    };
+    call_about(Job::TaskFacts, paths, yard, project, more)
 }
 
 /// Looks into every copy of the yard, and ends after this time. Nothing is changed.
@@ -1151,7 +1317,11 @@ pub(crate) fn remove_after_run(
     project: &Path,
     after: AfterRun,
 ) -> SandyardResult<Retention> {
-    call_about(Job::AfterRun, paths, yard, project, Some(after), None, None)
+    let more = More {
+        after: Some(after),
+        ..More::default()
+    };
+    call_about(Job::AfterRun, paths, yard, project, more)
 }
 
 /// Finds every reason to keep a stopped yard in its own offline service, under the lock of the yard.
@@ -1169,8 +1339,11 @@ pub(crate) fn recheck(
     project: &Path,
     token: &ReviewToken,
 ) -> SandyardResult<Rechecked> {
-    let token = Some(token.to_string());
-    call_about(Job::Recheck, paths, yard, project, None, token, None)
+    let more = More {
+        token: Some(token.to_string()),
+        ..More::default()
+    };
+    call_about(Job::Recheck, paths, yard, project, more)
 }
 
 /// Removes the yard if it is still exactly what the review token stands for, see
@@ -1181,8 +1354,11 @@ pub(crate) fn confirm(
     project: &Path,
     token: &ReviewToken,
 ) -> SandyardResult<Confirmed> {
-    let token = Some(token.to_string());
-    call_about(Job::Confirm, paths, yard, project, None, token, None)
+    let more = More {
+        token: Some(token.to_string()),
+        ..More::default()
+    };
+    call_about(Job::Confirm, paths, yard, project, more)
 }
 
 /// Set by [`stop_when`] when Ctrl-C arrives while a worker thread is waiting for an offline
@@ -1313,9 +1489,9 @@ fn whole_answer_to<T: serde::de::DeserializeOwned>(
         // writes next to nothing, and it removes nothing.
         if matches!(
             job,
-            Job::Handover | Job::Report | Job::Result | Job::TaskFacts
+            Job::Handover | Job::Report | Job::Result | Job::ResultAgain { .. } | Job::TaskFacts
         ) && let Err(e) = crate::yards::identify_project(project)
-            .and_then(|project| crate::yards::lock_existing_yard(paths, &project, None, Some(yard)))
+            .and_then(|project| job.lock(paths, &project, yard))
             .and_then(|(layout, lock)| crate::handover::cleanup_handover(&layout, &lock))
             && job != Job::TaskFacts
             && stage_of_this_call_remains(paths, yard, before)
@@ -1353,7 +1529,7 @@ fn still_at_work(job: Job) -> &'static str {
             "Sandyard is still looking at the work in the yard. Ctrl-C ends only \
              this look, and nothing is lost."
         }
-        Job::Result | Job::TaskFacts => {
+        Job::Result | Job::ResultAgain { .. } | Job::TaskFacts => {
             "Sandyard is still looking at the work in the yard. Ctrl-C ends this \
              command, and nothing is lost."
         }
@@ -1377,6 +1553,10 @@ fn still_at_work(job: Job) -> &'static str {
         Job::Checkpoint => {
             "Sandyard is still saving the checkpoint. Ctrl-C ends this command, \
              and the copy stays as it is."
+        }
+        Job::TestCopy => {
+            "Sandyard is still making the copy for the test. Ctrl-C ends this command, \
+             and the agent's copy stays as it is."
         }
         Job::Undo { .. } => {
             "Sandyard is still restoring the checkpoint. Ctrl-C ends this \
@@ -1590,7 +1770,7 @@ fn acquire_place_with(
 }
 
 /// Queue parameters, overridable only in debug builds for measurements and control tests.
-fn queue_settings(paths: &SandyardPaths) -> (usize, Duration) {
+fn queue_settings(paths: &SandyardPaths) -> (usize, Duration, bool) {
     #[cfg(debug_assertions)]
     if let Ok(text) = fs::read_to_string(paths.config_file.with_file_name("test-offline-queue")) {
         let mut slots = SLOTS;
@@ -1608,10 +1788,14 @@ fn queue_settings(paths: &SandyardPaths) -> (usize, Duration) {
                 slots = n;
             }
         }
-        return (slots, max_wait);
+        return (
+            slots,
+            max_wait,
+            text.split_whitespace().any(|word| word == "measure"),
+        );
     }
     let _ = paths;
-    (SLOTS, WAIT_MAX)
+    (SLOTS, WAIT_MAX, false)
 }
 
 fn verify_offline_cpu_weight() -> SandyardResult<()> {
@@ -1715,7 +1899,7 @@ fn call<T: serde::de::DeserializeOwned>(
     yard: &YardId,
     project: &Path,
 ) -> SandyardResult<T> {
-    call_about(job, paths, yard, project, None, None, None)
+    call_about(job, paths, yard, project, More::default())
 }
 
 struct QueueConfig<'a> {
@@ -1769,7 +1953,7 @@ fn ask_service(
     job: Job,
     tell: &mut (dyn FnMut(&str) + Send),
 ) -> SandyardResult<Asked> {
-    if terminal::LateEnd::is_held() {
+    if terminal::LateEnd::is_held() || terminal::StopLine::is_held() {
         // The Ctrl-C of the terminal goes to the whole group. It must not end `systemd-run` before the
         // service has ended, because nobody can clean up until then.
         command.process_group(0);
@@ -1846,9 +2030,7 @@ fn call_about<T: serde::de::DeserializeOwned>(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
-    after: Option<AfterRun>,
-    token: Option<String>,
-    task: Option<TaskQuery>,
+    more: More,
 ) -> SandyardResult<T> {
     // The same question as before a run, because an offline yard needs the same helper and rule.
     if let Some(problem) = crate::setup::installation_problem() {
@@ -1858,7 +2040,7 @@ fn call_about<T: serde::de::DeserializeOwned>(
         env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| invalid("No user runtime directory."))?;
     let exe = env::current_exe().map_err(invalid)?;
     let program = crate::service::executable(&exe)?;
-    let (slots, max_wait) = queue_settings(paths);
+    let (slots, max_wait, _measure) = queue_settings(paths);
     let (unit, max_wait) = match job {
         Job::Waiting { caller, serial, .. } => (
             format!("sandyard-offline-{caller}-{serial}.service"),
@@ -1868,6 +2050,8 @@ fn call_about<T: serde::de::DeserializeOwned>(
     };
     let slots_folder = slots_dir()?;
     let quiet = job == Job::TaskFacts;
+    #[cfg(debug_assertions)]
+    let queued_at = Instant::now();
     call_about_in(
         QueueConfig {
             dir_path: &slots_folder,
@@ -1883,6 +2067,15 @@ fn call_about<T: serde::de::DeserializeOwned>(
             }
         },
         || {
+            // Measure the actual wait independently of the counter that limits it.
+            #[cfg(debug_assertions)]
+            if _measure && job == Job::Inspect {
+                let _ = writeln!(
+                    io::stderr(),
+                    "offline queue ns: {}",
+                    queued_at.elapsed().as_nanos()
+                );
+            }
             let limits = job.limits();
             let mut request = encode(
                 &Request {
@@ -1893,15 +2086,21 @@ fn call_about<T: serde::de::DeserializeOwned>(
                     // The service checks it, before its first wall.
                     nono: nono::locate_nono()?,
                     place: printed::place(),
-                    after,
-                    token,
-                    task,
+                    after: more.after,
+                    token: more.token,
+                    task: more.task,
+                    folder: more.folder,
+                    from_base: more.from_base,
                 },
                 REQUEST,
             )?;
             request.push(b'\n');
             stop_waiting()?;
-            let before = matches!(job, Job::Handover | Job::Report | Job::Result)
+            let has_stage = matches!(
+                job,
+                Job::Handover | Job::Report | Job::Result | Job::ResultAgain { .. }
+            );
+            let before = has_stage
                 .then(|| stage_stamp(&handover_stage(paths, yard)))
                 .flatten();
             let command = systemd_run_command(&unit, &limits, &runtime_dir, program);
@@ -1922,6 +2121,7 @@ fn call_about<T: serde::de::DeserializeOwned>(
                 let what = match job {
                     Job::Checkpoint => "The offline yard, which saves the checkpoint,",
                     Job::Undo { .. } => "The offline yard, which restores the checkpoint,",
+                    Job::TestCopy => "The offline yard, which makes the copy for the test,",
                     _ => "The offline yard, in which Git reads the agent's copy,",
                 };
                 let runtime = Some(Path::new(&runtime_dir));
@@ -1939,8 +2139,10 @@ fn call_about<T: serde::de::DeserializeOwned>(
                     }
                 });
                 // Only these answers tell a limit of time apart from an error.
-                if matches!(job, Job::Recheck | Job::Confirm | Job::Waiting { .. })
-                    && ran_out_of_time(&text)
+                if matches!(
+                    job,
+                    Job::Recheck | Job::Confirm | Job::Waiting { .. } | Job::ResultAgain { .. }
+                ) && ran_out_of_time(&text)
                 {
                     refusal.code = OUT_OF_TIME.into();
                 }
@@ -1981,8 +2183,9 @@ fn how_it_ended(ended: &std::process::ExitStatus, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FINE, Job, handover_stage, how_it_ended, invalid, nothing_keeps_git_waiting, reply,
-        stage_stamp, still_at_work, until, wait_or_stop, whole_answer, whole_answer_to,
+        FINE, Job, LOOK, OUT_OF_TIME, ROLE, handover_stage, how_it_ended, invalid,
+        nothing_keeps_git_waiting, reply, stage_stamp, still_at_work, until, wait_or_stop,
+        whole_answer, whole_answer_to,
     };
     use crate::nono_words::CLOSE;
     use crate::{
@@ -1990,17 +2193,20 @@ mod tests {
         folders,
         result::tests::Case,
         terminal,
-        types::{LandResult, SafeGitOutput, SandyardResult},
+        types::{LandResult, RefusalKind, SafeGitOutput, SandyardResult},
         work::Part,
     };
     use std::{
+        env,
         fs::{self, File},
+        io::{self, Read},
         os::{
             fd::{AsRawFd, RawFd},
             unix::{fs::MetadataExt, net::UnixStream, process::CommandExt},
         },
         path::Path,
         process::{Command, Output, Stdio},
+        thread,
         time::{Duration, Instant},
     };
 
@@ -2338,7 +2544,7 @@ mod tests {
         let dir = private_tempdir();
         let paths = crate::types::SandyardPaths::with_base(dir.path());
         let yard = crate::types::YardId::new("test").unwrap();
-        let problem = super::result(&paths, &yard, dir.path()).unwrap_err();
+        let problem = super::result(&paths, &yard, dir.path(), None).unwrap_err();
         let expected = crate::setup::installation_problem()
             .unwrap_or_else(|| invalid("No user runtime directory."));
         assert_eq!(problem, expected);
@@ -2367,6 +2573,81 @@ mod tests {
         std::thread::spawn(ask).join().unwrap();
     }
 
+    /// Another test can still need what is there. Only a folder that was empty is emptied after an error.
+    #[test]
+    fn a_folder_that_is_not_empty_keeps_its_copy() {
+        let case = Case::new();
+        let folder = case.paths.runtime_dir.join("test");
+        crate::folders::ensure_private_dir(&folder).unwrap();
+        let ask = || {
+            let (yard, project) = (&case.layout.yard_id, &case.project.worktree_root);
+            super::test_copy(&case.paths, yard, project, &folder).unwrap_err()
+        };
+        std::fs::create_dir(folder.join("copy")).unwrap();
+        let e = ask();
+        assert!(folder.join("copy").exists(), "{e}");
+        assert!(e.message.contains("is not empty"), "{e}");
+    }
+
+    /// The first look waits for another reader like every command. A later one of the same command does not.
+    #[test]
+    fn a_later_look_does_not_wait_for_another_reader() {
+        const READER: &str = "SANDYARD_TEST_READER";
+        if let Some(yard) = env::var_os(READER) {
+            let lock = crate::yards::try_lock_yard(Path::new(&yard)).unwrap();
+            // Until the other process closes it.
+            let _ = io::stdin().read(&mut [0]);
+            crate::yards::tests::release(lock);
+            return;
+        }
+        let case = Case::new();
+        crate::yards::tests::release(case.lock);
+        let yard = &case.layout.yard_dir;
+        // The word in its command says that it only reads the yard for a command.
+        let name = "offline::tests::a_later_look_does_not_wait_for_another_reader";
+        let mut reader = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name, ROLE])
+            .env(READER, yard)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while !crate::yards::is_in_use(yard).unwrap() {
+            assert!(Instant::now() < end, "nobody reads");
+            thread::sleep(LOOK);
+        }
+        let wait = Duration::from_secs(5);
+        let asks = |job: Job| {
+            let begin = Instant::now();
+            let refusal = job.lock(&case.paths, &case.project, &case.layout.yard_id);
+            let kind = refusal.map(drop).unwrap_err().kind;
+            assert_eq!(kind, RefusalKind::YardBusy);
+            begin.elapsed()
+        };
+        let later = asks(Job::ResultAgain { seconds: 1 });
+        let first = asks(Job::Result);
+        drop(reader.stdin.take());
+        assert!(reader.wait().unwrap().success());
+        assert!(later < wait, "{later:?}");
+        assert!(first >= wait, "the control: {first:?}");
+    }
+
+    #[test]
+    fn all_looks_of_one_result_have_the_time_of_one() {
+        let after = |seconds| Job::result(Some(Duration::from_secs(seconds)));
+        assert_eq!(Job::result(None).unwrap(), Job::Result);
+        assert_eq!(Job::Result.limits().runtime_limit_secs, 900);
+        for (spent, left) in [(0, 900), (100, 800), (899, 1)] {
+            let job = after(spent).unwrap();
+            assert_eq!(job.limits().runtime_limit_secs, left);
+            assert_eq!(job.limits().memory_bytes, Job::Result.limits().memory_bytes);
+        }
+        for spent in [900, 5_000] {
+            assert_eq!(after(spent).unwrap_err().code, OUT_OF_TIME);
+        }
+    }
+
     #[test]
     fn a_slow_service_says_what_ctrl_c_ends() {
         let end = "Ctrl-C ends this command, and nothing is lost.";
@@ -2375,6 +2656,8 @@ mod tests {
         }
         // After a run, the command goes on without its report.
         assert!(still_at_work(Job::Report).contains("Ctrl-C ends only this look"));
+        let test = still_at_work(Job::TestCopy);
+        assert!(test.ends_with("Ctrl-C ends this command, and the agent's copy stays as it is."));
     }
 
     #[test]
@@ -2708,6 +2991,7 @@ mod tests {
             Job::Look { seconds: 1 },
             Job::Checkpoint,
             Job::Undo { asked: None },
+            Job::TestCopy,
         ];
         let patient = Duration::from_secs(60);
         for job in long {

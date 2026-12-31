@@ -30,6 +30,8 @@ use crate::routes::RouteKind;
 use std::sync::mpsc;
 
 #[doc(hidden)]
+pub mod closed;
+#[doc(hidden)]
 pub mod delivery;
 use delivery::{Delivery, Next, Source};
 
@@ -105,7 +107,7 @@ use crate::types::{
 };
 use crate::update::{NOT_NEEDED, update_copy};
 use crate::wall::{
-    INSIDE_CA_BUNDLE, build_mount_plan_showing, detect_ca_bundle, open_root_dir,
+    INSIDE_CA_BUNDLE, build_mount_plan_showing, detect_ca_bundle, env_for_a_test, open_root_dir,
     prepare_placeholders_with_git_route, protected_paths_for_run, read_only_places,
 };
 use crate::yards::{
@@ -446,13 +448,28 @@ pub fn run_with_steps(args: &SupervisorRoleArgs, after: After) -> SandyardResult
     printed::set(spec.place.clone());
     let mut session = create_supervisor_io(&spec.socket_path, spec.mode, spec.has_tty)?;
     session.set_run_id(spec.run_id.clone());
-    if spec.mode == RunMode::WaitedFor {
+    let is_test = spec.mode == RunMode::Test;
+    if is_test || spec.mode == RunMode::WaitedFor {
         session.watch_caller(caller(&bell, &spec)?);
     }
     let base = spec.layout.staging_dir.as_ref();
     let base = base.unwrap_or(&spec.layout.yard_dir);
     // Nothing is done in the yard without its lock. It is held until this process ends.
-    let lock = session.receive_yard_lock(&base.join(".lock"))?;
+    let paths = yards::resolved(&spec.paths)?;
+    let agents = paths.yard_dir(&spec.layout.yard_id).join(".lock");
+    let (lock, agents) =
+        session.receive_locks(&base.join(".lock"), is_test.then_some(agents.as_path()))?;
+    // Before anything is done for this run, and the launcher hears why.
+    let agent = closed::check(&spec, SandyardPaths::from_env)
+        .and_then(|()| agents.map(closed::Agent::of).transpose());
+    let agent = match agent {
+        Ok(agent) => agent,
+        Err(refusal) => {
+            let refused = refusal.clone();
+            let _ = session.send_message(&SupervisorMessage::Refused { refusal });
+            return Ok(RunOutcome::Refused(refused));
+        }
+    };
     let run_dir = spec.paths.runtime_dir.join(spec.run_id.as_str());
     let disk_backed = !spec.effective_rules.checksum_sha256.is_empty();
     let supervisor = Supervisor {
@@ -470,6 +487,7 @@ pub fn run_with_steps(args: &SupervisorRoleArgs, after: After) -> SandyardResult
         after,
         spec,
         lock,
+        agent,
         routes: RoutePlan::default(),
         delivery: None,
         starter_was_first: false,
@@ -1102,6 +1120,8 @@ struct Supervisor<'a> {
     journal: Journal,
     after: After<'a>,
     lock: YardLock,
+    /// Only in a test: what it has from the yard whose commit it tests, with the lock of that yard.
+    agent: Option<closed::Agent>,
     /// The routes of this run, made at step 4.
     routes: RoutePlan,
     /// Ports bound at the start, held until the yard takes them.
@@ -1439,10 +1459,12 @@ impl Supervisor<'_> {
         let watch = self.start_watch()?;
         let files = self.session.child_stdio()?;
         // A line in the middle would break the screen of an interactive run. Its launcher shows
-        // the same at the end.
+        // the same at the end. A test has no network and no switch opens a server for it, so its
+        // own report names blocked servers instead of writing `sandyard allow` hints into test
+        // output or `RUN.output`.
         let errors = match self.spec.mode {
             RunMode::Unattended | RunMode::WaitedFor => Some(never_waiting(&files.2)?),
-            RunMode::Interactive => None,
+            RunMode::Interactive | RunMode::Test => None,
         };
         let shown = File::from(files.2.try_clone().map_err(error)?);
         // The owner reads this before anything of the command, and also when a later step fails. If
@@ -1451,10 +1473,17 @@ impl Supervisor<'_> {
         let mut tell = |news: &str| {
             let _ = (&shown).write_all(format!("sandyard: {news}\n").as_bytes());
         };
+        if let Some(why) = self.agent.as_ref().and_then(|agent| agent.left_out) {
+            let _ = self.session.send_test_notice(&closed::without_env(why));
+        }
         let (copy_result, nono_result, pixi_result) = thread::scope(|scope| {
             let nono_check = scope.spawn(locate_and_verify_nono);
             let pixi_check = scope.spawn(crate::conda::locate_and_verify_pixi);
             let copy = during_start(Some(watch), || {
+                if self.agent.is_some() {
+                    // The duplicate is the one that is tested. Nothing new comes into it.
+                    return Ok(());
+                }
                 prepare_copy(&self.spec, &self.lock, &self.run_dir, self.after, &mut tell)
             });
             let nono = nono_check
@@ -1583,13 +1612,8 @@ impl Supervisor<'_> {
         let started = self.interruptible(|| {
             link.start_command_proven(files, start_command_time(), &mut never_ran)
         });
-        if started.is_err() && never_ran {
-            self.unmark_entered();
-        } else if started.is_err()
-            && self.spec.mode == RunMode::WaitedFor
-            && self.interrupted().ok().flatten().is_none()
-        {
-            self.start_failure = EndReason::SupervisorError;
+        if started.is_err() {
+            self.record_start_command_error(never_ran);
         }
         let (start, starter) = started?;
         self.journal.errors = errors;
@@ -1612,6 +1636,19 @@ impl Supervisor<'_> {
             _memory: memory,
             _time: time,
         })
+    }
+
+    /// Records the failure of `start_command_proven`: when the command is proven not to have run,
+    /// clears the entry mark; when it may have started in a waited-for run or test without a stop,
+    /// classifies the end as [`EndReason::SupervisorError`] ("not known") instead of `StartRefused`.
+    fn record_start_command_error(&mut self, never_ran: bool) {
+        if never_ran {
+            self.unmark_entered();
+        } else if matches!(self.spec.mode, RunMode::WaitedFor | RunMode::Test)
+            && self.interrupted().ok().flatten().is_none()
+        {
+            self.start_failure = EndReason::SupervisorError;
+        }
     }
 
     /// A new yard must not go when the supervisor dies between the start of the command and
@@ -1644,6 +1681,10 @@ impl Supervisor<'_> {
     }
 
     fn publish_run(&self) -> SandyardResult<()> {
+        if self.agent.is_some() {
+            // The folder of a test keeps no record, and the one of the agent's yard is only read.
+            return self.name_run(self.spec.run_id.as_str());
+        }
         // Do this before any visible activity, including a start that never reaches the copy.
         // A failed record write must not prevent use of the yard.
         let _ = yards::begin_run(
@@ -1669,7 +1710,8 @@ impl Supervisor<'_> {
         let emptied = self.clear_run();
         // Include the final lock stamp, also on refusal or detach. If the supervisor
         // dies here, the start still has no matching stop.
-        let ended_ok = self.control.is_some()
+        let ended_ok = self.agent.is_none()
+            && self.control.is_some()
             && emptied.is_ok()
             && yards::end_run(yard_root(&self.spec.layout), &self.lock, &self.spec.run_id).is_ok();
         if self.spec.access.rm && emptied.is_ok() {
@@ -1680,7 +1722,7 @@ impl Supervisor<'_> {
     }
 
     fn name_run(&self, name: &str) -> SandyardResult<()> {
-        if name.is_empty() {
+        if name.is_empty() && self.agent.is_none() {
             yards::mark_missing_run(yard_root(&self.spec.layout), &self.lock, &self.spec.run_id)?;
         }
         // Do not lose an earlier unrecorded name if writing the new one fails.
@@ -1748,7 +1790,7 @@ impl Supervisor<'_> {
         let mode = self.spec.mode;
         Ok(YardEnd(Box::new(move |by| {
             let letter = match (by, mode) {
-                (EndedBy::BrokenInput, _) | (_, RunMode::WaitedFor) => STOP,
+                (EndedBy::BrokenInput, _) | (_, RunMode::WaitedFor | RunMode::Test) => STOP,
                 (EndedBy::Launcher, RunMode::Interactive | RunMode::Unattended) => TERMINAL,
             };
             // A yard that an order to stop has ended already keeps that reason.
@@ -1829,14 +1871,18 @@ impl Supervisor<'_> {
         // Step 4 also checks the rule of a yard with pushing, outside of the yard (F76),
         // and runs the preset start-check hook (for example F94).
         // The launcher holds the upgrade guard for the whole start.
-        let routes = plan_told_routes(
-            paths,
-            project,
-            &layout.yard_id,
-            rules,
-            preset.map(|p| p.kind),
-            &self.spec.access,
-        )?;
+        let routes = match &self.agent {
+            // Not even a look at what the owner has stored for this project.
+            Some(_) => RoutePlan::default(),
+            None => plan_told_routes(
+                paths,
+                project,
+                &layout.yard_id,
+                rules,
+                preset.map(|p| p.kind),
+                &self.spec.access,
+            )?,
+        };
         if let Some(preset) = preset {
             let signed_in = crate::presets::has_sign_in(preset, &layout.yard_home)?;
             crate::presets::check_preset_start(&crate::presets::PresetStartCheck {
@@ -1856,7 +1902,11 @@ impl Supervisor<'_> {
             .pushing_target
             .as_ref()
             .map(|t| t.repository.as_str());
-        let protected_mounts = prepare_placeholders_with_git_route(&copy, &home, &protected, git)?;
+        let mut protected_mounts =
+            prepare_placeholders_with_git_route(&copy, &home, &protected, git)?;
+        if let Some(env) = self.agent.as_mut().and_then(|agent| agent.env.take()) {
+            protected_mounts.push(env_for_a_test(env, &home)?);
+        }
         if let (Some(preset), Some(key), Some(placeholder)) =
             (preset, routes.preset_key(), routes.preset_key_placeholder())
         {
@@ -1902,7 +1952,12 @@ impl Supervisor<'_> {
         let route_names = routes.names();
         // The only question about sockets in this start. The profile, the starter and the check of
         // the starter's answer all get this one decision.
-        let sockets = decide(preset.map(|p| p.kind), &anchor(&self.run_dir)?);
+        // A test has no preset, and gets the wall of the agent whose work it tests.
+        let kind = match &self.agent {
+            Some(agent) => agent.kind,
+            None => preset.map(|p| p.kind),
+        };
+        let sockets = decide(kind, &anchor(&self.run_dir)?);
         write_profile_with_routes(
             &profile,
             &listed,
@@ -2094,7 +2149,9 @@ impl Supervisor<'_> {
                     Some(&mut yard.model),
                 )))?;
                 self.sync_denied_from_disk(Some(&mut yard.filter), true)?;
-                let _ = self.session.enable_requests();
+                if self.agent.is_none() {
+                    let _ = self.session.enable_requests();
+                }
                 // Only now can we promise the ports. The command may already have filled its
                 // output pipe, so send the lines with Ready instead of writing into that pipe.
                 let newline = if self.spec.has_tty { "\r\n" } else { "\n" };
@@ -2198,6 +2255,10 @@ impl Supervisor<'_> {
     }
 
     fn has_disk_rules(&self) -> bool {
+        if self.agent.is_some() {
+            // A test has no server, and no file can give it one.
+            return false;
+        }
         let rules_file = self.active_rules_file();
         self.disk_backed
             || self.spec.paths.config_file.symlink_metadata().is_ok()
@@ -2553,6 +2614,12 @@ impl Supervisor<'_> {
             let Some((client, request)) = accepted else {
                 return Ok(());
             };
+            if self.agent.is_some() {
+                // Whatever it is, also a kind of request that comes later.
+                let refusal = crate::test::always_closed(Some(&self.spec.run_id));
+                client.reply(&ControlResponse::Refused { refusal });
+                continue;
+            }
             match request {
                 ControlRequest::AllowUntilStop { run, server } => {
                     let running = live
@@ -2871,7 +2938,7 @@ impl Supervisor<'_> {
             return closed(
                 NO_BLOCK_SEEN,
                 format!(
-                    "The filter of this run has not refused {server} earlier in this run, among the last {MAX_REFUSED_SERVERS} servers that it refused, so it stays closed. Let the agent try it once more, then allow it again."
+                    "The filter of this run has no unused refusal for {server} among the last {MAX_REFUSED_SERVERS} servers it refused. This request changed nothing. If the agent still cannot reach it, let it try once more before allowing it again."
                 ),
             );
         }
@@ -4178,6 +4245,7 @@ fn start_event_on(release: &str, spec: &SupervisorStartSpec) -> LogEvent {
         time: Timestamp::now(),
         run_id: spec.run_id.clone(),
         yard: spec.layout.yard_id.clone(),
+        worktree_id: crate::types::WorktreeId::new(&spec.project.worktree_id).ok(),
         preset: spec.effective_rules.preset,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         // The servers that the yard reaches directly, as the start message names them.
@@ -6033,6 +6101,7 @@ mod tests {
             after,
             spec,
             lock,
+            agent: None,
             delivery: None,
             starter_was_first: false,
             routes: RoutePlan::default(),
@@ -7679,6 +7748,68 @@ mod tests {
         }
     }
 
+    /// The same socket answers an ordinary run otherwise, see the tests around this one.
+    #[test]
+    fn a_test_refuses_every_order_and_reads_no_rules() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = waiting_supervisor(dir.path(), RunMode::Unattended, &mut after);
+        let config = s.spec.paths.config_file.clone();
+        ensure_private_dir(config.parent().unwrap()).unwrap();
+        fs::write(&config, "allowed_servers = [\"shop.example\"]\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(s.has_disk_rules());
+        let yard = dir.path().join("agent");
+        ensure_private_dir(&yard).unwrap();
+        let identity = yard.join("identity");
+        fs::write(
+            &identity,
+            r#"{"project_id":"p","preset":"omp","project":"/p"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+        s.agent = Some(closed::Agent::of(yards::try_lock_yard(&yard).unwrap()).unwrap());
+        // Also when somebody has opened everything else by mistake.
+        s.spec.live = true;
+        s.spec.access.model_server = Some("home".to_owned());
+        s.control = Some(ControlListener::bind(&s.spec.paths, &s.spec.run_id).unwrap());
+        s.load_start_rules_from_disk().unwrap();
+        s.spec.effective_rules.rules.allowed_servers.clear();
+        s.sync_denied_from_disk(None, false).unwrap();
+        let server = validate_server_target("shop.example").unwrap();
+        let (paths, run) = (s.spec.paths.clone(), s.spec.run_id.clone());
+        for request in [
+            ControlRequest::Allow {
+                server: server.clone(),
+            },
+            ControlRequest::AllowUntilStop {
+                run: run.clone(),
+                server: server.clone(),
+            },
+            ControlRequest::Deny { server },
+            ControlRequest::ModelOff,
+        ] {
+            let what = format!("{request:?}");
+            let (paths, run) = (paths.clone(), run.clone());
+            let client = thread::spawn(move || {
+                crate::control::send_control_request(&paths, &run, &request).unwrap()
+            });
+            let end = Instant::now() + Duration::from_secs(10);
+            while !client.is_finished() {
+                assert!(Instant::now() < end, "no answer to {what}");
+                s.handle_pending_control(None).unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            let ControlResponse::Refused { refusal } = client.join().unwrap() else {
+                panic!("{what} was not refused");
+            };
+            assert_eq!(refusal.code, "closed-test", "{what}");
+        }
+        assert!(s.spec.effective_rules.rules.allowed_servers.is_empty());
+        assert!(!s.model_turned_off && !s.has_disk_rules());
+    }
+
     /// `allow` through `RUN.ctl` in a `--live` run, without a yard. A name opens only when the
     /// rules files hold it: a server of the preset that the owner took away does not come back.
     /// A rules file that cannot be read leaves the name closed and the run going, and an `allow`
@@ -9087,6 +9218,19 @@ mod tests {
         assert!(refusal.message.contains("Port 80"), "{}", refusal.message);
         let refusal = s.allow_until_stop_refusal(&own, &good, true);
         assert_eq!(refusal.code, NO_BLOCK_SEEN);
+        assert!(
+            refusal
+                .message
+                .contains("no unused refusal for shop.example:443"),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("changed nothing")
+                && !refusal.message.contains("stays closed"),
+            "{}",
+            refusal.message
+        );
         keep_a_log(&mut s, dir2.path());
         s.journal
             .add(refused_event(
@@ -9479,7 +9623,7 @@ mod tests {
         let ask = |s: &mut Supervisor| s.allow_until_stop_refusal(&own, &shop, true).code;
         assert_eq!(ask(&mut s), NO_BLOCK_SEEN);
         let said = s.allow_until_stop_refusal(&own, &shop, true).message;
-        let bound = format!("earlier in this run, among the last {MAX_REFUSED_SERVERS} servers");
+        let bound = format!("among the last {MAX_REFUSED_SERVERS} servers it refused");
         assert!(said.contains(&bound) && !said.contains("lately"), "{said}");
 
         let forged = [
@@ -9998,5 +10142,136 @@ mod tests {
         let last = "10 more servers were allowed while this run started.";
         assert!(news[START_NEWS].starts_with(last), "{news:?}");
         assert!(s.news_of_the_start().is_empty());
+    }
+
+    /// A starter that dies after receiving the command's descriptors for a `RunMode::Test` run may
+    /// have already started the command, so the supervisor must record [`EndReason::SupervisorError`]
+    /// (`not-known`, exit 15) and never `StartRefused` (`not-started`, exit 12). When the starter
+    /// explicitly proves the command never ran (`refused`), it stays `StartRefused` (`not-started`).
+    #[test]
+    fn a_starter_that_dies_after_the_start_of_a_test_is_not_known_never_not_started() {
+        use crate::task::report::VerifiedLogFacts;
+        use crate::test::report::{TestEnd, assemble_test_report};
+        use std::os::unix::net::UnixStream;
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        for (reply, expected_reason, expected_end) in [
+            // Starter crashes/closes right after receiving `f`: command may have started -> not-known.
+            (None, EndReason::SupervisorError, TestEnd::NotKnown),
+            // Control: starter proves it refused before exec -> not-started.
+            (
+                Some(&b"checked\nstarted\nrefused\nno program\n"[..]),
+                EndReason::StartRefused,
+                TestEnd::NotStarted,
+            ),
+        ] {
+            let dir = tempfile::tempdir_in(&target).unwrap();
+            let mut after = |_| Ok(());
+            let (mut s, _launcher) =
+                waiting_supervisor(dir.path(), RunMode::Interactive, &mut after);
+            s.spec.mode = RunMode::Test;
+
+            let mut link = StartLink::new().unwrap();
+            let peer_fd = link.take_yard_output().unwrap();
+            let peer = UnixStream::from(peer_fd);
+            let starter = thread::spawn(move || {
+                // Receive initial ("r", [ready_in, mounts_out]) then ("f", [stdin, stdout, stderr, ...]).
+                let mut buf = [0u8; 64];
+                let mut fds = [0i32; 8];
+                let mut recv_one = |sock: &UnixStream, out_fds: &mut [i32; 8]| -> usize {
+                    let mut iov = libc::iovec {
+                        iov_base: buf.as_mut_ptr().cast(),
+                        iov_len: buf.len(),
+                    };
+                    let mut cmsg_space = [0u8; 128];
+                    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                    msg.msg_iov = &raw mut iov;
+                    msg.msg_iovlen = 1;
+                    msg.msg_control = cmsg_space.as_mut_ptr().cast();
+                    msg.msg_controllen = cmsg_space.len();
+                    // SAFETY: `sock` is a valid UnixStream and `msg` points to valid buffers.
+                    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut msg, 0) };
+                    assert!(n > 0, "recvmsg failed: {n}");
+                    let mut count = 0;
+                    // SAFETY: iterating valid cmsg headers returned by `recvmsg`.
+                    unsafe {
+                        let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
+                        while !c.is_null() {
+                            if (*c).cmsg_level == libc::SOL_SOCKET
+                                && (*c).cmsg_type == libc::SCM_RIGHTS
+                            {
+                                let data_len = (*c).cmsg_len - libc::CMSG_LEN(0) as usize;
+                                let nfds = data_len / std::mem::size_of::<i32>();
+                                let ptr = libc::CMSG_DATA(c).cast::<i32>();
+                                for i in 0..nfds {
+                                    if count < out_fds.len() {
+                                        out_fds[count] = std::ptr::read_unaligned(ptr.add(i));
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            c = libc::CMSG_NXTHDR(&raw const msg, c);
+                        }
+                    }
+                    count
+                };
+                let n1 = recv_one(&peer, &mut fds);
+                assert_eq!(n1, 2);
+                // SAFETY: `fds[0]` and `fds[1]` are fresh owned FDs received via `SCM_RIGHTS`.
+                let mut ready_in = unsafe { File::from_raw_fd(fds[0]) };
+                let _mounts_out = unsafe { File::from_raw_fd(fds[1]) };
+                let n2 = recv_one(&peer, &mut fds);
+                assert_eq!(n2, 5);
+                let _cmd_fds: Vec<File> = (0..n2)
+                    // SAFETY: fresh owned FDs received via `SCM_RIGHTS`.
+                    .map(|i| unsafe { File::from_raw_fd(fds[i]) })
+                    .collect();
+                if let Some(bytes) = reply {
+                    let _ = ready_in.write_all(bytes);
+                }
+                drop(ready_in);
+                drop(peer);
+            });
+
+            let devnull = || File::open("/dev/null").unwrap().into();
+            let mut never_ran = false;
+            let err = link
+                .start_command_proven(
+                    (devnull(), devnull(), devnull()),
+                    Duration::from_secs(2),
+                    &mut never_ran,
+                )
+                .unwrap_err();
+            starter.join().unwrap();
+            assert_eq!(never_ran, reply.is_some());
+            s.record_start_command_error(never_ran);
+            assert_eq!(s.start_failure, expected_reason);
+
+            let outcome = if s.start_failure == EndReason::SupervisorError {
+                Ok(RunOutcome::Finished(RunEnd {
+                    reason: s.start_failure,
+                    memory_cause: None,
+                    memory_held: None,
+                    exit_code: None,
+                    signal: None,
+                    nono_audit: NonoAuditStatus::Unavailable { detail: err.code },
+                    log_path: None,
+                    blocked_hints: Vec::new(),
+                }))
+            } else {
+                Ok(RunOutcome::Refused(err))
+            };
+            let report = assemble_test_report(
+                Some(s.spec.layout.yard_id.clone()),
+                Some(s.spec.run_id.clone()),
+                None,
+                None,
+                &outcome,
+                false,
+                false,
+                &VerifiedLogFacts::default(),
+            );
+            assert_eq!(report.end, expected_end);
+        }
     }
 }

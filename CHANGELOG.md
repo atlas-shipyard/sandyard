@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.0
+
+For this fast release we ran the complete tests on Ubuntu 24.04 and 26.04. We tried a first installation and run on
+both, on Arch and on Debian 13 desktop and server. We did not try Omarchy or run overnight tests. The last release
+with the full round of checks was 0.6.0.
+
+- **Test the work before you land it.** `sandyard test -- make test` runs your command on the agent's last
+  commit in a closed, throwaway copy, without network. It gets no sign-in or stored key, but it can read one that the
+  agent copied into the project. `--from-base` puts your own test files into the copy. `diff`, `land` and `result`
+  show how the last test ended. A test that passed is no review.
+  [How to use it](docs/commands.md#sandyard-test).
+- **More in `result --json`.** `shown_by_diff` says whether `diff` has shown the commits, `on_your_branch` whether
+  your branch has them, `last_test` how their test ended, and `last_landing` what the last `land` knew.
+- **Orca.** `tools/orca/yard-task` now names a `sandyard test` command for a yard with commits, also an agent's.
+- **Repaired.** A key pasted over two lines is refused, and nothing is stored. `key ls` shows a key file without a
+  Sandyard header, or with nothing after it, as `missing-secret`. After `undo`, `delete` and `prune` no longer count a
+  landed commit that you still have as not landed. For runs that 0.7 logs, `ls --waiting` keeps a worktree's end time
+  after runs in another one. `allow` no longer says both that a server stays closed and that this could not be
+  confirmed. `prove` says when its folder stays.
+- **Before updating.** You keep your yards. For a preset, Sandyard now looks for the agent in each of your `tool_dirs`
+  and its `bin` folder before the next one, so another program can start. `sandyard --version` now
+  [names the source](docs/install.md#build-the-archive-yourself) and no longer a commit.
+- **[Going back to 0.6](docs/install.md#going-back-to-06).** 0.6 does not show tests, and it can lose the record
+  of the last landing. Its `prune` keeps a yard that has been tested.
+
 ## 0.6.0
 
 A yard gives an agent an isolated Git copy of your branch. Landing brings reviewed commits back to your branch.

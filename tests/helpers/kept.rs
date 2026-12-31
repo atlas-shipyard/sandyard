@@ -24,8 +24,11 @@ pub fn kept(root: &Path) -> BTreeMap<PathBuf, String> {
             names
         } else if info.is_symlink() {
             format!("{:?}", fs::read_link(&path).unwrap())
-        } else {
+        } else if info.is_file() {
             format!("{:?}", fs::read(&path).unwrap())
+        } else {
+            // Reading a pipe would wait for somebody who writes. The rights name the kind.
+            String::new()
         };
         let state = format!(
             "{:o} {}:{} {} {} {}.{:09} {}.{:09} {content}",

@@ -265,6 +265,91 @@ fn empty_storage_and_malformed_arguments() {
 }
 
 #[test]
+fn previews_reject_limits_that_cannot_be_enforced() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path();
+    let project = base.join("project");
+    fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q", "--template=", "-b", "main"]);
+    git(
+        &project,
+        &[
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "first",
+        ],
+    );
+    for (flag, bound, suffix) in [
+        ("--max-processes", 4_194_304, ""),
+        (
+            "--time-limit",
+            u64::MAX / 1_000_000 - sandyard::service::END_ROOM_SECS,
+            "s",
+        ),
+    ] {
+        for n in [bound, bound + 1] {
+            let mut run = Command::new(PROGRAM);
+            run.env_clear()
+                .env("HOME", base)
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(&project)
+                .args([
+                    "run",
+                    "--dry-run",
+                    flag,
+                    &format!("{n}{suffix}"),
+                    "--",
+                    "true",
+                ]);
+            let text = preview(base, &mut run, (n > bound).then_some("invalid-rules"));
+            if n > bound {
+                assert!(text.contains(&bound.to_string()), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn preview_rejects_a_git_folder_that_cannot_supply_objects_at_handover() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path();
+    for name in ["ordinary", "line\nbreak", "line\rbreak"] {
+        let project = base.join(name);
+        fs::create_dir(&project).unwrap();
+        git(&project, &["init", "-q", "--template=", "-b", "main"]);
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "first",
+            ],
+        );
+        let mut run = Command::new(PROGRAM);
+        run.env_clear()
+            .env("HOME", base)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(project)
+            .args(["run", "--dry-run", "--", "true"]);
+        let expected = (name != "ordinary").then_some("unsupported-project");
+        let text = preview(base, &mut run, expected);
+        if expected.is_some() {
+            assert!(text.contains("without line breaks"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn preview_refuses_without_a_branch_or_a_commit() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let base = dir.path();

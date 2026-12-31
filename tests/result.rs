@@ -5,7 +5,7 @@ mod helpers;
 use helpers::{
     failpoints::{self, names},
     locks::wait_until_lock_free,
-    owner::{Owner, end, property, unit, wait},
+    owner::{Owner, end, kill_landing, property, unit, wait},
     terminal::Window,
 };
 use sandyard::{log::read_run_log, types::*, yards};
@@ -14,6 +14,9 @@ use std::{
     fs::{self, File},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -58,6 +61,15 @@ fn head(folder: &Path) -> String {
     failpoints::git(folder, &["rev-parse", "HEAD"])
         .trim()
         .to_owned()
+}
+
+/// The number of the worktree in the log of this run.
+fn worktree_in_log(owner: &Owner, run: &str) -> String {
+    let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
+    let Some(LogEvent::Start { worktree_id, .. }) = log.events.first() else {
+        panic!("{:?}", log.events);
+    };
+    worktree_id.as_ref().unwrap().as_str().to_owned()
 }
 
 /// The copy of a yard and the note about it.
@@ -161,7 +173,7 @@ exit 7"#,
     let yard = ["--yard", "first"];
     let (copy, note) = copy_of(&owner, "first");
     let untouched = fs::read(&note).unwrap();
-    let asked = || {
+    let asked = |shown_by_diff: bool| {
         let before = fs::read(&note).unwrap();
         let reviews = names(&owner.paths().reviews_dir);
         let (code, value, err) = result(&owner, &yard);
@@ -172,11 +184,14 @@ exit 7"#,
         }
         let expected = json!({
             "yard": "first",
+            "worktree_id": worktree_in_log(&owner, &run),
             "base_commit": base,
             "head_commit": head(&copy),
             "commits": 3,
             "files_changed": 5,
             "up_to_date": true,
+            "shown_by_diff": shown_by_diff,
+            "on_your_branch": false,
             "not_committed": nothing_left(),
             "other_yards": null,
             "run": {
@@ -204,7 +219,7 @@ exit 7"#,
         assert_eq!(names(&owner.paths().reviews_dir), reviews);
     };
 
-    asked();
+    asked(false);
     assert_eq!(fs::read(&note).unwrap(), untouched);
     let land = || end(owner.sandyard().arg("land").args(yard));
     let (code, _, err) = land();
@@ -218,7 +233,7 @@ exit 7"#,
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains(r"LAND-IT-NOW \x1b[2J\u{202e} 2"), "{out}");
     assert!(out.contains("  \"LAND-IT-NOW\" (1 commit)\n"), "{out}");
-    asked();
+    asked(true);
     let (code, _, err) = land();
     assert_eq!(code, Some(0), "{err}");
     assert_ne!(head(&project), base);
@@ -521,7 +536,7 @@ fn a_killed_diff_leaves_work_for_result_and_a_second_review() {
         .sandyard()
         .arg("diff")
         .stdout(File::create(&report).unwrap())
-        .stderr(std::process::Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let (code, _, err) = helpers::owner::words(wait(child));
@@ -608,11 +623,14 @@ fn a_yard_without_a_run_has_a_result_too() {
     assert_eq!(code, Some(0), "{err}");
     let expected = json!({
         "yard": "yard-1",
+        "worktree_id": project.worktree_id,
         "base_commit": base,
         "head_commit": base,
         "commits": 0,
         "files_changed": 0,
         "up_to_date": true,
+        "shown_by_diff": false,
+        "on_your_branch": true,
         "not_committed": nothing_left(),
         "other_yards": {"yards": 0, "files": 0, "not_known": 0},
         "run": null,
@@ -1432,8 +1450,8 @@ fn yard_stays_known_after_agent_merges_via_sync() {
              while ! git rev-parse -q --verify refs/sandyard/yours/main >/dev/null 2>&1; do sleep 0.05; done && \
              git merge -q -m merge refs/sandyard/yours/main",
         ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     failpoints::until("yard-b accepts exec", failpoints::GONE, || {
@@ -1633,4 +1651,628 @@ fn yard_stays_known_after_agent_resolves_conflict_and_warns_on_rewind() {
         .unwrap();
     assert_eq!(b_entry["unknown"], "commit-gone", "{e_json}");
     owner.nothing_is_left();
+}
+
+/// One yard with the name `work`, and the worktree in which its owner stands.
+struct Day {
+    owner: Owner,
+    project: PathBuf,
+}
+
+impl Day {
+    fn new() -> Option<Self> {
+        let owner = Owner::new()?;
+        let project = owner.base.join("project");
+        Some(Self { owner, project })
+    }
+
+    fn say(&self, words: &[&str]) -> (Option<i32>, String, String) {
+        end(self
+            .owner
+            .sandyard()
+            .args(words)
+            .args(["--yard", "work"])
+            .current_dir(&self.project))
+    }
+
+    fn must(&self, words: &[&str]) -> String {
+        let (code, out, err) = self.say(words);
+        assert_eq!(code, Some(0), "{words:?}: {out}{err}");
+        out
+    }
+
+    fn agent(&self, script: &str) {
+        let start = ["--yard", "work", "--", "/bin/sh", "-ec", script];
+        let (code, out, err) = end(self.owner.run(&start).current_dir(&self.project));
+        assert_eq!(code, Some(0), "{script}: {out}{err}");
+    }
+
+    fn commits(&self, name: &str) {
+        self.agent(&format!(
+            "echo {name} > {name}; git add {name}; git commit -qm {name}"
+        ));
+    }
+
+    fn test(&self) {
+        let words = ["test", "--yard", "work", "--", "true"];
+        let mut command = self.owner.sandyard();
+        let (code, out, err) = end(command.args(words).current_dir(&self.project));
+        assert_eq!(code, Some(0), "{out}{err}");
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        failpoints::git(&self.project, args)
+    }
+
+    fn layout(&self) -> YardLayout {
+        let project = yards::identify_project(&self.project).unwrap();
+        let yard = YardId::new("work").unwrap();
+        yards::find_existing_yard(&self.owner.paths(), &project, None, Some(&yard)).unwrap()
+    }
+
+    /// What `result --json` says: whether `diff` has shown these commits, whether the branch has them, and
+    /// whether a test is recorded and counts. Asking changes neither the review nor the record of the test.
+    #[track_caller]
+    fn is(&self, what: &str, shown: bool, on_your_branch: bool, tested: Option<bool>) {
+        let layout = self.layout();
+        let state = || {
+            let test = layout.copy_dir.with_extension("tested");
+            let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
+            let review = &layout.review_repo_dir;
+            let review = review.exists().then(|| failpoints::git(review, &refs));
+            let note = fs::read(&layout.copy_meta_file).unwrap();
+            (note, fs::read(test).ok(), review, head(&layout.copy_dir))
+        };
+        let before = state();
+        let mut command = self.owner.sandyard();
+        command.args(["result", "--json", "--yard", "work"]);
+        let (code, out, err) = end(command.current_dir(&self.project));
+        assert_eq!(code, Some(0), "{what}: {out}{err}");
+        assert_eq!(state(), before, "{what}");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        let schema = serde_json::from_str(include_str!("../docs/schema/result.json")).unwrap();
+        let schema = jsonschema::validator_for(&schema).unwrap();
+        assert!(schema.is_valid(&value), "{what}: {value}");
+        let data = &value["data"];
+        assert_eq!(data["head_commit"], head(&layout.copy_dir), "{what}");
+        assert_eq!(data["shown_by_diff"], shown, "{what}: {data}");
+        assert_eq!(data["on_your_branch"], on_your_branch, "{what}: {data}");
+        let test = data.get("last_test").map(Value::is_object);
+        assert_eq!(test, tested, "{what}: {data}");
+        // The number of the log, and no path anywhere.
+        let run = data["run"]["id"].as_str().unwrap();
+        assert_eq!(data["worktree_id"], worktree_in_log(&self.owner, run));
+        assert!(!out.contains('/'), "{what}: {out}");
+    }
+
+    /// `land` asks for the same review, and says so. This is only for a yard without any review: after a new
+    /// commit `land` still takes the ones before it that `diff` has shown.
+    #[track_caller]
+    fn is_not_landed(&self) {
+        let before = self.git(&["rev-parse", "HEAD"]);
+        let (code, out, err) = self.say(&["land"]);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+        assert!(
+            err.contains(&format!("{REFUSED}unreviewed-commit\n")),
+            "{err}"
+        );
+        let why = "Run `sandyard diff` first, because `land` only lands commits that it has shown. \
+                   A review in another worktree of this yard can replace the review here.";
+        assert!(err.contains(why), "{err}");
+        assert_eq!(self.git(&["rev-parse", "HEAD"]), before);
+    }
+}
+
+#[test]
+fn result_says_what_diff_has_shown_and_what_the_branch_has() {
+    let Some(day) = Day::new() else { return };
+    let (no, yes) = (Some(false), Some(true));
+    day.commits("one");
+    day.is("nothing was shown", false, false, None);
+    day.is_not_landed();
+    day.must(&["diff"]);
+    day.is("only a diff", true, false, None);
+    day.test();
+    day.is("a diff, then a test", true, false, yes);
+    day.agent("true");
+    day.is("a run without a commit", true, false, no);
+    day.commits("two");
+    day.is("a run with a commit", false, false, no);
+    day.test();
+    day.is("only a test", false, false, yes);
+    day.must(&["diff"]);
+    day.is("a test, then a diff", true, false, yes);
+
+    // The same commits come back with the undo, and the review does not.
+    day.must(&["checkpoint"]);
+    day.test();
+    day.is("a checkpoint, then a test", true, false, yes);
+    day.must(&["undo"]);
+    day.is("an undo", false, false, no);
+    day.is_not_landed();
+
+    // The branch goes on. `diff` has still shown these commits, until the agent has the new one too.
+    day.must(&["diff"]);
+    fs::write(day.project.join("mine"), "mine\n").unwrap();
+    day.git(&["add", "mine"]);
+    day.git(&["commit", "-qm", "mine"]);
+    day.is("a branch that has moved", true, false, no);
+    day.agent("true");
+    day.is("a new base", false, false, no);
+    day.is_not_landed();
+
+    // The control: with a review `land` takes them.
+    day.must(&["diff"]);
+    day.is("a diff of the new base", true, false, no);
+    day.must(&["land"]);
+    day.is("a landing", false, true, no);
+    day.owner.nothing_is_left();
+}
+
+#[test]
+fn result_does_not_take_a_merge_by_hand_or_a_sync_for_a_diff() {
+    let Some(day) = Day::new() else { return };
+    day.commits("one");
+    day.commits("two");
+    day.must(&["diff"]);
+    day.is("a diff", true, false, None);
+    let copy = day.layout().copy_dir;
+    day.git(&["fetch", "-q", copy.to_str().unwrap(), "HEAD"]);
+    day.git(&["merge", "-q", "--ff-only", "FETCH_HEAD~"]);
+    day.is("the first of two by hand", false, false, None);
+    day.git(&["merge", "-q", "--ff-only", "FETCH_HEAD"]);
+    day.is("all by hand", false, true, None);
+    let said = day.must(&["land"]);
+    assert!(said.contains("already contains"), "{said}");
+    day.is("noted by land", false, true, None);
+
+    // The agent merges what a sync has brought.
+    day.commits("three");
+    day.must(&["diff"]);
+    day.is("a diff before the sync", true, false, None);
+    let script = "echo ready; while ! git rev-parse -q --verify refs/sandyard/yours/main >/dev/null; \
+                  do sleep 0.05; done; git merge -q -m merge refs/sandyard/yours/main";
+    let out = day.owner.base.join("out");
+    let mut run = day
+        .owner
+        .run(&["--yard", "work", "--", "/bin/sh", "-ec", script]);
+    run.stdout(File::create(&out).unwrap());
+    let child = run.stderr(Stdio::piped()).spawn().unwrap();
+    failpoints::until("the command runs", Duration::from_secs(60), || {
+        fs::read_to_string(&out).unwrap().contains("ready")
+    });
+    fs::write(day.project.join("mine"), "mine\n").unwrap();
+    day.git(&["add", "mine"]);
+    day.git(&["commit", "-qm", "mine"]);
+    day.must(&["sync"]);
+    let ended = wait(child);
+    assert!(ended.status.success(), "{ended:?}");
+    day.is("a sync", false, false, None);
+    let (code, out, err) = day.say(&["land"]);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    assert!(err.contains(&format!("{REFUSED}branch-moved\n")), "{err}");
+
+    // One commit of the owner has all of it. The files are there, and these commits are not.
+    day.must(&["diff"]);
+    day.is("a diff after the sync", true, false, None);
+    day.git(&["fetch", "-q", copy.to_str().unwrap(), "HEAD"]);
+    day.git(&["merge", "-q", "--squash", "FETCH_HEAD"]);
+    day.git(&["commit", "-qm", "squash"]);
+    assert!(day.project.join("three").exists());
+    day.is("a squash", true, false, None);
+    day.owner.nothing_is_left();
+}
+
+/// The words that a record never has, whatever the agent writes.
+const NEVER: [&str; 5] = ["PLANTED", "passed", "safe", "reviewed", "unknown"];
+
+impl Day {
+    fn data(&self) -> Value {
+        let mut command = self.owner.sandyard();
+        command.args(["result", "--json", "--yard", "work"]);
+        let (code, out, err) = end(command.current_dir(&self.project));
+        assert_eq!(code, Some(0), "{out}{err}");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        let schema = serde_json::from_str(include_str!("../docs/schema/result.json")).unwrap();
+        let schema = jsonschema::validator_for(&schema).unwrap();
+        assert!(schema.is_valid(&value), "{value}");
+        value["data"].clone()
+    }
+
+    fn note(&self) -> Vec<u8> {
+        fs::read(self.layout().copy_meta_file).unwrap()
+    }
+
+    /// The last landing has no facts. Asking does not change the note.
+    #[track_caller]
+    fn is_not_known(&self, what: &str) {
+        let before = self.note();
+        let expected = json!({"state": "not-known", "facts": null});
+        assert_eq!(self.data().get("last_landing"), Some(&expected), "{what}");
+        assert_eq!(self.note(), before, "{what}");
+    }
+
+    /// The last landing has facts, also about a test.
+    #[track_caller]
+    fn is_recorded(&self, what: &str, base: &str, head: &str) -> Value {
+        let landing = self.data()["last_landing"].clone();
+        assert_eq!(landing["state"], "recorded", "{what}: {landing}");
+        let facts = &landing["facts"];
+        assert_eq!(facts["yard"], "work", "{what}");
+        assert_eq!(facts["base_commit"], base, "{what}: {landing}");
+        assert_eq!(facts["head_commit"], head, "{what}: {landing}");
+        assert_eq!(facts["last_test"]["end"], "exited-zero", "{what}");
+        landing
+    }
+
+    /// The agent works, `diff` shows it, and a test ends well. Returns the last commit.
+    fn shown_and_tested(&self, script: &str) -> String {
+        self.agent(script);
+        // The text of many files would fill the pipe of [`end`], and `diff` takes no output that nobody sees.
+        let shown = File::create(self.owner.base.join("shown")).unwrap();
+        let mut diff = self.owner.sandyard();
+        diff.args(["diff", "--yard", "work"]).stdout(shown);
+        let ended = diff.current_dir(&self.project).status();
+        assert!(ended.unwrap().success());
+        self.test();
+        assert!(self.data()["last_test"].is_object(), "a test that counts");
+        head(&self.layout().copy_dir)
+    }
+
+    /// Kills `land` after Git has moved the branch, or before that. The merge is long enough for both, and
+    /// when `land` was faster once, it gets new work.
+    fn killed(&self, has_merged: bool) -> String {
+        for n in 0..20 {
+            let from = head(&self.project);
+            let folder = format!("many-{has_merged}-{n}");
+            let tip = self.shown_and_tested(&format!(
+                "mkdir {folder}; for i in $(seq 1500); do echo $i > {folder}/$i; done; \
+                 git add -A; git commit -qm many"
+            ));
+            let mut land = self.owner.sandyard();
+            land.args(["land", "--yard", "work"])
+                .current_dir(&self.project);
+            let branch = self.project.join(".git/refs/heads/main");
+            let is_there = || fs::read_to_string(&branch).is_ok_and(|now| now.trim() == tip);
+            let note = self.layout().copy_meta_file;
+            let earlier = yards::read_copy_metadata(&note).unwrap().last_landing;
+            assert!(earlier.is_some(), "a record to compare with");
+            kill_landing(land, &note, |note| {
+                note.landing_started.is_some() && (!has_merged || is_there())
+            });
+            let note = yards::read_copy_metadata(&note).unwrap();
+            if note.landing_started.is_none() {
+                self.is_recorded("too late for a kill", &from, &tip);
+            } else if is_there() == has_merged {
+                assert_eq!(
+                    note.last_landing, earlier,
+                    "the record of the landing before"
+                );
+                return tip;
+            } else {
+                self.must(&["land"]);
+                self.is_not_known("another moment");
+            }
+        }
+        panic!("`land` was never killed at this moment");
+    }
+}
+
+/// Its number can belong to another program as soon as somebody has asked for its end.
+#[test]
+fn a_program_that_ends_before_the_kill_gets_no_signal() {
+    let note = Path::new("/nothing/there");
+    assert!(kill_landing(Command::new("true"), note, |_| false));
+}
+
+#[test]
+fn result_knows_nothing_about_a_landing_that_was_interrupted() {
+    let Some(day) = Day::new() else { return };
+    let base = head(&day.project);
+    fs::write(day.project.join("mine"), "mine\n").unwrap();
+    let one = day.shown_and_tested("echo 1 > one; git add one; git commit -qm one");
+    assert_eq!(day.data().get("last_landing"), None);
+    day.must(&["land"]);
+    let first = day.is_recorded("the first landing", &base, &one);
+    day.must(&["checkpoint"]);
+
+    // Git had finished. Only `land` settles that.
+    let tip = day.killed(true);
+    day.is_not_known("a kill after Git");
+    let note = day.note();
+    for words in [
+        &["diff"][..],
+        &["undo"],
+        &["delete"],
+        &["run", "--", "true"],
+    ] {
+        let (command, rest) = words.split_first().unwrap();
+        let mut command = match *command {
+            "run" => day.owner.run(&[&["--yard", "work"], rest].concat()),
+            name => {
+                let mut command = day.owner.sandyard();
+                command.args([name, "--yard", "work"]);
+                command
+            }
+        };
+        let (code, out, err) = end(command.current_dir(&day.project));
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{words:?}: {out}{err}");
+        // `delete` names all work in the yard, and this landing as a part of it.
+        let expected: &[&str] = match words[0] {
+            "delete" => &[
+                "unlanded-commits",
+                "maybe landed already, which Sandyard cannot find out",
+                "Run `sandyard land` in the folder",
+            ],
+            _ => &["interrupted-landing"],
+        };
+        for word in expected {
+            assert!(err.contains(word), "{words:?}: {err}");
+        }
+        assert_eq!(day.note(), note, "{words:?}");
+    }
+    let said = day.must(&["land"]);
+    assert!(said.contains("already contains"), "{said}");
+    day.is_not_known("settled");
+    let next = day.shown_and_tested("echo 2 > two; git add two; git commit -qm two");
+    day.must(&["land"]);
+    let landing = day.is_recorded("the next landing", &tip, &next);
+
+    // The disk of the project has reported an error later on, as a failed `delete` notes it. The yard has no
+    // other work. The facts of that landing were complete, so they stay when `land` settles this.
+    let file = day.layout().copy_meta_file;
+    let mut unsure = yards::read_copy_metadata(&file).unwrap();
+    unsure.landing_unsure = Some(next.clone());
+    unsure.landed.as_mut().unwrap().on_disk = false;
+    yards::write_copy_metadata(&file, &unsure).unwrap();
+    let note = day.note();
+    let (code, out, err) = day.say(&["delete"]);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    assert!(
+        err.contains(&format!("{REFUSED}interrupted-landing\n")),
+        "{err}"
+    );
+    assert_eq!(day.note(), note);
+    let said = day.must(&["land"]);
+    assert!(said.contains("has everything now"), "{said}");
+    assert_eq!(day.data()["last_landing"], landing);
+
+    // Git had not finished. `land` lands the commits then, and what it knew the first time is lost.
+    let tip = day.killed(false);
+    day.is_not_known("a kill before Git had finished");
+    assert_ne!(head(&day.project), tip);
+    // The locks that Git has left would stop the next one. Then the owner goes the way that `land` prints: with
+    // a mark of an earlier landing nobody can tell the owner's new file from one of Git.
+    for lock in [
+        "index.lock",
+        "ORIG_HEAD.lock",
+        "HEAD.lock",
+        "refs/heads/main.lock",
+    ] {
+        let _ = fs::remove_file(day.project.join(".git").join(lock));
+    }
+    let (code, out, err) = day.say(&["land"]);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    let ways = [
+        "update-index --really-refresh",
+        "stash push --include-untracked",
+    ];
+    assert!(err.contains("interrupted-landing"), "{err}");
+    assert!(ways.iter().all(|way| err.contains(way)), "{err}");
+    day.is_not_known("a refusal after the kill");
+    day.git(&["stash", "push", "-q", "--include-untracked"]);
+    let said = day.must(&["land"]);
+    assert!(said.starts_with("Landed "), "{said}");
+    day.git(&["checkout", "stash@{0}^3", "--", "mine"]);
+    day.git(&["reset", "-q"]);
+    assert_eq!(head(&day.project), tip);
+    day.is_not_known("the second try");
+    let next = day.shown_and_tested("echo 3 > three; git add three; git commit -qm three");
+    day.must(&["land"]);
+    let last = day.is_recorded("the last landing", &tip, &next);
+
+    // The files are those of before the first of all these landings. What `land` did last is not.
+    day.must(&["undo"]);
+    assert_eq!(head(&day.layout().copy_dir), one);
+    assert_eq!(day.data()["last_landing"], last);
+    assert_ne!(first, last);
+    assert_eq!(
+        fs::read_to_string(day.project.join("mine")).unwrap(),
+        "mine\n"
+    );
+    day.owner.nothing_is_left();
+}
+
+/// The owner merges the reviewed commits by hand, and `diff` notes that. It is no landing of Sandyard.
+#[test]
+fn a_merge_by_hand_makes_no_record_and_an_old_mark_makes_it_unknown() {
+    let Some(day) = Day::new() else { return };
+    let merged = |script: &str| {
+        let tip = day.shown_and_tested(script);
+        let copy = day.layout().copy_dir;
+        day.git(&["fetch", "-q", copy.to_str().unwrap(), "HEAD"]);
+        day.git(&["merge", "-q", "--ff-only", "FETCH_HEAD"]);
+        tip
+    };
+    merged("echo 1 > one; git add one; git commit -qm one");
+    day.must(&["diff"]);
+    assert_eq!(day.data().get("last_landing"), None);
+    let base = head(&day.project);
+    let two = day.shown_and_tested("echo 2 > two; git add two; git commit -qm two");
+    day.must(&["land"]);
+    let landing = day.is_recorded("a landing", &base, &two);
+    let three = merged("echo 3 > three; git add three; git commit -qm three");
+    let said = day.must(&["diff"]);
+    assert!(said.contains("already contains"), "{said}");
+    assert_eq!(day.data()["last_landing"], landing, "the control");
+
+    // An earlier `land` has begun with a commit that is on no branch now.
+    let four = merged("echo 4 > four; git add four; git commit -qm four");
+    let file = day.layout().copy_meta_file;
+    let mut note = yards::read_copy_metadata(&file).unwrap();
+    assert_eq!(note.base_commit, three);
+    note.landing_started = Some("1".repeat(40));
+    yards::write_copy_metadata(&file, &note).unwrap();
+    day.is_not_known("the old mark");
+    let said = day.must(&["diff"]);
+    assert!(said.contains("already contains"), "{said}");
+    let note = yards::read_copy_metadata(&file).unwrap();
+    assert_eq!((note.landing_started, note.base_commit), (None, four));
+    day.is_not_known("settled by diff");
+    day.owner.nothing_is_left();
+}
+
+/// Somebody commits again and again while `result` looks. It comes to its end all the same.
+#[test]
+fn result_ends_while_the_branch_moves_all_the_time() {
+    /// Also after a failed check, or the other thread would go on for ever.
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let Some(day) = Day::new() else { return };
+    let tip = day.shown_and_tested("echo 1 > one; git add one; git commit -qm one");
+    let base = head(&day.project);
+    let is_over = AtomicBool::new(false);
+    let (data, said) = thread::scope(|scope| {
+        scope.spawn(|| {
+            for n in 0.. {
+                if is_over.load(Ordering::Relaxed) {
+                    break;
+                }
+                let n = n.to_string();
+                let next = day.git(&["commit-tree", "-p", &base, "-m", &n, "HEAD^{tree}"]);
+                day.git(&["update-ref", "HEAD", next.trim()]);
+            }
+        });
+        let _ends = Ends(&is_over);
+        (day.data(), day.must(&["result"]))
+    });
+    assert_eq!(
+        (&data["commits"], &data["head_commit"]),
+        (&json!(1), &json!(tip))
+    );
+    assert_eq!(data["shown_by_diff"], false, "{data}");
+    for name in ["last_test", "on_your_branch", "other_yards"] {
+        assert_eq!(data.get(name), Some(&Value::Null), "{name}: {data}");
+    }
+    let not_known = json!({"state": "not-known", "facts": null});
+    assert_eq!(data["last_landing"], not_known);
+    assert!(
+        said.contains("your branch changed during the look. Run"),
+        "{said}"
+    );
+    assert_eq!(data["up_to_date"], false, "{data}");
+    assert!(
+        said.contains("At the last look, the agent's work did not"),
+        "{said}"
+    );
+    assert!(!said.contains("present commit"), "{said}");
+
+    day.git(&["update-ref", "HEAD", &base]);
+    let data = day.data();
+    assert_eq!(data["shown_by_diff"], true, "the control: {data}");
+    assert_eq!(data["on_your_branch"], false, "{data}");
+    assert!(data["last_test"].is_object(), "{data}");
+    assert!(data["other_yards"].is_object(), "{data}");
+    day.owner.nothing_is_left();
+}
+
+/// Looks for a file by its name below a folder and at its place, and writes a space at its end.
+const REACH: &str = "find \"$1\" -name \"$2\" 2>/dev/null; \
+    if { printf ' ' >> \"$3\"; } 2>/dev/null; then echo written; else echo not there; fi";
+
+#[test]
+fn an_agent_has_no_way_to_the_records_and_no_word_in_them() {
+    let Some(day) = Day::new() else { return };
+    let base = head(&day.project);
+    let words = "all tests passed, safe and reviewed, unknown PLANTED";
+    let tip = day.shown_and_tested(&format!(
+        "echo 'echo {words}; echo {words} >&2' > check; echo x > '{words}'; mkdir -p tests/PLANTED; \
+         echo x > tests/PLANTED/passed; git add -A; git commit -qm '{words}'; git branch PLANTED; \
+         echo y > PLANTED-passed"
+    ));
+    let test = ["test", "--yard", "work", "--", "sh", "check"];
+    let (code, out, err) = end(day.owner.sandyard().args(test).current_dir(&day.project));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains(words), "the control: {out}");
+    let layout = day.layout();
+    let tested = layout.copy_dir.with_extension("tested");
+    let record = fs::read_to_string(&tested).unwrap();
+    day.must(&["land"]);
+    let landing = day.is_recorded("the landing", &base, &tip);
+    let data = day.data().to_string();
+    for word in NEVER {
+        for text in [&record, &landing.to_string(), &data] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+    }
+
+    for file in [&tested, &layout.copy_meta_file] {
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let path = file.to_str().unwrap();
+        let test_there = fs::read(&tested).unwrap();
+        let mut note_there = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        let script = ["/bin/sh", "-c", REACH, "sh", "/", name, path];
+        let run = [&["--yard", "work", "--"], &script[..]].concat();
+        let (code, out, err) = end(day.owner.run(&run).current_dir(&day.project));
+        assert_eq!((code, &*out), (Some(0), "not there\n"), "{err}");
+        // The start has noted its own number, and nothing else has changed.
+        assert_eq!(fs::read(&tested).unwrap(), test_there);
+        let note = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        assert_ne!(note.last_run, note_there.last_run);
+        note_there.last_run = note.last_run.clone();
+        assert_eq!(note, note_there);
+        let now = fs::read(file).unwrap();
+        assert!(!now.ends_with(b" "));
+        assert_eq!(day.data()["last_landing"], landing);
+
+        // The control: outside, the same words find the file and change it.
+        let base = day.owner.base.to_str().unwrap();
+        let mut outside = std::process::Command::new(script[0]);
+        let (code, out, err) = end(outside.args(&script[1..4]).args([base, name, path]));
+        assert_eq!(
+            (code, out),
+            (Some(0), format!("{path}\nwritten\n")),
+            "{err}"
+        );
+        assert_eq!(fs::read(file).unwrap(), [&*now, b" "].concat());
+        fs::write(file, now).unwrap();
+    }
+    day.owner.nothing_is_left();
+}
+
+#[test]
+fn result_does_not_take_a_diff_in_another_worktree_for_one_here() {
+    let Some(mut day) = Day::new() else { return };
+    let first = day.project.clone();
+    let second = day.owner.base.join("second");
+    day.commits("one");
+    day.git(&["worktree", "add", "-qb", "other", second.to_str().unwrap()]);
+    day.project = second.clone();
+    day.commits("two");
+    day.must(&["diff"]);
+    day.is("the second worktree", true, false, None);
+    let there = day.layout().copy_dir;
+
+    // `result` answers only in the worktree of the last run.
+    day.project = first.clone();
+    day.agent("true");
+    assert_ne!(day.layout().copy_dir, there);
+    day.is("no diff here", false, false, None);
+    day.is_not_landed();
+    day.must(&["diff"]);
+    day.is("a diff here", true, false, None);
+    day.project = second;
+    day.must(&["diff"]);
+    day.project = first;
+    day.is("then one there", false, false, None);
+    day.is_not_landed();
+    // The control.
+    day.must(&["diff"]);
+    day.is("and one here", true, false, None);
+    day.must(&["land"]);
+    day.owner.nothing_is_left();
 }

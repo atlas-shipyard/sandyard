@@ -872,12 +872,12 @@ fn tool_folders_come_before_the_system_and_in_their_order() {
     assert!(["/usr/bin/sh", "/usr/local/bin/sh"].contains(&system.to_str().unwrap()));
     let own = lab.program("a/sh", SCRIPT);
     assert_eq!(lab.find_named("sh", &dirs, &[]).unwrap(), own);
-    // The `bin` of a tool folder counts too, without any `PATH`, but only after all tool folders.
+    // Each tool folder checks itself and then its `bin` before moving to the next listed folder.
     let below = lab.home.join("package/bin/fake-agent");
     install_program(&below, SCRIPT);
     let package = lab.home.join("package");
     let all = [package.clone(), dirs[0].clone()];
-    assert_eq!(lab.find(&all, &[]).unwrap(), names[0]);
+    assert_eq!(lab.find(&all, &[]).unwrap(), below);
     assert_eq!(lab.find(&all[..1], &[]).unwrap(), below);
     if real_wall() {
         let out = start(&below, &[package]);
@@ -898,6 +898,37 @@ fn tool_folders_come_before_the_system_and_in_their_order() {
         advice(&lab.find(&[], &[&name]).unwrap_err()),
         [dirs[1].clone()]
     );
+}
+
+#[test]
+fn following_tool_dir_advice_keeps_an_agent_in_an_earlier_folders_bin() {
+    let lab = Lab::new();
+    let z = lab.home.join("z");
+    let z_codex = lab.program("z/bin/codex", SCRIPT);
+    let m_claude = lab.program("m/claude", SCRIPT);
+    let _m_codex = lab.program("m/codex", SCRIPT);
+    let m = m_claude.parent().unwrap().to_owned();
+
+    // Before adding `m`, `codex` is found in `z/bin` and `claude` advises appending `m`.
+    assert_eq!(
+        lab.find_named("codex", std::slice::from_ref(&z), &[])
+            .unwrap(),
+        z_codex
+    );
+    let err = lab
+        .find_named("claude", std::slice::from_ref(&z), &[m.as_path()])
+        .unwrap_err();
+    let advised = advice(&err);
+    assert_eq!(advised, [z.clone(), m]);
+
+    // Following the advised `tool_dirs = [z, m]` finds `claude` in `m` without switching `codex`
+    // from `z/bin/codex` to `m/codex`.
+    assert_eq!(lab.find_named("claude", &advised, &[]).unwrap(), m_claude);
+    assert_eq!(lab.find_named("codex", &advised, &[]).unwrap(), z_codex);
+
+    // Within `z` itself, `z/codex` still precedes `z/bin/codex`.
+    let z_direct = lab.program("z/codex", SCRIPT);
+    assert_eq!(lab.find_named("codex", &advised, &[]).unwrap(), z_direct);
 }
 
 /// The system has `sh`, and the owner's shell would start another one.

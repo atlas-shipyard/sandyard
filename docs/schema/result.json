@@ -21,11 +21,14 @@
       "additionalProperties": false,
       "required": [
         "yard",
+        "worktree_id",
         "base_commit",
         "head_commit",
         "commits",
         "files_changed",
         "up_to_date",
+        "shown_by_diff",
+        "on_your_branch",
         "not_committed",
         "other_yards",
         "run"
@@ -34,6 +37,11 @@
         "yard": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+        },
+        "worktree_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "The number of the worktree of your project that this copy belongs to, as `worktree_id` in `sandyard log --json`. It is no path."
         },
         "base_commit": {
           "type": "string",
@@ -57,7 +65,18 @@
         },
         "up_to_date": {
           "type": "boolean",
-          "description": "false when your branch has a commit that the agent's work does not have yet. `diff` and `land` refuse it then."
+          "description": "false when your branch has a commit that the agent's work does not have yet. `diff` and `land` refuse it then. It is from the last look that came to its end: when the yard or your branch changed during each look, so that on_your_branch and other_yards are null, it may not be so now."
+        },
+        "shown_by_diff": {
+          "type": "boolean",
+          "description": "true when `sandyard diff` has shown exactly the commits from base_commit to head_commit, and that review still counts for `land`, which can refuse for other reasons. It does not say that somebody has read them: a program can run `diff` too. false after a new commit, after `undo`, `sync` or `land`, after a `diff` in another worktree of the same yard that has shown other commits, when a merge by hand has made base_commit a newer commit, and when Sandyard cannot tell. A squash, a rebase or a merge commit of your own leaves it true."
+        },
+        "on_your_branch": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether your branch on this computer has head_commit now, whoever has brought it there. A squash or a rebase makes other commits, so it stays false after them. null when Sandyard cannot tell, for example because Git cannot read the history, or because your project has only a part of it and head_commit is not in that part."
         },
         "not_committed": {
           "description": "What is in the agent's copy and in no commit, in the numbers of `sandyard diff --json`. If this is null, a successful `sandyard diff` says why. When up_to_date is false, the agent needs your present commit first.",
@@ -106,7 +125,7 @@
           }
         },
         "other_yards": {
-          "description": "Counts from comparing this yard's changed files against other yards of the same project. Never carries a yard name or file path. null when comparison could not be made.",
+          "description": "Counts from comparing this yard's changed files against other yards of the same project. Never carries a yard name or file path. null when comparison could not be made, also because the yard or your branch changed while it was read.",
           "type": [
             "object",
             "null"
@@ -230,6 +249,338 @@
               "description": "The command got only a part of its input, because the program that gave it was gone or hung before the end, and the run went on. Omitted when the log does not say so."
             }
           }
+        },
+        "last_test": {
+          "description": "The last `sandyard test` of exactly this commit and base. It is no review, and no text in it was chosen by the agent. Omitted when no test is recorded for this copy. null when the last test does not count now, because the yard ran or changed after it, or because it was about another commit or base, and when Sandyard cannot tell because the yard or your branch changed while it was read.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "run",
+            "end",
+            "limit",
+            "memory_cause",
+            "exit_code",
+            "signal",
+            "started_at",
+            "ended_at",
+            "from_base",
+            "warning",
+            "left_out",
+            "from_base_counts",
+            "worth"
+          ],
+          "properties": {
+            "run": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+              "description": "The number of the test. `sandyard log --run` has its log."
+            },
+            "end": {
+              "enum": [
+                "exited-zero",
+                "command-failed",
+                "not-started",
+                "stopped",
+                "limit",
+                "not-known"
+              ],
+              "description": "How the test ended, with the words of `sandyard test --json`. not-known when nobody saw the end, for example after a kill."
+            },
+            "limit": {
+              "enum": [
+                "time",
+                "memory",
+                "disk",
+                "log",
+                null
+              ],
+              "description": "Which limit ended the test when `end` is `limit`; null otherwise."
+            },
+            "memory_cause": {
+              "enum": [
+                "for-other-yards",
+                "for-computer",
+                "before-memory-guard",
+                "own-limit",
+                "shared-limit",
+                "memory-guard",
+                "computer",
+                "unknown",
+                null
+              ],
+              "description": "Why memory ran out when `limit` is `memory`; null otherwise."
+            },
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "The exit code of the command, or null when it has none or nobody knows it."
+            },
+            "signal": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "The signal that ended the command, or null."
+            },
+            "started_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+            },
+            "from_base": {
+              "type": "boolean",
+              "description": "true when files of your base commit took the place of the agent's for this test (`--from-base`)."
+            },
+            "warning": {
+              "enum": [
+                "This is no proof that the work is right. The agent wrote this code and can have changed the tests.",
+                "This is no proof that the work is right. These files came from your commit; the code, all other files and the installed packages can still be the agent's."
+              ],
+              "description": "What this end is worth. Always there."
+            },
+            "left_out": {
+              "description": "Uncommitted files in the agent's copy that were left out of the clean duplicate, or null for an older test record without counts.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "changed",
+                "new"
+              ],
+              "properties": {
+                "changed": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Committed files that were modified, staged, or deleted in the agent's copy and restored to the commit in the test."
+                },
+                "new": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Untracked or staged-only files in no commit that were removed from the duplicate (excluding Sandyard's own protected files)."
+                }
+              }
+            },
+            "from_base_counts": {
+              "description": "Counts of files brought back from your base commit with `--from-base` (never file or folder names). null when `--from-base` was not given or for an older test record without counts.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "back",
+                "replaced",
+                "same",
+                "gone",
+                "packages"
+              ],
+              "properties": {
+                "back": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Files from your base commit that were absent from the agent's commit."
+                },
+                "replaced": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Files from your base commit that differed from the agent's commit and were replaced."
+                },
+                "same": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Files in the named base paths that were already identical to your base commit."
+                },
+                "gone": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Committed files and links in the agent's commit inside the named paths that were not in your base commit and were removed."
+                },
+                "packages": {
+                  "description": "Uncommitted files (such as ignored packages or self-hiding folders) inside the named paths that were removed.",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "files",
+                    "bytes"
+                  ],
+                  "properties": {
+                    "files": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Number of uncommitted non-directory entries removed."
+                    },
+                    "bytes": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Disk space in bytes (512-byte blocks) of removed uncommitted entries."
+                    }
+                  }
+                }
+              }
+            },
+            "worth": {
+              "description": "Counts describing what the test result is worth (never file or folder names), or null for an older test record without counts.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "commits",
+                "commits_elsewhere",
+                "test_files",
+                "build_files",
+                "changed_ignores",
+                "uncommitted_in_test",
+                "hidden_folders"
+              ],
+              "properties": {
+                "commits": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Agent commits in the history under test (0 when the agent made no commit on this branch)."
+                },
+                "commits_elsewhere": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Agent commits only on other branches, tags, worktrees, or stashes, which were not tested."
+                },
+                "test_files": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "Paths changed between the base and tested commits whose names look like tests, excluding files restored, replaced or removed by `--from-base`. Null when the copy has lost its base."
+                },
+                "build_files": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "Build files changed between the base and tested commits (as in `diff`), excluding files restored, replaced or removed by `--from-base`. Null when the copy has lost its base."
+                },
+                "changed_ignores": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "Changed `.gitignore` files between base and tested commit, or null when the copy has lost its base."
+                },
+                "uncommitted_in_test": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Files included in the duplicate that are in no commit (ignored by a committed `.gitignore`, plus files in self-hiding folders)."
+                },
+                "hidden_folders": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Folders with no committed file that hide themselves completely through their own `.gitignore` (such as a `.venv`)."
+                }
+              }
+            }
+          }
+        },
+        "last_landing": {
+          "description": "What the last `sandyard land` of this copy knew when it landed. It does not say what your branch has now, and it is no review. Omitted when no landing is recorded, which does not mean that nothing has landed: a merge by hand makes no record, and an older Sandyard drops it. state is not-known, with facts null, when `land` was interrupted after Git had begun to change your branch, also after the next `land` has finished it. After an earlier interruption nothing has landed, and the field still says what it said before, until the next `land` lands the commits: then state is not-known too. It is also not-known when the record cannot be read or names another yard or worktree, when the yard or your branch changed while it was read, and always on a disk that keeps no time of birth for folders, even when nothing has landed. No text in it was chosen by the agent.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "facts"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "recorded",
+                "not-known"
+              ]
+            },
+            "facts": {
+              "description": "The facts of the landing, or null when state is not-known.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "yard",
+                "worktree_id",
+                "base_commit",
+                "head_commit",
+                "shown_by_diff"
+              ],
+              "properties": {
+                "yard": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$"
+                },
+                "worktree_id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "description": "The worktree from which the commits landed, the same number as in `sandyard log --json`, and no path."
+                },
+                "base_commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "Your commit before the landing."
+                },
+                "head_commit": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The last commit that landed."
+                },
+                "shown_by_diff": {
+                  "const": true,
+                  "description": "`sandyard diff` had shown exactly these commits. `land` takes no others."
+                },
+                "last_test": {
+                  "description": "The last test of the commits that landed: omitted when no test was recorded, and null when the last test did not count for them, for example because it was about a newer commit.",
+                  "$ref": "#/properties/data/properties/last_test"
+                }
+              }
+            }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "recorded"
+                },
+                "facts": {
+                  "type": "object"
+                }
+              }
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "not-known"
+                },
+                "facts": {
+                  "type": "null"
+                }
+              }
+            }
+          ]
         }
       }
     },

@@ -299,6 +299,14 @@ impl Folder {
         Ok(entries)
     }
 
+    /// For the warning only. The next try checks both folders again before it removes anything.
+    pub(super) fn can_retry(&self) -> bool {
+        matches!(self.is_in_its_place(), Ok(true))
+            && private(&self.dir).is_ok()
+            && matches!(read_marker(&self.dir), Ok(Some(_)))
+            && self.entries().is_ok()
+    }
+
     /// Ends what still works here, and then empties the folder.
     pub(super) fn clear(
         &self,

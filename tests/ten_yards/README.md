@@ -132,7 +132,7 @@ A run is `passed`, `failed` or `invalid`. **Invalid** is a run whose computer st
 
 **What counts as finished:**
 
-- A real run begins only with the files of its commit (`--tree`) and on the computer of the promise, with 16 GB and eight processors.
+- A real run begins only with the unchanged files of its commit (`--tree`) and on the computer of the promise, with 16 GB and eight processors. It installs only the program that names these files, and `next` and `show` count it only when the tree is that of the commit. With `--archive FILE` they count only the runs with exactly this archive of the release.
 - `next` and `show` do not trust the result in a log. They judge its evidence again with the judge that they belong to. So a repair of the judge needs no new run. Without the whole evidence and the commit in it, a run is missing.
 - A run counts only if it did what the list of runs says, with the same times and sizes.
 - A run that passed counts only if the markers without yards passed before and after it, for two minutes each and in the same log. Else it is done again. A run that failed is finished and is not done again in silence.

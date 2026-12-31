@@ -9,6 +9,21 @@ use serde::{Deserialize, Serialize};
 use crate::escape::shell_name;
 use crate::types::{PresetKind, RunId, YardId};
 
+/// A pipe reader may deliberately stop early. Other failures mean the owner
+/// did not get the requested output.
+pub(crate) fn output(result: std::io::Result<()>, what: &str) -> crate::types::SandyardResult<()> {
+    use crate::types::{Refusal, RefusalKind};
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        written => written.map_err(|e| {
+            Refusal::new(
+                RefusalKind::OutputFailed,
+                format!("Could not write {what}: {e}."),
+            )
+        }),
+    }
+}
+
 /// What such a command needs apart from its own words.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {

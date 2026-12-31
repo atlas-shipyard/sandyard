@@ -134,6 +134,7 @@ fn admission() {
     }
     wait_until_lock_free(&layout.yard_dir.join(".lock"));
     fs::write(&temp, "private leftover").unwrap();
+    cli("-missing file.csv", "sandyard admit -- '-missing file.csv'");
     cli(".env/", "end with a file name");
     assert!(!temp.exists());
     cli(".env/.", "end with a file name");

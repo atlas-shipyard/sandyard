@@ -16,12 +16,10 @@
 //! directory lock across both stores. Updates record a pending marker and roll back the previous
 //! secret on failure so a key is never left paired with another key's binding.
 
-use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
-use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -40,8 +38,8 @@ use crate::rules::validate_server_target;
 use crate::secrets::{
     MAX_SECRET_BYTES, SYSTEMD_CREDS_BIN, SecretBytes, SecretScope, StorageMode, list_scoped,
     list_scoped_plain_in_pinned_store, make_process_non_dumpable, read_scoped,
-    read_scoped_to_replace, read_whole, remove_leftover, remove_scoped, secret_exists_scoped,
-    secret_non_empty_scoped, store_scoped, validate_new_name, validate_secret_name,
+    read_scoped_to_replace, remove_leftover, remove_scoped, secret_exists_scoped,
+    secret_has_envelope_scoped, store_scoped, validate_new_name, validate_secret_name,
 };
 use crate::types::{
     GrantChange, GrantedProject, KeyBinding, Refusal, RefusalKind, SandyardPaths, SandyardResult,
@@ -1435,8 +1433,10 @@ fn run_key_grant_change_inner(
 
     // Publish the validated scoped record by atomic rename BEFORE retiring any legacy file. Once
     // renamed, any post-rename sync or legacy-unlink error explicitly notes that the grant change
-    // is already in effect.
-    let applied = |cause: &Refusal| {
+    // is already in effect. Drop the store lock before inspecting `folder` for the refusal hint.
+    let mut lock = Some(_lock);
+    let mut applied = |cause: &Refusal| {
+        drop(lock.take());
         grant_change_already_applied_refusal(
             name,
             change,
@@ -1810,14 +1810,14 @@ fn collect_listing(
                 BTreeMap::new()
             }
         };
-        // A binding needs a nonempty file. Keep even empty files without a binding visible.
+        // Check the header and size for each binding. Keep orphan files visible even when empty.
         for (name, slot) in &slots {
             if secret_names.contains(name)
-                && !secret_non_empty_scoped(paths, SecretScope::ApiKey, name)?
+                && !secret_has_envelope_scoped(paths, SecretScope::ApiKey, name)?
             {
                 secret_names.remove(name);
-                // Both absent and empty mean missing-secret. Only an existing file without
-                // a pending update would be read by key add for rollback.
+                // Only an existing file without a pending update would be read by key add
+                // for rollback.
                 if slot.legacy.is_some() && slot.scoped.is_none() && !slot.has_pending {
                     remove_first.insert(name.clone());
                 }
@@ -1977,6 +1977,7 @@ fn write_listing(
     for row in &rows {
         write_row(row.each_ref().map(String::as_str))?;
     }
+    writeln!(stdout, "Key values have not been checked.")?;
 
     for name in &replace {
         let safe = escape_control_chars(name, false);
@@ -1999,8 +2000,9 @@ fn write_listing(
         if remove_first.contains(raw_name) {
             writeln!(
                 stdout,
-                "Key `{safe}` is unassigned and its secret file is empty. Have a replacement key \
-                 ready and note the settings above. Remove the key first, then add it again."
+                "Key `{safe}` is unassigned and its secret file is empty or unusable. Have a \
+                 replacement key ready and note the settings above. Remove the key first, then add \
+                 it again."
             )?;
             writeln!(stdout, "  {}", crate::printed::key_rm(raw_name))?;
             writeln!(
@@ -2223,6 +2225,12 @@ fn grant_change_already_applied_refusal(
         GrantChange::Grant => ("grant", "grant"),
         GrantChange::Revoke => ("revocation", "revoke"),
     };
+    let repeat_hits_other = change == GrantChange::Revoke
+        && (remaining.iter().any(|g| g.names_path(folder))
+            || (!remaining.is_empty()
+                && identify_project(folder)
+                    .ok()
+                    .is_some_and(|id| remaining.iter().any(|g| g.is_project(&id)))));
     Refusal::new(
         cause.kind,
         format!(
@@ -2231,7 +2239,7 @@ fn grant_change_already_applied_refusal(
             cause.message
         ),
     )
-    .with_hint(if change == GrantChange::Revoke && remaining.iter().any(|g| g.names_path(folder)) {
+    .with_hint(if repeat_hits_other {
         "Inspect `sandyard key ls`. Repeating the revocation could remove another project's grant for this folder.".to_owned()
     } else {
         format!(
@@ -2627,7 +2635,7 @@ fn read_key_from_stdin_on_fd(
     stderr: &mut dyn Write,
 ) -> SandyardResult<SecretBytes> {
     let mut raw = Vec::with_capacity(MAX_SECRET_BYTES + 1);
-    if interactive {
+    let res = if interactive {
         // When standard input is a terminal, fail closed if terminal echo/canonical mode cannot be
         // disabled, and keep non-canonical mode active so keys longer than 4,095 bytes are read
         // whole rather than silently truncated by the kernel line discipline.
@@ -2635,33 +2643,28 @@ fn read_key_from_stdin_on_fd(
             Some(fd) => Some(EchoGuard::disable_on_fd(fd)?),
             None => None,
         };
-        let non_canonical = echo_guard.is_some();
+        let bracketed = echo_guard.is_some() && io::stderr().is_terminal();
+        if bracketed {
+            let _ = write!(stderr, "\x1b[?2004h");
+        }
         let _ = write!(stderr, "{prompt}");
         let _ = stderr.flush();
-        let res = read_bounded_line(stdin, &mut raw, MAX_SECRET_BYTES, non_canonical);
+        let res = read_bounded_line(stdin, &mut raw, echo_fd, true);
+        if bracketed {
+            let _ = write!(stderr, "\x1b[?2004l");
+        }
         drop(echo_guard);
-        if non_canonical {
+        if echo_fd.is_some() {
             let _ = writeln!(stderr);
             let _ = stderr.flush();
         }
-        if let Err(e) = res {
-            zero_bytes(&mut raw);
-            return Err(e);
-        }
+        res
     } else {
-        raw = read_whole(stdin, MAX_SECRET_BYTES as u64 + 2).map_err(|e| {
-            Refusal::new(
-                RefusalKind::OutputFailed,
-                format!("Could not read key from standard input: {e}"),
-            )
-        })?;
-        if raw.len() > MAX_SECRET_BYTES + 2 {
-            zero_bytes(&mut raw);
-            return Err(Refusal::new(
-                RefusalKind::InvalidRules,
-                format!("Key exceeds the {MAX_SECRET_BYTES}-byte limit."),
-            ));
-        }
+        read_bounded_line(stdin, &mut raw, None, false)
+    };
+    if let Err(e) = res {
+        zero_bytes(&mut raw);
+        return Err(e);
     }
 
     while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
@@ -2720,81 +2723,183 @@ pub(crate) fn is_sendable_key(key: &[u8]) -> bool {
     !key.is_empty() && key.iter().all(|b| (0x21..=0x7e).contains(b))
 }
 
+// Enter and a pasted newline can look alike. Drain until a second of quiet
+// after an ending or cancellation. Never wait indefinitely for a paste marker.
 fn read_bounded_line(
     stdin: &mut dyn Read,
     out: &mut Vec<u8>,
-    limit: usize,
-    non_canonical: bool,
+    terminal: Option<RawFd>,
+    interactive: bool,
 ) -> SandyardResult<()> {
-    let mut byte = [0u8; 1];
+    const QUIET: Duration = Duration::from_secs(1);
+    const PASTE_IDLE: Duration = Duration::from_secs(3);
+    const PROMPT_IDLE: Duration = Duration::from_secs(60);
+
+    let mut only_spaces = false;
+    let mut extra_padding = 0usize;
+    let mut pasted = false;
+    let mut matched = 0;
+    let mut ended = false;
+    let mut after_cr = false;
+    let mut multiline = false;
+    let mut overflow = false;
+    let mut last_input = Instant::now();
+    let mut cancelled_at = None;
+    let cancelled = || {
+        Refusal::new(
+            RefusalKind::InvalidCommand,
+            "Key input cancelled. Nothing was stored.",
+        )
+    };
+    let failed = |e| {
+        Refusal::new(
+            RefusalKind::OutputFailed,
+            format!("Could not read key from standard input: {e}"),
+        )
+    };
+    let mut buf = [0u8; 1024];
     loop {
-        match stdin.read(&mut byte) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {
-                let ch = byte[0];
-                zero_bytes(&mut byte);
-                if ch == b'\n' || (non_canonical && matches!(ch, b'\r' | 0x04)) {
-                    return Ok(());
+        if let Some(fd) = terminal {
+            if cancelled_at.is_none() && CANCEL_KEY.load(Ordering::Relaxed) {
+                last_input = Instant::now();
+                cancelled_at = Some(last_input);
+            }
+            // Even a continuous stream of input or signals cannot hold a
+            // cancelled reader open. Drop flushes any remaining queued bytes.
+            if cancelled_at.is_some_and(|at| at.elapsed() >= PASTE_IDLE) {
+                return Err(cancelled());
+            }
+            let unfinished = pasted || matched != 0;
+            let complete = ended && !unfinished && cancelled_at.is_none();
+            let idle_limit = if complete || cancelled_at.is_some() {
+                QUIET
+            } else if unfinished {
+                PASTE_IDLE
+            } else {
+                PROMPT_IDLE
+            };
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one writable descriptor record for the duration of poll.
+            match unsafe { libc::poll(&raw mut poll, 1, 100) } {
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(failed(e));
                 }
-                if non_canonical && matches!(ch, 0x7f | 0x08) {
-                    if let Some(last) = out.last_mut() {
-                        zero_bytes(std::slice::from_mut(last));
-                        out.pop();
+                0 if last_input.elapsed() < idle_limit => continue,
+                0 if complete => break,
+                0 => return Err(cancelled()),
+                _ if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 => return Err(cancelled()),
+                _ => (),
+            }
+        }
+        let n = match stdin.read(&mut buf) {
+            Ok(0) if terminal.is_some() => return Err(cancelled()),
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        last_input = Instant::now();
+        for &ch in &buf[..n] {
+            if terminal.is_some() {
+                if cancelled_at.is_some() {
+                    break;
+                }
+                let delimiter = if pasted { b"\x1b[201~" } else { b"\x1b[200~" };
+                if ch == delimiter[matched] {
+                    matched += 1;
+                    if matched == delimiter.len() {
+                        matched = 0;
+                        pasted = !pasted;
                     }
                     continue;
                 }
-                if out.len() >= limit {
-                    return Err(Refusal::new(
-                        RefusalKind::InvalidRules,
-                        format!("Key exceeds the {MAX_SECRET_BYTES}-byte limit."),
-                    ));
+                // Ctrl-C cancels. Ctrl-Z and Ctrl-\ invalidate the whole key,
+                // just like a broken paste marker or Ctrl-D within a paste.
+                if matched != 0 || matches!(ch, 3 | 26 | 28) || (pasted && ch == 4) {
+                    // From here on drain bytes without looking for a closer.
+                    cancelled_at = Some(last_input);
+                    break;
                 }
+            }
+            let padding =
+                matches!(ch, b' ' | b'\t') || (!interactive && matches!(ch, b'\n' | b'\r'));
+            if ended {
+                if !(after_cr && ch == b'\n') {
+                    multiline = true;
+                }
+                after_cr = false;
+            } else if interactive && (ch == b'\n' || matches!(ch, b'\r' | 4)) {
+                ended = true;
+                after_cr = ch == b'\r';
+            } else if overflow {
+                // Never return at the size limit. The rest may still be in flight.
+            } else if terminal.is_some() && !pasted && matches!(ch, 0x7f | 0x08) {
+                if extra_padding > 0 {
+                    extra_padding -= 1;
+                } else if let Some(last) = out.last_mut() {
+                    zero_bytes(std::slice::from_mut(last));
+                    out.pop();
+                }
+            } else if out.is_empty() && padding {
+                only_spaces |= matches!(ch, b' ' | b'\t');
+            } else if out.len() == MAX_SECRET_BYTES && padding {
+                // Do not grow the buffer for blanks discarded at the end.
+                extra_padding = extra_padding.saturating_add(1);
+            } else if out.len() == MAX_SECRET_BYTES {
+                overflow = true;
+            } else {
                 out.push(ch);
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => {
-                zero_bytes(&mut byte);
-                return Err(Refusal::new(
-                    RefusalKind::OutputFailed,
-                    format!("Could not read key from standard input: {e}"),
-                ));
-            }
+        }
+        zero_bytes(&mut buf[..n]);
+        if terminal.is_none() && (ended || overflow) {
+            break;
         }
     }
+    if terminal.is_some() && CANCEL_KEY.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
+    if overflow {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!("Key exceeds the {MAX_SECRET_BYTES}-byte limit."),
+        ));
+    }
+    if out.is_empty() && only_spaces {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            "A key cannot be blank.",
+        ));
+    }
+    if multiline {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            "The key had more than one line. Nothing was stored.",
+        ));
+    }
+    Ok(())
 }
 
-struct SyncTermios(UnsafeCell<MaybeUninit<libc::termios>>);
+// Let the foreground reader drain input and restore the terminal on cancellation.
+// A signal handler must never return control to a shell in the middle of a paste.
+static CANCEL_KEY: AtomicBool = AtomicBool::new(false);
 
-// SAFETY: Access to the inner `termios` is gated by `ECHO_RESTORE_ACTIVE` (`SeqCst`): written only
-// before `ECHO_RESTORE_ACTIVE` transitions from `false` to `true`, and read only by the one path
-// (`Drop` or signal handler) whose `swap(false, SeqCst)` returns `true`.
-unsafe impl Sync for SyncTermios {}
-
-static ECHO_RESTORE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ECHO_RESTORE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-static ECHO_RESTORE_TERMIOS: SyncTermios = SyncTermios(UnsafeCell::new(MaybeUninit::zeroed()));
-
-extern "C" fn restore_echo_on_signal(sig: libc::c_int) {
-    if ECHO_RESTORE_ACTIVE.swap(false, Ordering::SeqCst) {
-        let fd = ECHO_RESTORE_FD.load(Ordering::SeqCst);
-        // SAFETY: `ECHO_RESTORE_TERMIOS` was fully initialized before `ECHO_RESTORE_ACTIVE` became
-        // `true`, and `tcsetattr` is async-signal-safe per POSIX.1-2008.
-        unsafe {
-            let ptr = (*ECHO_RESTORE_TERMIOS.0.get()).as_ptr();
-            libc::tcsetattr(fd, libc::TCSANOW, ptr);
-            let mut dfl: libc::sigaction = std::mem::zeroed();
-            dfl.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut dfl.sa_mask);
-            libc::sigaction(sig, &raw const dfl, std::ptr::null_mut());
-            libc::raise(sig);
-        }
-    }
+extern "C" fn cancel_key(_: libc::c_int) {
+    CANCEL_KEY.store(true, Ordering::Relaxed);
 }
 
 struct EchoGuard {
     fd: RawFd,
     orig: libc::termios,
-    saved_signals: [(libc::c_int, Option<libc::sigaction>); 3],
+    saved_signals: [(libc::c_int, Option<libc::sigaction>); 5],
 }
 
 impl EchoGuard {
@@ -2810,45 +2915,44 @@ impl EchoGuard {
             ));
         }
 
-        // Publish `orig` before arming signal handlers or changing terminal settings.
-        // SAFETY: `ECHO_RESTORE_ACTIVE` is `false` (no concurrent reader), or a previous guard is
-        // not active because `read_key_from_stdin` runs on one foreground terminal at a time.
-        unsafe {
-            (*ECHO_RESTORE_TERMIOS.0.get()).write(orig);
-        }
-        ECHO_RESTORE_FD.store(fd, Ordering::SeqCst);
-        ECHO_RESTORE_ACTIVE.store(true, Ordering::SeqCst);
-
+        CANCEL_KEY.store(false, Ordering::Relaxed);
         let mut saved_signals = [
             (libc::SIGINT, None),
             (libc::SIGTERM, None),
             (libc::SIGHUP, None),
+            (libc::SIGTSTP, None),
+            (libc::SIGQUIT, None),
         ];
         for (sig, prev_slot) in &mut saved_signals {
-            // SAFETY: `sigaction` with a valid async-signal-safe handler restores default terminal
-            // settings on Ctrl-C/hangup/termination.
+            // SAFETY: valid actions and mask. The handler only sets an atomic flag.
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = restore_echo_on_signal as *const () as usize;
+                sa.sa_sigaction = cancel_key as *const () as usize;
                 libc::sigemptyset(&raw mut sa.sa_mask);
                 let mut prev: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(*sig, &raw const sa, &raw mut prev) == 0 {
-                    *prev_slot = Some(prev);
+                if libc::sigaction(*sig, &raw const sa, &raw mut prev) != 0 {
+                    let err = io::Error::last_os_error();
+                    restore_signal_handlers(&saved_signals);
+                    return Err(error(err));
                 }
+                *prev_slot = Some(prev);
             }
         }
 
         let mut hidden = orig;
         // Disable ECHO so secrets are never shown, and disable ICANON so keys > 4,095 bytes are
         // read whole instead of being silently truncated by the kernel line discipline.
-        hidden.c_lflag &= !(libc::ECHO | libc::ICANON);
-        hidden.c_cc[libc::VMIN] = 1;
-        hidden.c_cc[libc::VTIME] = 0;
+        // Read signal keys as bytes. Otherwise the terminal signals the whole
+        // foreground group and can stop a wrapper before we drain the paste.
+        hidden.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
+        hidden.c_iflag &= !(libc::IXON | libc::IGNCR | libc::INLCR | libc::ICRNL);
+        // Bound read itself if the input reported by poll disappears.
+        hidden.c_cc[libc::VMIN] = 0;
+        hidden.c_cc[libc::VTIME] = 1;
 
         // SAFETY: `hidden` is a valid `termios` derived from `orig` on `fd`.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw const hidden) } != 0 {
             let err = io::Error::last_os_error();
-            ECHO_RESTORE_ACTIVE.store(false, Ordering::SeqCst);
             restore_signal_handlers(&saved_signals);
             return Err(Refusal::new(
                 RefusalKind::InternalError,
@@ -2864,7 +2968,7 @@ impl EchoGuard {
     }
 }
 
-fn restore_signal_handlers(saved: &[(libc::c_int, Option<libc::sigaction>); 3]) {
+fn restore_signal_handlers(saved: &[(libc::c_int, Option<libc::sigaction>)]) {
     for (sig, prev) in saved {
         if let Some(act) = prev {
             // SAFETY: `act` is a valid `sigaction` returned earlier by `sigaction`.
@@ -2877,10 +2981,10 @@ fn restore_signal_handlers(saved: &[(libc::c_int, Option<libc::sigaction>); 3]) 
 
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        if ECHO_RESTORE_ACTIVE.swap(false, Ordering::SeqCst) {
-            // SAFETY: `self.orig` was obtained from `tcgetattr` on `self.fd`.
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &raw const self.orig);
+        // SAFETY: orig came from this still-open terminal. Discard any final queued bytes.
+        while unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw const self.orig) } != 0 {
+            if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                break;
             }
         }
         restore_signal_handlers(&self.saved_signals);
@@ -3878,6 +3982,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn key_size_is_measured_after_removing_padding() {
+        let expected = vec![b'K'; MAX_SECRET_BYTES];
+        for interactive in [false, true] {
+            let read = |input: &[u8]| {
+                read_key_from_stdin_on_fd(
+                    "",
+                    interactive,
+                    None,
+                    &mut io::Cursor::new(input),
+                    &mut Vec::new(),
+                )
+            };
+            for padding in [b"  \n".as_slice(), b" \t \r\n"] {
+                let input = [expected.as_slice(), padding].concat();
+                assert_eq!(read(&input).unwrap().as_bytes(), expected);
+            }
+            let over = [expected.as_slice(), b"K  \n"].concat();
+            let err = read(&over).unwrap_err();
+            assert_eq!(err.kind, RefusalKind::InvalidRules);
+            assert!(err.message.contains("exceeds"));
+        }
     }
 
     #[test]

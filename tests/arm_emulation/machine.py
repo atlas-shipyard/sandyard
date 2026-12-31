@@ -11,6 +11,7 @@ guarantees QEMU shutdown and cleanup by exact PID.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -184,9 +185,21 @@ def find_uefi_firmware(explicit: Path | None = None) -> Path:
 
 
 def pick_local_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    # QEMU needs a port number, not an inherited socket. Keep automatic
+    # binds out of the gap between this probe and the listener starting.
+    first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    for ports in (range(10000, first), range(max(10000, last + 1), 65536)):
+        for offset in range(len(ports)):
+            port = ports[(os.getpid() + offset) % len(ports)]
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError as error:
+                    if error.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+                return port
+    raise RuntimeError("no free loopback port outside the ephemeral range")
 
 
 def is_port_open(port: int) -> bool:

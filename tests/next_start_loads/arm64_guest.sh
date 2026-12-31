@@ -114,7 +114,8 @@ done
 test "$addon_ok" = 1
 grep -Fq 'test embedded_addon_restored_on_restart ... ok' /tmp/a3-omp-addon-restore.log
 grep -Fq '1 passed; 0 failed' /tmp/a3-omp-addon-restore.log
-if grep -q 'SKIPPED' /tmp/a3-omp-addon-restore.log; then
+skipped=$(awk '/SKIPPED/' /tmp/a3-omp-addon-restore.log)
+if [ -n "$skipped" ]; then
     echo "ERROR: embedded_addon_restored_on_restart printed SKIPPED"
     exit 1
 fi
@@ -132,7 +133,11 @@ export SANDYARD_TEST_OMP="$HOME/a3-arm/agents/omp"
 python3 -B "$HOME/a3-arm/suite/pc_suite.py" --arch aarch64 --verdict-out /tmp/arm64-verdict.json --observations-out /tmp/arm64-observations.json
 
 echo "=== 4. Guest cleanup verification ==="
-test "$(systemctl --user list-units --all --no-legend 'sandyard-*' | wc -l)" = 0
-if pgrep -a 'bwrap|sandyard-wall|nono'; then exit 1; fi
+units=$(systemctl --user list-units --all --no-legend 'sandyard-*')
+test -z "$units"
+# 1 says that pgrep looked and found nothing.
+code=0
+pgrep -a 'bwrap|sandyard-wall|nono' || code=$?
+test "$code" = 1
 free -m
 df -h /

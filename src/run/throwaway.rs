@@ -101,7 +101,7 @@ pub(crate) fn note_left(
 
 /// What the launcher knows about the service after its wait.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Service {
+pub(crate) enum Service {
     /// It goes on, or nobody knows.
     GoesOn,
     /// Nobody can say whether it has ended, see [`super::nobody_knows_the_end`].

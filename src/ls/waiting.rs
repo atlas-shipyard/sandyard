@@ -123,6 +123,10 @@ fn copy_run_info(
         }
         return (None, None);
     }
+    let copy_worktree = copy
+        .name
+        .strip_prefix("copy-")
+        .and_then(|s| crate::types::WorktreeId::new(s).ok());
     let logged_end = |id: &RunId| {
         if Instant::now() >= deadline {
             return None;
@@ -133,8 +137,20 @@ fn copy_run_info(
         }
         let start = match log.events.first()? {
             LogEvent::Start {
-                run_id, yard, time, ..
-            } if run_id == id && yard == yard_id => *time,
+                run_id,
+                yard,
+                worktree_id,
+                time,
+                ..
+            } if run_id == id
+                && yard == yard_id
+                && (id != run
+                    || worktree_id
+                        .as_ref()
+                        .is_none_or(|w| copy_worktree.as_ref() == Some(w))) =>
+            {
+                *time
+            }
             _ => return None,
         };
         log.events.iter().rev().find_map(|event| match event {
@@ -173,8 +189,19 @@ fn copy_run_info(
             }
             // The first line can list many servers. Read through its
             // newline, up to the same bound as the full log reader.
-            let (yard, started) = logged_start(paths, &id, crate::types::DEFAULT_LOG_MAX_BYTES)?;
-            if yard == *yard_id && started >= start && !refused(&id) {
+            let (yard, started, worktree_id, is_test) =
+                logged_start(paths, &id, crate::types::DEFAULT_LOG_MAX_BYTES)?;
+            if is_test || yard != *yard_id || started < start {
+                continue;
+            }
+            // A run whose start log proves it belonged to a different copy cannot have
+            // updated this copy. Older logs without `worktree_id` stay conservative.
+            if let (Some(mine), Some(other)) = (copy_worktree.as_ref(), worktree_id.as_ref())
+                && other != mine
+            {
+                continue;
+            }
+            if !refused(&id) {
                 return None;
             }
         }
@@ -934,7 +961,12 @@ mod tests {
         let layout = &case.layout;
         let yard = &layout.yard_dir;
         let first = RunId::new("first").unwrap();
-        let write_log = |run: &RunId, reason, time: Timestamp, yard, allowed_servers| {
+        let write_log = |run: &RunId,
+                         reason,
+                         time: Timestamp,
+                         yard,
+                         worktree_id: Option<&str>,
+                         allowed_servers| {
             let mut log = crate::log::open_run_log(&case.paths, run).unwrap();
             crate::log::record_event(
                 &mut log,
@@ -942,6 +974,7 @@ mod tests {
                     time: Timestamp::from_unix_ms(time.unix_ms() - 500),
                     run_id: run.clone(),
                     yard,
+                    worktree_id: worktree_id.map(|id| crate::types::WorktreeId::new(id).unwrap()),
                     preset: None,
                     version: "1".into(),
                     allowed_servers,
@@ -964,7 +997,14 @@ mod tests {
             .unwrap();
         };
         let record = |run: &RunId, reason, time| {
-            write_log(run, reason, time, layout.yard_id.clone(), vec![]);
+            write_log(
+                run,
+                reason,
+                time,
+                layout.yard_id.clone(),
+                Some(case.project.worktree_id.as_str()),
+                vec![],
+            );
         };
         record(
             &RunId::new("older").unwrap(),
@@ -995,13 +1035,79 @@ mod tests {
             )
         };
         assert_eq!(run(&first, &case.project).0, Some(first.clone()));
-        // A later start in another worktree leaves the old log valid here.
+        // Two successful runs in another worktree B: B's first run becomes unassigned once B's
+        // second run replaces stop.run, yet worktree A keeps its verified end time and run ID
+        // because B's start log names worktree B's full 64-hex worktree ID.
         let mut other = case.project.clone();
-        other.worktree_id = "beside".into();
-        assert_eq!(
-            run(&RunId::new("second").unwrap(), &other),
-            (Some(first.clone()), Some(end))
+        other.worktree_id = "b".repeat(64);
+        let b_one = RunId::new("second-b-1").unwrap();
+        write_log(
+            &b_one,
+            EndReason::CommandExited,
+            Timestamp::from_unix_ms(2_500),
+            layout.yard_id.clone(),
+            Some(other.worktree_id.as_str()),
+            vec![],
         );
+        assert_eq!(run(&b_one, &other), (Some(first.clone()), Some(end)));
+        let b_two = RunId::new("second-b-2").unwrap();
+        write_log(
+            &b_two,
+            EndReason::CommandExited,
+            Timestamp::from_unix_ms(2_600),
+            layout.yard_id.clone(),
+            Some(other.worktree_id.as_str()),
+            vec![],
+        );
+        assert_eq!(run(&b_two, &other), (Some(first.clone()), Some(end)));
+        // A `sandyard test` run on worktree A writes a start log marked `"test":true` and never
+        // touches worktree A's copy, so it must not withhold A's verified end time and output.
+        let test_run = RunId::new("test-on-a").unwrap();
+        crate::folders::ensure_private_dir(&case.paths.test_dir(&test_run)).unwrap();
+        write_log(
+            &test_run,
+            EndReason::CommandExited,
+            Timestamp::from_unix_ms(2_625),
+            layout.yard_id.clone(),
+            Some(case.project.worktree_id.as_str()),
+            vec![],
+        );
+        fs::remove_dir_all(case.paths.test_dir(&test_run)).unwrap();
+        assert_eq!(run(&b_two, &other), (Some(first.clone()), Some(end)));
+        // A shortened worktree ID (63 hex digits, e.g. one digit dropped from A's real ID) must
+        // count as unknown and withhold A's end time and output instead of proving another copy.
+        let shortened_wt = &case.project.worktree_id[..63];
+        let short_run = RunId::new("short-wt").unwrap();
+        write_log(
+            &short_run,
+            EndReason::CommandExited,
+            Timestamp::from_unix_ms(2_650),
+            layout.yard_id.clone(),
+            Some(case.project.worktree_id.as_str()),
+            vec![],
+        );
+        let short_path = case.paths.run_log_path(&short_run);
+        let raw_short = fs::read_to_string(&short_path).unwrap().replace(
+            &format!("\"worktree_id\":\"{}\"", case.project.worktree_id),
+            &format!("\"worktree_id\":\"{shortened_wt}\""),
+        );
+        assert!(raw_short.contains(shortened_wt), "{raw_short}");
+        fs::write(&short_path, raw_short).unwrap();
+        assert_eq!(run(&b_two, &other), (None, None));
+        fs::remove_file(&short_path).unwrap();
+        // An old ambiguous log (no worktree_id) for the same yard after `first` stays
+        // conservative and withholds A's end time and output.
+        let legacy = RunId::new("legacy-no-wt").unwrap();
+        write_log(
+            &legacy,
+            EndReason::CommandExited,
+            Timestamp::from_unix_ms(2_700),
+            layout.yard_id.clone(),
+            None,
+            vec![],
+        );
+        assert_eq!(run(&b_two, &other), (None, None));
+        fs::remove_file(case.paths.run_log_path(&legacy)).unwrap();
         // An unrelated yard's complete start can exceed the short read in plain ls.
         let big = RunId::new("unrelated").unwrap();
         let servers = (0..2_000)
@@ -1015,6 +1121,7 @@ mod tests {
             EndReason::CommandExited,
             Timestamp::from_unix_ms(3_000),
             YardId::new("other").unwrap(),
+            Some(&"c".repeat(64)),
             servers,
         );
         let path = case.paths.run_log_path(&big);

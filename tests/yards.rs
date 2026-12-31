@@ -412,6 +412,7 @@ fn metadata_round_trip_and_atomic_replace() {
         has_git_lfs: false,
         neutral_author: false,
         last_run: None,
+        last_landing: None,
     };
     write_copy_metadata(p, &meta).unwrap();
     let old = fs::File::open(p).unwrap();
@@ -963,7 +964,12 @@ fn a_command_that_cannot_know_its_yard_calls_no_folder_unsafe() {
             refused(words, "yard-stopped", "There is no yard for", makes);
         }
         let named = ["deny", "--yard", "gone", "shop.example"];
-        refused(&named, "invalid-command", "There is no yard gone", makes);
+        refused(
+            &named,
+            "invalid-command",
+            "There is no yard gone",
+            "`sandyard run claude --yard gone` or `sandyard run --yard gone -- COMMAND`",
+        );
         ensure_private_dir(&paths.yards_dir).unwrap();
     }
     // An exclusion of the whole project needs no yard, so `allow` can take it back.
@@ -1922,7 +1928,7 @@ fn a_yard_that_needs_a_later_version_is_only_seen_stopped_or_deleted_by_force() 
         "delete --dry-run",
     ];
     run("ls");
-    for (number, version) in [(7, "0.7"), (1002, "1.2")] {
+    for (number, version) in [(8, "0.8"), (1002, "1.2")] {
         needs(Some(number));
         wait();
         for words in refusing {
@@ -1965,8 +1971,8 @@ fn a_yard_that_needs_a_later_version_is_only_seen_stopped_or_deleted_by_force() 
         let stored = fs::read_to_string(d.path().join("share/sandyard/denials/global.json"));
         assert!(stored.unwrap().contains("two.example.com"));
     }
-    // The control: this version, the previous release, and what no version has said.
-    for number in [Some(5), Some(6), None] {
+    // The control: this version, the earlier releases, and what no version has said.
+    for number in [Some(5), Some(6), Some(7), None] {
         needs(number);
         wait();
         let (code, text) = run("land");
@@ -2025,7 +2031,7 @@ fn a_yard_that_needs_a_later_version_is_only_seen_stopped_or_deleted_by_force() 
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("cannot count the checkpoints"), "{text}");
     fs::remove_file(&store).unwrap();
-    needs(Some(7));
+    needs(Some(8));
     let (code, text) = run("delete --force");
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("Deleted the yard yard-1"), "{text}");

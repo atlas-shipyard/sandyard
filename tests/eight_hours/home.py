@@ -277,9 +277,12 @@ class Home:
         return lock
 
     def services(self):
-        """The services of runs that this home knows. Other runs on the computer are none of our business."""
+        """The services of runs that this home knows. Other runs on the computer are none of our business.
+
+        Without an answer of systemd this fails, because an empty list says that nothing runs any more.
+        """
         out = subprocess.run(["/usr/bin/systemctl", "--user", "list-units", "--all", "--plain", "--no-legend",
-                              "sandyard-*.service"], capture_output=True, text=True, check=False).stdout
+                              "sandyard-*.service"], stdout=subprocess.PIPE, text=True, check=True).stdout
         mine = {f"sandyard-{run}.service" for run in self.logs()}
         return [line.split()[0] for line in out.splitlines() if line.split() and line.split()[0] in mine]
 

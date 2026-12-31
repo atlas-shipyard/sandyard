@@ -816,11 +816,14 @@ pub(crate) fn log_folder(paths: &SandyardPaths) -> SandyardResult<()> {
 
 pub fn run_check_command(paths: &SandyardPaths) -> SandyardResult<CheckReport> {
     let (report, sockets) = collect_with_sockets(paths)?;
-    for probe in &report.probes {
-        // A closed output must not hide the result, which is also the exit code.
-        let _ = writeln!(io::stdout(), "{}", line(probe));
-    }
-    let _ = writeln!(io::stdout(), "{}", socket_files_lines(sockets));
+    let mut out = io::stdout().lock();
+    let written = report
+        .probes
+        .iter()
+        .try_for_each(|probe| writeln!(out, "{}", line(probe)))
+        .and_then(|()| writeln!(out, "{}", socket_files_lines(sockets)))
+        .and_then(|()| out.flush());
+    crate::printed::output(written, "the check results")?;
     log_folder(paths)?;
     Ok(report)
 }

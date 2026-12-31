@@ -1,6 +1,6 @@
 # Settings of a project (`.sandyard.toml`)
 
-A project can keep the settings of its yards in one file, `.sandyard.toml`, so that everybody who works on it starts the same way: `sandyard run`, without a list of options.
+A project can keep the settings of its yards in one file, `.sandyard.toml`, so that everybody who works on it starts the same way: `sandyard run`, without a list of options. A project does not need one.
 
 Such a file can open servers and ports, and it can come from somebody else, or from an agent. So it does nothing until you have approved it. Sandyard uses only the exact version that you have seen.
 
@@ -69,7 +69,7 @@ A start reads the file of the worktree that you are in, also when you have not c
 - **The file is gone**, and the project has approved settings. Put it back, or run `sandyard approve --absent` to allow starts without it. If the disk did not confirm a change to this approval, check the disk and run `sandyard approve --list` to see whether absence is approved.
 - **The file is a link**, or no ordinary file. It is never followed.
 
-`sandyard approve --list` shows what is approved. `sandyard approve --revoke DIGEST` takes one version back and `--revoke-all` takes all of them back, from the next start on. `--revoke-all --project FOLDER` also works after the folder is gone, for the main folder and for up to 16 remembered linked worktree paths in total; when all 16 slots are full, approving from another linked worktree can displace an older live linked worktree path (or leave the new path unrecorded when none of the 16 recorded paths can be confirmed as this repository, in which case the approval says so), and `--revoke-all --project` still works with the main folder. When the folder was a worktree of two projects, it refuses and names both main folders; then give the main folder of the one that you mean. A yard that runs already keeps the settings that it started with.
+`sandyard approve --list` shows what is approved, with each digest. `sandyard approve --revoke DIGEST` takes one version back and `--revoke-all` takes all of them back, from the next start on. `--revoke-all --project FOLDER` also works after the folder is gone, for the main folder and for up to 16 remembered linked worktree paths in total; when all 16 slots are full, approving from another linked worktree can displace an older live linked worktree path (or leave the new path unrecorded when none of the 16 recorded paths can be confirmed as this repository, in which case the approval says so), and `--revoke-all --project` still works with the main folder. When the folder was a worktree of two projects, it refuses and names both main folders; then give the main folder of the one that you mean. A yard that runs already keeps the settings that it started with.
 
 ## Your rules
 
@@ -106,11 +106,11 @@ cpus = 4
 | --- | --- | --- |
 | `allowed_servers` | Servers that a yard may reach, as `NAME` or `NAME:PORT` | none |
 | `own_addresses` | Addresses that also lead to this computer, so that no yard connects to them (see [Common problems](problems.md)) | none |
-| `tool_dirs` | Folders with programs, which a yard shows read-only. Sandyard looks for the agent in these folders in the order you list them, then in their `bin` folders in the same order. A suggested line for a missing agent adds new folders after all those already listed. Write whole paths because `~` is not filled in | none |
-| `memory` in `[limits]` | The most memory that one yard may use, at least `256MiB`. Only part is guaranteed by default | `6GiB` on a computer with 16 GB or more, otherwise `3GiB`, up to 90% of the shared limit |
-| `max_processes` | Processes of one yard, at least 64 | 256 |
+| `tool_dirs` | Folders with programs, which a yard shows read-only. Sandyard looks for the agent in each listed folder and its `bin` subfolder in the order you list them. A suggested line for a missing agent adds new folders after all those already listed. Write whole paths because `~` is not filled in | none |
+| `memory` in `[limits]` | The most memory that one yard may use, at least `256MiB`. Only part is guaranteed by default | `6GiB` when Linux sees at least 15 GiB of memory, otherwise `3GiB`, up to 90% of the shared limit |
+| `max_processes` | Processes of one yard, from 64 to 4,194,304 | 256 |
 | `cpus` in `[limits]` | Processors of one yard, from 0.1 to 1024, such as 0.5 or 2. Before Linux 6.18, on a computer with 25 processors or more, a very small number (with 64 processors, one below 0.26) can hold up everything that writes to the disk for a second or longer, and the start says so | 1.5 |
-| `time_limit` | Time of one run | `12h` |
+| `time_limit` | Time of one run, at most `18446744073679s` | `12h` |
 | `tmp_size` | Size of each temporary folder in a yard | `128MiB` |
 | `disk_reserve` | Free disk space below which a yard stops. It also stops below 4,096 free file entries, which no key changes | `5GiB` |
 | `memory` in `[shared]` | Memory of all yards together, at least `256MiB` | half of the computer's memory, up to 12 GiB |

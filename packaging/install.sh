@@ -86,8 +86,25 @@ drop() {
     rm -rf -- "$1"/[!.]* && rm -f -- "$1/.sandyard" && { rmdir -- "$1" 2>/dev/null || :; }
 }
 
-# Only one install or removal at a time, and only in a folder of our own: empty, or with a version
-# folder that this script made.
+# If the version folders were removed by hand, accept only dangling installer
+# links. Keep a sentinel after the link text so trailing newlines cannot vanish.
+only_version_links() {
+    found_link=
+    for item in "$lib"/* "$lib"/.[!.]* "$lib"/..?*; do
+        [ -L "$item" ] || { [ ! -e "$item" ] && continue; return 1; }
+        case ${item##*/} in current|next) ;; *) return 1 ;; esac
+        [ ! -e "$item" ] || return 1
+        dest=$(readlink -n -- "$item" && printf x) || return 1
+        case $dest in
+            v.????????x) case ${dest#v.} in *[!a-zA-Z0-9]*) return 1 ;; esac ;;
+            *) return 1 ;;
+        esac
+        found_link=1
+    done
+    [ -n "$found_link" ]
+}
+
+# Only one install or removal at a time, and only in a folder of our own.
 lock() {
     { [ -d "$lib" ] && [ ! -L "$lib" ]; } || die "$lib is not a folder. Move it away first."
     exec 9<"$lib"
@@ -99,7 +116,7 @@ lock() {
     for old in "$lib"/v.*; do
         ! ours "$old" || return 0
     done
-    die "$lib holds files that this script did not make. Move them away first."
+    only_version_links || die "$lib holds files that this script did not make. Move them away first."
 }
 
 # True only for a plain yard folder name (or .tmp-NAME), with nothing that can steer a terminal.

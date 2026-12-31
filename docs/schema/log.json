@@ -209,6 +209,10 @@
         "yard": {
           "$ref": "#/$defs/id"
         },
+        "worktree_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
         "preset": {
           "type": [
             "string",

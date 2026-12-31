@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import functools
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -1328,6 +1330,15 @@ class AfterARun(unittest.TestCase):
                 self.assertEqual([what for what in did if what != "system.slice"], wanted)
 
 
+def pack(file: Path, program: bytes) -> None:
+    """An archive with these two programs."""
+    with tarfile.open(file, "w:gz") as tar:
+        for name in ("sandyard", "sandyard-wall"):
+            info = tarfile.TarInfo(name)
+            info.size = len(program)
+            tar.addfile(info, io.BytesIO(program))
+
+
 class ListOfRuns(unittest.TestCase):
     def setUp(self) -> None:
         self.top = Path(tempfile.mkdtemp(dir=made_up._test_root()))
@@ -1345,6 +1356,7 @@ class ListOfRuns(unittest.TestCase):
             for line in lines:
                 file.write(line if isinstance(line, str) else "RESULT " + json.dumps(line) + "\n")
 
+    @unittest.mock.patch.object(runs, "counts_for", lambda ran, tree, commit: ran == commit)
     @unittest.mock.patch.object(runs, "judge_again", lambda log, told: told)
     def test_after_a_stop_it_goes_on_with_what_is_missing(self) -> None:
         quiet = [{"name": f"quiet-{when}-1", "verdict": "passed", "commit": "a", "quiet_s": 120} for when in ("before", "after")]
@@ -1375,6 +1387,196 @@ class ListOfRuns(unittest.TestCase):
         found, _ = runs.read_results(self.top, "a")
         self.assertEqual(runs.missing(found, 10**6), ["short-02", *everything[5:]])
         self.assertNotIn("not_counted", found["trial-work"][0])
+
+    def test_a_run_counts_for_a_later_commit_by_the_rule_of_the_release(self) -> None:
+        repo = self.top / "repo"
+        shutil.copytree(Path(runs.__file__).parent, repo / "tests/ten_yards", ignore=shutil.ignore_patterns("__pycache__", "test_*"))
+        for name in ("src/lib.rs", "tests/other.rs", "docs/a.md"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("//\n")
+        (repo / "packaging").mkdir()
+        shutil.copy(runs.REPO / "packaging/evidence.py", repo / "packaging/evidence.py")
+        (repo / "packaging/program-files.txt").write_text("packaging/program-files.txt\nsrc\n")
+        git = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+        def commit(*names: str) -> str:
+            for name in names:
+                with (repo / name).open("a") as file:
+                    file.write("\n")
+            for words in (["add", "-A"], ["commit", "-q", "-m", "x"]):
+                subprocess.run([*git, *words], cwd=repo, env=env, check=True)
+            return subprocess.check_output([*git, "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+
+        subprocess.run([*git, "init", "-q", "-b", "main"], cwd=repo, env=env, check=True)
+        def tree(name: str) -> str:
+            return subprocess.check_output([*git, "rev-parse", f"{name}^{{tree}}"], cwd=repo, env=env, text=True).strip()
+
+        first = commit()
+        with unittest.mock.patch.object(runs, "REPO", repo):
+            later = commit("docs/a.md", "tests/other.rs")
+            self.assertTrue(runs.counts_for(first, tree(first), later))
+            self.assertTrue(runs.counts_for(later, tree(later), later))
+            # The files that were there must be those of the commit that the run names, also of the same commit.
+            for ran, files in (("f" * 40, tree(first)), (None, tree(first)), (first, tree(later)), (later, tree(first)), (later, None), (later, "")):
+                self.assertFalse(runs.counts_for(ran, files, later), (ran, files))
+            for name in ("tests/ten_yards/player.py", "tests/ten_yards/turns.py", "src/lib.rs"):
+                before, after = later, commit(name)
+                self.assertFalse(runs.counts_for(before, tree(before), after), name)
+                later = after
+
+    @unittest.mock.patch.object(runs, "counts_for", lambda ran, tree, commit: True)
+    @unittest.mock.patch.object(runs, "judge_again", lambda log, told: told)
+    def test_only_the_runs_with_the_given_archive_count(self) -> None:
+        self.log("1.log", *({"name": name, "verdict": "failed", "commit": "a", "archive_sha256": archive}
+                            for name, archive in (("short-01", "1" * 64), ("short-02", "2" * 64), ("short-03", None))))
+        self.assertEqual(sorted(runs.read_results(self.top, "a")[0]), ["short-01", "short-02", "short-03"])
+        self.assertEqual(sorted(runs.read_results(self.top, "a", "2" * 64)[0]), ["short-02"])
+
+    def test_a_changed_build_is_never_installed(self) -> None:
+        """The whole installation, with a pretend archive.sh that says what the real one says of its files."""
+        repo, home = self.top / "repo", self.top / "home"
+        (repo / "packaging").mkdir(parents=True)
+        (home / ".local/bin").mkdir(parents=True)
+        shutil.copy(runs.REPO / "packaging/evidence.py", repo / "packaging/evidence.py")
+        (repo / "packaging/program-files.txt").write_text("packaging/program-files.txt\nmain\n")
+        (repo / "main").write_text("one\n")
+        (repo / ".gitignore").write_text("/target\n")
+        git = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=T", "-c", "user.email=t@example.invalid", "-C", str(repo)]
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+        for words in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "x"]):
+            subprocess.run([*git, *words], env=env, check=True)
+        tree = subprocess.check_output([*git, "rev-parse", "HEAD^{tree}"], env=env, text=True).strip()
+        spec = importlib.util.spec_from_file_location("evidence_of_the_test", repo / "packaging/evidence.py")
+        evidence = importlib.util.module_from_spec(spec)
+        with unittest.mock.patch.dict(sys.modules, {spec.name: evidence}):
+            spec.loader.exec_module(evidence)
+        source = evidence.source_digest(repo, "HEAD")[:12]
+        said = ""
+
+        def place(program: bytes) -> None:
+            for name in ("sandyard", "sandyard-wall"):
+                (home / ".local/bin" / name).write_bytes(program)
+
+        def build(command: list[str], **more: object) -> subprocess.CompletedProcess:
+            if command[0] == "git":
+                return real_run(command, **more)
+            if command[1] == "packaging/archive.sh":
+                out = Path(command[-1])
+                out.mkdir(parents=True, exist_ok=True)
+                pack(out / "sandyard-x86_64-linux.tar.gz", b"the program")
+                if meanwhile:
+                    (repo / "main").write_text(meanwhile)
+            if command[1] == "packaging/install.sh":
+                place(b"the program")
+            return subprocess.CompletedProcess(command, 0)
+
+        def call(command: list[str], *_more: object) -> subprocess.CompletedProcess:
+            if command[-1] == "--version":
+                return subprocess.CompletedProcess(command, 0, f"sandyard 9.9.9 ({said})\n", "")
+            if command[-1] == "check":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return real_call(command)
+
+        real_call, real_run = runs.call, subprocess.run
+        for version, before, meanwhile, words in (
+                (f"source {source}", "one\n", "", None), (f"source {source}, changed", "one\n", "", "is not the program of"),
+                ("source unknown", "one\n", "", "is not the program of"), (f"source {source}", "two\n", "", "are not those of"),
+                (f"source {source}", "one\n", "two\n", "are not those of")):
+            with self.subTest(version=version, before=before, meanwhile=meanwhile), contextlib.redirect_stdout(io.StringIO()), \
+                    unittest.mock.patch.multiple(runs, call=call, REPO=repo, meminfo=lambda: {"MemTotal": 16000}), \
+                    unittest.mock.patch.object(runs.os, "uname", return_value=types.SimpleNamespace(machine="x86_64", release="7")), \
+                    unittest.mock.patch.object(Path, "home", return_value=home):
+                said = version
+                (repo / "main").write_text(before)
+                machine = runs.Machine("a", None, repo, None, tree)
+                with unittest.mock.patch.object(runs.subprocess, "run", build):
+                    if words is None:
+                        machine.install("release")
+                        archive = repo / "target/ten-yards/release/sandyard-x86_64-linux.tar.gz"
+                        self.assertEqual(machine.archive_sha256, hashlib.sha256(archive.read_bytes()).hexdigest())
+                    else:
+                        with self.assertRaisesRegex(SystemExit, words):
+                            machine.install("release")
+
+    def installing(self) -> tuple[runs.Machine, dict, list[str]]:
+        """A machine with a pretend build and installation, what goes wrong there, and which kinds were installed."""
+        home, repo, kinds = self.top / "home", self.top / "repo", []
+        (home / ".local/bin").mkdir(parents=True)
+        wrong = {"installed": {}, "setup": 0, "version": 0}
+
+        def run(command: list[str], **more: object) -> subprocess.CompletedProcess:
+            if command[1] == "packaging/archive.sh":
+                out = Path(command[2])
+                out.mkdir(parents=True, exist_ok=True)
+                pack(out / "sandyard-x86_64-linux.tar.gz", b"the program")
+            if command[1] == "packaging/install.sh":
+                kinds.append(Path(command[2]).parent.name)
+                for name in ("sandyard", "sandyard-wall"):
+                    (home / ".local/bin" / name).write_bytes(wrong["installed"].get(name, b"the program"))
+            if command[1] == "setup" and wrong["setup"]:
+                raise subprocess.CalledProcessError(wrong["setup"], command)
+            return subprocess.CompletedProcess(command, 0)
+
+        def call(command: list[str], *_more: object) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(command, wrong["version"] if command[-1] == "--version" else 0, "sandyard 9.9.9\n", "")
+        for patch in (unittest.mock.patch.object(runs.Path, "home", return_value=home), unittest.mock.patch.object(runs.subprocess, "run", run),
+                      unittest.mock.patch.object(runs, "call", call), unittest.mock.patch.object(runs, "say"),
+                      unittest.mock.patch.object(runs.os, "uname", return_value=unittest.mock.Mock(machine="x86_64"))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return runs.Machine("a", None, repo, None), wrong, kinds
+
+    def test_after_a_failed_installation_nothing_counts_as_installed(self) -> None:
+        machine, wrong, kinds = self.installing()
+        machine.install("release")
+        machine.install("release")
+        self.assertEqual(kinds, ["release"])
+        wrong["setup"] = 1
+        with self.assertRaises(subprocess.CalledProcessError):
+            machine.install("switches")
+        with self.assertRaises(subprocess.CalledProcessError):
+            machine.install("release")
+        self.assertIsNone(machine.archive_sha256)
+        wrong["setup"] = 0
+        machine.install("release")
+        self.assertEqual(kinds, ["release", "switches", "release", "release"])
+        self.assertIsNotNone(machine.archive_sha256)
+
+    def test_an_installation_that_became_another_one_is_not_used_again(self) -> None:
+        machine, _, kinds = self.installing()
+        machine.install("release")
+        archive = machine.archive_sha256
+        for name in ("sandyard", "sandyard-wall"):
+            for change in (lambda file: file.write_bytes(b"another program"), Path.unlink):
+                kinds.clear()
+                change(machine.sandyard.with_name(name))
+                machine.install("release")
+                self.assertEqual(machine.sandyard.with_name(name).read_bytes(), b"the program")
+                machine.install("release")
+                self.assertEqual((kinds, machine.archive_sha256), (["release"], archive))
+
+    def test_an_installed_program_that_is_not_the_one_of_the_archive(self) -> None:
+        machine, wrong, _ = self.installing()
+        for installed in ({"sandyard": b"another"}, {"sandyard-wall": b"another"}):
+            wrong["installed"] = installed
+            with self.assertRaisesRegex(SystemExit, f"the installed {[*installed][0]} is not the one of the archive"):
+                machine.install("release")
+            self.assertEqual((machine.has, machine.archive_sha256), (None, None))
+        wrong.update(installed={}, version=2)
+        with self.assertRaisesRegex(SystemExit, "does not say its version"):
+            machine.install("release")
+        self.assertEqual((machine.has, machine.archive_sha256), (None, None))
+
+    @unittest.mock.patch.object(runs, "judge_again", lambda log, told: told)
+    def test_equal_log_times_are_ordered_by_name(self) -> None:
+        order = ["c.log", "a.log", "b.log"]
+        for name in order:
+            self.log(name, {"name": "short-01", "verdict": "failed"})
+            os.utime(self.top / name, ns=(1_000_000_000, 1_000_000_000))
+        with unittest.mock.patch.object(Path, "glob", return_value=[self.top / name for name in order]):
+            found, _ = runs.read_results(self.top, None)
+        self.assertEqual([row["log"] for row in found["short-01"]], sorted(order))
 
     @unittest.mock.patch.object(runs, "judge_again", lambda log, told: told)
     def test_no_result_disappears_behind_its_repeat(self) -> None:
@@ -1409,7 +1611,7 @@ class ListOfRuns(unittest.TestCase):
     def test_the_judge_of_now_judges_the_evidence_and_not_the_result(self) -> None:
         def evidence(commit: str, plan: dict = {}, **change: object) -> str:
             world = World()
-            world.plan.update(plan, commit=commit)
+            world.plan.update({"commit": commit, "tree": "t", "archive_sha256": "x"} | plan)
             vars(world).update(change)
             shutil.rmtree(self.top / "short-01", ignore_errors=True)
             out = io.StringIO()
@@ -1417,9 +1619,11 @@ class ListOfRuns(unittest.TestCase):
                 runs.send_evidence(world.write(self.top / "short-01"))
             return out.getvalue()
 
-        result = {"name": "short-01", "commit": "a", "verdict": "passed", "why": ["old"], "when": "then"}
+        result = {"name": "short-01", "commit": "a", "tree": "t", "archive_sha256": "x", "verdict": "passed", "why": ["old"], "when": "then"}
         for name, more, verdict, why in (("good", evidence("a"), "passed", ""), ("cut", evidence("a").replace(" 1/", " 9/"), "invalid", "it was passedold"), ("bad", evidence("a", outside_code=-9), "failed", "exit code -9"),
-                                         ("none", "", "invalid", "no whole evidence"), ("other", evidence("b"), "invalid", "no whole evidence")):
+                                         ("none", "", "invalid", "no whole evidence"), ("other", evidence("b"), "invalid", "no whole evidence"),
+                                         ("other files", evidence("a", {"tree": "u"}), "invalid", "no whole evidence"),
+                                         ("other archive", evidence("a", {"archive_sha256": "y"}), "invalid", "no whole evidence")):
             with self.subTest(name):
                 self.log(f"{name}.txt", more, result)
                 (now,) = runs.judge_again(self.top / f"{name}.txt", [result])
@@ -1430,6 +1634,7 @@ class ListOfRuns(unittest.TestCase):
         self.log("quiet.txt", evidence("a", {"kind": "quiet", "seconds": 120}), result)
         self.assertEqual(runs.judge_again(self.top / "quiet.txt", [result])[0]["quiet_s"], 120)
 
+    @unittest.mock.patch.object(runs, "counts_for", lambda ran, tree, commit: ran == commit)
     def test_damaged_evidence_spoils_only_its_own_run(self) -> None:
         def evidence(name: str, lost: tuple[str, ...] = ()) -> str:
             world = World()
@@ -1457,12 +1662,25 @@ class ListOfRuns(unittest.TestCase):
                     self.assertEqual(runs.unpack(self.top / "x/1.log", self.top / "x"), ["short-02"])
 
     def test_a_real_run_needs_the_files_of_its_commit_and_the_computer_of_the_promise(self) -> None:
-        for tree, mib, processors, words in (("t", 15991, 8, None), ("u", 15991, 8, "the files in"), (None, 15991, 8, "the files in"),
-                                             ("t", 7900, 8, "this computer has"), ("t", 15991, 4, "this computer has")):
-            with self.subTest((tree, mib, processors)), unittest.mock.patch.multiple(
-                    runs, call=lambda *_: types.SimpleNamespace(stdout="t\n"), meminfo=lambda mib=mib: {"MemTotal": mib}), \
+        evidence = runs.evidence_rule()
+
+        def git(_repo: Path, *words: str, changed: str | None) -> bytes:
+            if changed is None:
+                raise evidence.Unknown("git failed")
+            return changed.encode() if "status" in words else b"t\n"
+
+        repo = runs.HERE.parents[1]
+        for tree, changed, mib, processors, words in (
+                ("t", "", 15991, 8, None), ("u", "", 15991, 8, "the files in"), (None, "", 15991, 8, "the files in"),
+                ("t", " M src/lib.rs\n", 15991, 8, "the files in"), ("t", "?? .cargo/config.toml\n", 15991, 8, "the files in"),
+                ("t", None, 15991, 8, "the files in"),
+                ("t", "", 7900, 8, "this computer has"), ("t", "", 15991, 4, "this computer has")):
+            with self.subTest((tree, changed, mib, processors)), \
+                    unittest.mock.patch.object(evidence, "git", functools.partial(git, changed=changed)), \
+                    unittest.mock.patch.object(runs, "evidence_rule", return_value=evidence), \
+                    unittest.mock.patch.object(runs, "meminfo", lambda mib=mib: {"MemTotal": mib}), \
                     unittest.mock.patch.object(runs.os, "cpu_count", return_value=processors):
-                why = runs.not_as_promised(types.SimpleNamespace(tree=tree, repo=Path("x"), commit="a"))
+                why = runs.not_as_promised(types.SimpleNamespace(tree=tree, repo=repo, commit="a"))
                 self.assertEqual(why, None) if words is None else self.assertIn(words, why)
 
     @unittest.mock.patch.object(runs, "judge_again", lambda log, told: told)

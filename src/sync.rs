@@ -1784,6 +1784,7 @@ mod tests {
                 has_git_lfs: false,
                 neutral_author: false,
                 last_run: None,
+                last_landing: None,
             };
             verify_bundle(
                 &meta,

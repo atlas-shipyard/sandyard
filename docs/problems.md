@@ -21,7 +21,7 @@ sandyard allow registry.npmjs.org
 
 Add `:PORT` for ports other than 443 (for example `sandyard allow example.com:8443`). Port 80 is always refused, and wildcards, IP addresses, or short names without a dot are refused. Add `--global` to allow the server for all yards that have no list of their own. A yard gets its own list with its first `sandyard allow NAME`; for such a yard, run `sandyard allow --yard YARD NAME`.
 
-In an ordinary yard, the change takes effect at the next start. In a yard started with `--live`, the server opens right away (within two seconds). To remove a server from every running yard of this project (with `--global`, of every project) and cut open connections at once, run `sandyard deny` with its name, for example `sandyard deny registry.npmjs.org`. It does not close key routes or the push route (see [Limits](limits.md#16-checkpoints-and-live-server-rules)). Keep the list short: some servers host many sites, and data can leave through any server you allow (see [Limits](limits.md#4-data-can-leave-through-an-allowed-server)).
+In an ordinary yard, the change takes effect at the next start. In a yard started with [`--live`](commands.md#sandyard-run), the server opens right away (within two seconds). To remove a server from every running yard of this project (with `--global`, of every project) and cut open connections at once, run `sandyard deny` with its name, for example `sandyard deny registry.npmjs.org`. It does not close key routes or the push route (see [Limits](limits.md#16-checkpoints-and-live-server-rules)). Keep the list short: some servers host many sites, and data can leave through any server you allow (see [Limits](limits.md#4-data-can-leave-through-an-allowed-server)).
 
 ## A file is missing in the yard
 
@@ -207,6 +207,8 @@ Sandyard sets none of these options by default. Give `-e NAME=VALUE` before `--`
 ### PostgreSQL without a local socket
 
 Tried in a yard with **PostgreSQL 19.0** on Ubuntu 24.04 (other versions and systems were not tried). Without the setting, `postgres -D FOLDER` fails with `could not create Unix socket for address "...": Permission denied` and `FATAL: could not create any Unix-domain sockets` (outside the yard, the same server answered over a Unix socket in `/tmp` on a free port, including `psql` without `-h`).
+
+Ubuntu's server package keeps `postgres` and `initdb` in a versioned folder. For PostgreSQL 16 on Ubuntu 24.04, run `export PATH="/usr/lib/postgresql/16/bin:$PATH"` inside the yard first. For another version, use its number under `/usr/lib/postgresql/`.
 
 For a disposable cluster with loopback TCP access (for example initialized with `initdb -D FOLDER --auth=trust`, or with matching `host` lines in `pg_hba.conf`), disable the server's Unix socket, listen on the yard's own loopback address, and run the client concurrently in the same yard while the server is running:
 

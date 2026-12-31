@@ -1193,6 +1193,7 @@ impl Update<'_> {
         // This is about the owner's project, and not about the copy.
         made.landing_started = self.old.landing_started.clone();
         made.landing_unsure = self.old.landing_unsure.clone();
+        made.last_landing = self.old.last_landing.clone();
         // `ls` looks whether that has landed on its own branch.
         made.finished_review = self.next_note().finished_review;
         (self.after)(Step::Duplicated)?;
@@ -2914,8 +2915,12 @@ pub(crate) mod tests {
             }
             case.agent_drops_its_commit();
             case.change(change);
+            // The new copy also keeps what is known about the last landing, and that nothing is.
+            let landing = is_old.then_some(crate::types::LastLanding::NotKnown(()));
+            case.change_note(|note| note.last_landing = landing.clone());
             let news = case.start();
             assert!(news.contains("so it has a new copy now."), "{news}");
+            assert_eq!(case.meta().last_landing, landing);
             assert_eq!(case.plain(), Some(0));
             assert_eq!(unlanded(&case), None, "{news}");
             // With this, it is also an obstacle for the next `diff` of another worktree.

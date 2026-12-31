@@ -7,6 +7,7 @@ looks for every yard of this home itself, because one can have started just befo
 """
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -25,14 +26,21 @@ def main():
             waits = (0,)
             break
         files.append(rest)
+    failed = None
     for wait in waits:
         time.sleep(wait)
-        home.end_yards()
+        try:
+            home.end_yards()
+            failed = None
+        except subprocess.CalledProcessError as error:  # The next round asks again. The files go in any case.
+            failed = error
     for path in files:
         try:
             os.unlink(path)
         except OSError:
             pass
+    if failed:
+        raise failed
 
 
 if __name__ == "__main__":

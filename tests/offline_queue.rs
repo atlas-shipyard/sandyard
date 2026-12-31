@@ -1202,15 +1202,14 @@ fn stopped_holders_time_out_and_prune_warns_only_once() {
         });
     }
 
-    // Use a 2s command-wide queue cap in this debug test so `prune` exercises timeout across
-    // five unlocked yards: one 2s wait total (~3-4s with inspections), versus >=10s if each yard
-    // waited 2s of its own.
+    // Time admission to each offline service, separately from the five Git
+    // inspections. On a small guest those can take longer than five queue waits.
     let switch = owner
         .paths()
         .config_file
         .with_file_name("test-offline-queue");
     fs::create_dir_all(switch.parent().unwrap()).unwrap();
-    fs::write(&switch, "wait=2000").unwrap();
+    fs::write(&switch, "wait=2000 measure").unwrap();
     let prune_began = Instant::now();
     let (code, out, err) = end(owner.sandyard().args(["prune", "--json"]));
     let prune_elapsed = prune_began.elapsed();
@@ -1235,9 +1234,17 @@ fn stopped_holders_time_out_and_prune_warns_only_once() {
     }
 
     assert_eq!(code, Some(0), "prune failed: {err}\n{out}");
+    let waits: Vec<_> = err
+        .lines()
+        .filter_map(|line| line.strip_prefix("offline queue ns: "))
+        .map(|ns| Duration::from_nanos(ns.parse().unwrap()))
+        .collect();
+    eprintln!("prune took {prune_elapsed:?}, including queue waits {waits:?}");
+    assert_eq!(waits.len(), 5, "{err}");
+    assert!(waits[0] >= Duration::from_secs(2), "{waits:?}");
     assert!(
-        prune_elapsed < Duration::from_secs(9),
-        "prune waited per call instead of once for the command: {prune_elapsed:?}"
+        waits.iter().sum::<Duration>() < Duration::from_secs(4),
+        "prune waited more than once: {waits:?}"
     );
     let value: Value = serde_json::from_str(&out).unwrap();
     assert!(!out.contains(WAIT_MESSAGE), "{out}");

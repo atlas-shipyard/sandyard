@@ -1,0 +1,295 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sandyard test",
+  "description": "Facts-only report emitted on standard output as one JSON line at the end of `sandyard test --json`. Every fact comes from outside the yard; no file path, commit message, branch name, server name, hidden folder name, or output file path appears here. Unknown facts are null.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "yard",
+    "run",
+    "commit",
+    "base",
+    "end",
+    "limit",
+    "memory_cause",
+    "exit_code",
+    "signal",
+    "started_at",
+    "ended_at",
+    "duration_ms",
+    "blocked_connections",
+    "blocked_connections_more",
+    "left_out",
+    "from_base",
+    "worth"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "yard": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+      "description": "The existing yard whose last commit was tested, or null when refused before a yard was found."
+    },
+    "run": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+      "description": "The test run identifier, or null when refused before the test service started."
+    },
+    "commit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Full SHA-1 hash of the tested commit, or null when the test service could not be started."
+    },
+    "base": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Full SHA-1 hash of the yard's saved base commit, or null when the test service could not be started."
+    },
+    "end": {
+      "type": "string",
+      "enum": [
+        "exited-zero",
+        "command-failed",
+        "not-started",
+        "stopped",
+        "limit",
+        "not-known"
+      ],
+      "description": "One of the six fixed ending words. Process exit codes (shared with `sandyard task`): 0 exited-zero, 11 command-failed, 12 not-started, 13 stopped, 14 limit, 15 not-known (16 if the report itself could not be written)."
+    },
+    "limit": {
+      "enum": [
+        "time",
+        "memory",
+        "disk",
+        "log",
+        null
+      ],
+      "description": "Which limit ended the test when `end` is `limit`; null otherwise."
+    },
+    "memory_cause": {
+      "enum": [
+        "for-other-yards",
+        "for-computer",
+        "before-memory-guard",
+        "own-limit",
+        "shared-limit",
+        "memory-guard",
+        "computer",
+        "unknown",
+        null
+      ],
+      "description": "Why memory ran out when `limit` is `memory` (`unknown` when no specific cause could be established); null otherwise."
+    },
+    "exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Command exit status when the command exited on its own; null otherwise."
+    },
+    "signal": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Terminating signal number when the command was ended by a signal; null otherwise."
+    },
+    "started_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+      "description": "UTC start timestamp from this test run's verified log, or null when not known."
+    },
+    "ended_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$",
+      "description": "UTC end timestamp from this test run's verified log, or null when not known."
+    },
+    "duration_ms": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Elapsed milliseconds between `started_at` and `ended_at`, or null when either timestamp is missing or the clock moved backwards."
+    },
+    "blocked_connections": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Each blocked connection counted once from this test run's log, or null when the log could not be read. Server names never appear in JSON."
+    },
+    "blocked_connections_more": {
+      "type": "boolean",
+      "description": "true when this test run's log is incomplete or unreadable, so `blocked_connections` is only a lower bound or unknown."
+    },
+    "left_out": {
+      "description": "Uncommitted files in the agent's copy that were left out of the clean duplicate, or null when the test service could not be started.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "changed",
+        "new"
+      ],
+      "properties": {
+        "changed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Committed files that were modified, staged, or deleted in the agent's copy and restored to the commit in the test."
+        },
+        "new": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Untracked or staged-only files in no commit that were removed from the duplicate (excluding Sandyard's own protected files)."
+        }
+      }
+    },
+    "from_base": {
+      "description": "Counts of files brought back from the owner's base commit with `--from-base` (never file or folder names). null when `--from-base` was not given or the test service could not be started.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "back",
+        "replaced",
+        "same",
+        "gone",
+        "packages"
+      ],
+      "properties": {
+        "back": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files from the owner's base commit that were absent from the agent's commit."
+        },
+        "replaced": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files from the owner's base commit that differed from the agent's commit and were replaced."
+        },
+        "same": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files in the named base paths that were already identical to the owner's base commit."
+        },
+        "gone": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Committed files and links in the agent's commit inside the named paths that were not in the owner's base commit and were removed."
+        },
+        "packages": {
+          "description": "Uncommitted files (such as ignored packages or self-hiding folders) inside the named paths that were removed.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "files",
+            "bytes"
+          ],
+          "properties": {
+            "files": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Number of uncommitted non-directory entries removed."
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Disk space in bytes (512-byte blocks) of removed uncommitted entries."
+            }
+          }
+        }
+      }
+    },
+    "worth": {
+      "description": "Counts describing what the test result is worth (never file or folder names). Null when the test service could not be started or copy facts are unknown.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "commits",
+        "commits_elsewhere",
+        "test_files",
+        "build_files",
+        "changed_ignores",
+        "uncommitted_in_test",
+        "hidden_folders"
+      ],
+      "properties": {
+        "commits": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Agent commits in the history under test (0 when the agent made no commit on this branch)."
+        },
+        "commits_elsewhere": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Agent commits only on other branches, tags, worktrees, or stashes, which were not tested."
+        },
+        "test_files": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Paths changed between the base and tested commits whose names look like tests, excluding files restored, replaced or removed by `--from-base`. Null when the copy has lost its base."
+        },
+        "build_files": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Build files changed between the base and tested commits (as in `diff`), excluding files restored, replaced or removed by `--from-base`. Null when the copy has lost its base."
+        },
+        "changed_ignores": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Changed `.gitignore` files between base and tested commit, or null when the copy has lost its base."
+        },
+        "uncommitted_in_test": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Files included in the duplicate that are in no commit (ignored by a committed `.gitignore`, plus files in self-hiding folders)."
+        },
+        "hidden_folders": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Folders with no committed file that hide themselves completely through their own `.gitignore` (such as a `.venv`)."
+        }
+      }
+    }
+  }
+}

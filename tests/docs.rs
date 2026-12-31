@@ -26,6 +26,35 @@ fn page(name: &str) -> String {
 }
 
 #[test]
+fn the_postgres_example_locates_the_server_on_ubuntu() {
+    let problems = page("problems.md");
+    assert!(problems.contains("/usr/lib/postgresql/16/bin"));
+    assert!(problems.contains("postgres -D FOLDER -k '' -h 127.0.0.1"));
+}
+
+#[test]
+fn the_build_and_test_instructions_cover_both_ubuntu_versions() {
+    let install = page("install.md");
+    for step in [
+        "rustup",
+        ". \"$HOME/.cargo/env\"",
+        "Ubuntu 24.04 and 26.04",
+        "build-essential",
+    ] {
+        assert!(install.contains(step), "{step}");
+    }
+    let readme = fs::read_to_string(root().join("README.md")).unwrap();
+    let workflow = fs::read_to_string(root().join(".github/workflows/ci.yml")).unwrap();
+    for step in [
+        "bash tests/bwrap.sh load",
+        "bash tests/bwrap.sh remove",
+        "Install the helper, nono, the empty root folder and the rule",
+    ] {
+        assert!(workflow.contains(step) && readme.contains(step), "{step}");
+    }
+}
+
+#[test]
 fn the_end_of_the_service_is_not_an_empty_group() {
     let limits = page("limits.md");
     let line = limits.lines().find(|s| s.contains("dead disk")).unwrap();
@@ -442,6 +471,11 @@ fn the_page_of_refusals_has_each_code_once() {
         ("yard-not-confirmed", include_str!("../src/control.rs")),
         ("version-mismatch", include_str!("../src/terminal.rs")),
         ("waited-for", include_str!("../src/terminal.rs")),
+        ("closed-test", include_str!("../src/test.rs")),
+        (
+            "not-a-closed-test",
+            include_str!("../src/supervisor/closed.rs"),
+        ),
         ("sign-in-and-key", include_str!("../src/presets/grok.rs")),
         ("method-not-allowed", include_str!("../src/push/pr.rs")),
         ("path-not-allowed", include_str!("../src/push/pr.rs")),
@@ -1084,7 +1118,7 @@ fn the_page_of_refusals_has_each_code_of_temporary_access() {
     codes.sort_unstable();
 
     let page = page("refusals.md");
-    let start = "| For `sandyard allow --until-stop`:";
+    let start = "| For `sandyard allow --until-stop --run NAME SERVER`:";
     let row = page.lines().find_map(|line| line.strip_prefix(start));
     let cell = row.unwrap().split('|').next().unwrap();
     let mut listed: Vec<&str> = cell.split('`').skip(1).step_by(2).collect();

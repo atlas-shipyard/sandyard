@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 pub mod capture;
 pub mod cgroup;
+pub mod clean_copy;
 pub mod failpoints;
 pub mod git;
 pub mod hang_git;
@@ -18,6 +19,7 @@ pub mod prove;
 pub mod queue;
 pub mod servers;
 pub mod terminal;
+pub mod test_run;
 pub use install::{TEST_BUILD, install, test_build, write};
 #[allow(unused_imports)]
 pub use launch::*;

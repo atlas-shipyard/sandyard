@@ -1330,11 +1330,15 @@ fn start_time_from_log(
     run_id: &RunId,
     yard_id: &YardId,
 ) -> Option<Timestamp> {
-    let (yard, time) = logged_start(paths, run_id, MAX_LOG_HEADER_BYTES)?;
-    (yard == *yard_id).then_some(time)
+    let (yard, time, _, is_test) = logged_start(paths, run_id, MAX_LOG_HEADER_BYTES)?;
+    (!is_test && yard == *yard_id).then_some(time)
 }
 
-fn logged_start(paths: &SandyardPaths, run_id: &RunId, limit: u64) -> Option<(YardId, Timestamp)> {
+fn logged_start(
+    paths: &SandyardPaths,
+    run_id: &RunId,
+    limit: u64,
+) -> Option<(YardId, Timestamp, Option<crate::types::WorktreeId>, bool)> {
     let name = format!("{}.jsonl", run_id.as_str());
     let checked = open_checked_file(&paths.logs_dir, Path::new(&name), true).ok()?;
     let file = File::open(checked.fd_path()).ok()?;
@@ -1342,14 +1346,17 @@ fn logged_start(paths: &SandyardPaths, run_id: &RunId, limit: u64) -> Option<(Ya
     io::BufReader::new(file.take(limit))
         .read_until(b'\n', &mut bytes)
         .ok()?;
-    let event: LogEvent = serde_json::from_slice(bytes.strip_suffix(b"\n")?).ok()?;
+    let line = bytes.strip_suffix(b"\n")?;
+    let is_test = crate::log::is_of_a_test(line);
+    let event: LogEvent = serde_json::from_slice(line).ok()?;
     match event {
         LogEvent::Start {
             time,
             run_id: log_run,
             yard: log_yard,
+            worktree_id,
             ..
-        } if log_run == *run_id => Some((log_yard, time)),
+        } if log_run == *run_id => Some((log_yard, time, worktree_id, is_test)),
         _ => None,
     }
 }
@@ -2921,6 +2928,7 @@ mod tests {
                 has_git_lfs: false,
                 neutral_author: false,
                 last_run: None,
+                last_landing: None,
             };
             write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
         }
@@ -3704,6 +3712,7 @@ ActiveEnterTimestamp=@1797296523\n";
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         };
         write_copy_metadata(&yard_dir.join("copy-wt1.json"), &meta).unwrap();
 
@@ -4010,6 +4019,7 @@ ActiveEnterTimestamp=@1797296523\n";
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         };
         write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
 
@@ -4435,6 +4445,7 @@ ActiveEnterTimestamp=@1797296523\n";
                 version: "0.5.0".into(),
                 allowed_servers: vec![],
                 limits: crate::types::YardLimits::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: "0".into(),
             },
@@ -4539,6 +4550,7 @@ ActiveEnterTimestamp=@1797296523\n";
                 yard: yard_b.clone(),
                 preset: None,
                 limits: crate::types::YardLimits::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 allowed_servers: Vec::new(),
                 rules_checksum: "0".repeat(64),
@@ -4600,6 +4612,7 @@ ActiveEnterTimestamp=@1797296523\n";
                     yard: yard_id.clone(),
                     preset: None,
                     limits: crate::types::YardLimits::default(),
+                    worktree_id: None,
                     shared_cpu_quota_percent: None,
                     allowed_servers: Vec::new(),
                     rules_checksum: "0".repeat(64),

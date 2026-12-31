@@ -6,7 +6,7 @@ Sandyard has ready settings for Claude Code, Codex, Grok Build, and OMP, and `--
 
 ## Status
 
-**Version 0.6.0.** Versions before 0.5.0 were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before this version are not shown, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
+**Version 0.7.0.** For this fast release we ran the complete tests on Ubuntu 24.04 and 26.04. We tried a first installation and run on both, on Arch and on Debian 13 desktop and server. We did not try Omarchy or run overnight tests. The last release with the full round of checks was 0.6.0. Versions before 0.5.0 were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before version 0.5.0 are not shown, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
 
 ## Who it is for
 
@@ -47,23 +47,25 @@ sandyard run --dry-run claude
 
 To start, install Claude Code on this computer and choose an unused name with `sandyard ls`. This example uses `hello`. If that name is taken, use your chosen name in every `--yard hello` below. Run `sandyard run --yard hello claude`. The [Guide](docs/guide.md) also shows how to try a yard without an agent.
 
-If Sandyard refuses to start and prints a `tool_dirs` line, check the folders first. The agent can read everything in them. Put the line at the top of the settings file named in the message (normally `~/.config/sandyard/config.toml`), replacing any existing `tool_dirs` line. Create the folder and file if necessary, then try again. If you use a version manager, follow the message to find the actual program. For Claude Code's own installer it is this line, with your user name in place of `you`:
+If Sandyard refuses to start and prints a `tool_dirs` line, check the folders first. The agent can read everything in them. Put the line at the top of the settings file named in the message ([normally `~/.config/sandyard/config.toml`](docs/settings.md#your-rules)), replacing any existing `tool_dirs` line. Create the folder and file if necessary, then try again. If you use a version manager, follow the message to find the actual program. For Claude Code's own installer it is this line, with your user name in place of `you`:
 
 ```toml
 tool_dirs = ["/home/you/.local/bin", "/home/you/.local/share/claude/versions"]
 ```
 
-Sign in inside the yard if prompted ([Codex needs Device Code](docs/agents.md#sign-in-1)). If the agent needs another server, exit the agent, run `sandyard allow --yard hello registry.npmjs.org` with the server you trust, then repeat `sandyard run --yard hello claude`. Ask it to commit its work and exit. Review `sandyard diff --yard hello` before you decide whether to run `sandyard land --yard hello`. Landing puts those commits on your own branch.
+Sign in inside the yard if prompted ([Codex needs Device Code](docs/agents.md#sign-in-1)). If the agent needs another server, exit the agent, run `sandyard allow --yard hello registry.npmjs.org` with the server you trust, then repeat `sandyard run --yard hello claude`. Ask it to commit its work and exit. To run your tests on its last commit in a closed copy, without network, use `sandyard test --yard hello -- COMMAND` ([how](docs/commands.md#sandyard-test)). Review `sandyard diff --yard hello` before you decide whether to run `sandyard land --yard hello`. Landing puts those commits on your own branch.
 
 ## Working on Sandyard
 
-To see which tests pass and which are skipped, prepare the tools below and run this on a throwaway Ubuntu 24.04 machine as an ordinary user.
+On a throwaway Ubuntu 24.04 or 26.04 machine, [install the build tools and Rust](docs/install.md#what-you-need), prepare the tools below and run this as an ordinary user to see which tests pass and which are skipped.
 
 ```sh
 cargo test --all-targets -- --show-output
 ```
 
 The tests need the pinned nono and pixi in `target/`. With Sandyard installed, copy them with `for name in nono pixi; do install -D -m755 ~/.local/lib/sandyard/current/$name target/$name/$name; done`; without it, fetch them as the two "Download and check" steps for them in [`ci.yml`](.github/workflows/ci.yml) do. A test that needs what your computer does not have prints a line with `SKIPPED` and the reason, and counts as passed. On Ubuntu that is most tests that start a sandbox, so a clean result here says little about the walls. To run the rest, run the steps of `ci.yml` on a throwaway Ubuntu 24.04 or 26.04 machine, such as GitHub's runner. They use `sudo` and change the computer, so never run them on your own.
+
+The order matters in the full workflow. After checking the pinned tools and building the test programs, the first group uses `bash tests/bwrap.sh load target/rule-ci "$dest"` with the absolute path of the checked `nono` in `dest`. The matching `bash tests/bwrap.sh remove target/rule-ci` restores the earlier profiles. The step **Install the helper, nono, the empty root folder and the rule** then prepares `sandyard-wall` and its AppArmor profile for the whole-yard tests. Follow the workflow for each group's environment and cleanup.
 
 ## Documentation
 

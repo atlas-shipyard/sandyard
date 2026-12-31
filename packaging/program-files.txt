@@ -1,0 +1,23 @@
+# What the program and its archive are built from: every file that packaging/archive.sh packs, compiles or
+# reads. A folder stands for all that Git has in it. archive.sh copies only these files and builds from the
+# copy, so a file that is missing here stops the build.
+#
+# `sandyard --version` names the first 12 digits of a checksum over these files. The same files give the
+# same archive, whatever else a commit changes. This prints the checksum, in any clone:
+#
+#   sh packaging/archive.sh --source [COMMIT]
+Cargo.lock
+Cargo.toml
+LICENSE
+build.rs
+packaging/apparmor/sandyard
+packaging/archive.sh
+packaging/install.sh
+packaging/licences.py
+packaging/program-files.txt
+rust-toolchain.toml
+src
+# `sandyard prove` shows these.
+tests/release/promises.tsv
+# In no archive. People take this script from the repository, for the version that they have.
+tools/orca

@@ -14,7 +14,7 @@
     "safe_text": {
       "type": "string",
       "description": "Escaped untrusted text from inside a yard: control characters, invisible characters, invalid UTF-8, quotes, and backslashes are escaped visibly while consecutive spaces are preserved. This escaping is inside the decoded string, besides that of JSON: after decoding, `\\\\` stands for one backslash of the work, and a single `\\` begins an escape such as `\\x1b`.",
-      "pattern": "^[^\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u070f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\ufffe\uffff\uD80D\uDC30-\uD80D\uDC3F\uD82F\uDCA0-\uD82F\uDCA3\uD834\uDD73-\uD834\uDD7A\uDB40\uDC00-\uDB43\uDFFF]*$"
+      "pattern": "^[^\u0000-\u001f-­͏؜܏ᅟᅠ឴឵᠋-᠏​-‏ -‮⁠-⁯⠀ㅤ︀-️﻿ﾠ￰-￻￾￿𓐰-𓐿𛲠-𛲣𝅳-𝅺󠀀-󠿿]*$"
     },
     "safe_nonempty": {
       "allOf": [
@@ -791,6 +791,261 @@
     "other_yards": {
       "description": "Comparison of the reviewed files against your branch and other yards of the same project. Omitted when no commits are reviewed.",
       "$ref": "#/$defs/other_yards"
+    },
+    "last_test": {
+      "description": "The last `sandyard test` of exactly this commit and base. It is no review, and no text in it was chosen by the agent. Omitted when no test is recorded for this copy. null when the last test does not count now, because the yard ran or changed after it, or because it was about another commit or base.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "run",
+        "command",
+        "end",
+        "limit",
+        "memory_cause",
+        "exit_code",
+        "signal",
+        "started_at",
+        "ended_at",
+        "from_base",
+        "warning",
+        "left_out",
+        "from_base_counts",
+        "worth"
+      ],
+      "properties": {
+        "run": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$",
+          "description": "The number of the test. `sandyard log --run` has its log."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The command as it was given to `sandyard test`, each word as for a shell, escaped, and cut after about 400 letters. `true` says nothing about the work."
+        },
+        "end": {
+          "enum": [
+            "exited-zero",
+            "command-failed",
+            "not-started",
+            "stopped",
+            "limit",
+            "not-known"
+          ],
+          "description": "How the test ended, with the words of `sandyard test --json`. not-known when nobody saw the end, for example after a kill."
+        },
+        "limit": {
+          "enum": [
+            "time",
+            "memory",
+            "disk",
+            "log",
+            null
+          ],
+          "description": "Which limit ended the test when `end` is `limit`; null otherwise."
+        },
+        "memory_cause": {
+          "enum": [
+            "for-other-yards",
+            "for-computer",
+            "before-memory-guard",
+            "own-limit",
+            "shared-limit",
+            "memory-guard",
+            "computer",
+            "unknown",
+            null
+          ],
+          "description": "Why memory ran out when `limit` is `memory`; null otherwise."
+        },
+        "exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The exit code of the command, or null when it has none or nobody knows it."
+        },
+        "signal": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The signal that ended the command, or null."
+        },
+        "started_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+        },
+        "ended_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+        },
+        "from_base": {
+          "type": "boolean",
+          "description": "true when files of your base commit took the place of the agent's for this test (`--from-base`)."
+        },
+        "warning": {
+          "enum": [
+            "This is no proof that the work is right. The agent wrote this code and can have changed the tests.",
+            "This is no proof that the work is right. These files came from your commit; the code, all other files and the installed packages can still be the agent's."
+          ],
+          "description": "What this end is worth. Always there."
+        },
+        "left_out": {
+          "description": "Uncommitted files in the agent's copy that were left out of the clean duplicate, or null for an older test record without counts.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "changed",
+            "new"
+          ],
+          "properties": {
+            "changed": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Committed files that were modified, staged, or deleted in the agent's copy and restored to the commit in the test."
+            },
+            "new": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Untracked or staged-only files in no commit that were removed from the duplicate (excluding Sandyard's own protected files)."
+            }
+          }
+        },
+        "from_base_counts": {
+          "description": "Counts of files brought back from your base commit with `--from-base` (never file or folder names). null when `--from-base` was not given or for an older test record without counts.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "back",
+            "replaced",
+            "same",
+            "gone",
+            "packages"
+          ],
+          "properties": {
+            "back": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files from your base commit that were absent from the agent's commit."
+            },
+            "replaced": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files from your base commit that differed from the agent's commit and were replaced."
+            },
+            "same": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files in the named base paths that were already identical to your base commit."
+            },
+            "gone": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Committed files and links in the agent's commit inside the named paths that were not in your base commit and were removed."
+            },
+            "packages": {
+              "description": "Uncommitted files (such as ignored packages or self-hiding folders) inside the named paths that were removed.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "files",
+                "bytes"
+              ],
+              "properties": {
+                "files": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Number of uncommitted non-directory entries removed."
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Disk space in bytes (512-byte blocks) of removed uncommitted entries."
+                }
+              }
+            }
+          }
+        },
+        "worth": {
+          "description": "Counts describing what the test result is worth (never file or folder names), or null for an older test record without counts.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "commits",
+            "commits_elsewhere",
+            "test_files",
+            "build_files",
+            "changed_ignores",
+            "uncommitted_in_test",
+            "hidden_folders"
+          ],
+          "properties": {
+            "commits": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Agent commits in the history under test (0 when the agent made no commit on this branch)."
+            },
+            "commits_elsewhere": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Agent commits only on other branches, tags, worktrees, or stashes, which were not tested."
+            },
+            "test_files": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Paths changed between the base and tested commits whose names look like tests, excluding files restored, replaced or removed by `--from-base`. Null when the copy has lost its base."
+            },
+            "build_files": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Build files changed between the base and tested commits (as in `diff`), excluding files restored, replaced or removed by `--from-base`. Null when the copy has lost its base."
+            },
+            "changed_ignores": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Changed `.gitignore` files between base and tested commit, or null when the copy has lost its base."
+            },
+            "uncommitted_in_test": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Files included in the duplicate that are in no commit (ignored by a committed `.gitignore`, plus files in self-hiding folders)."
+            },
+            "hidden_folders": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Folders with no committed file that hide themselves completely through their own `.gitignore` (such as a `.venv`)."
+            }
+          }
+        }
+      }
     }
   },
   "allOf": [

@@ -78,11 +78,12 @@ FAKE_ARCHIVE_SH = textwrap.dedent(
     mkdir -p "$out"
     stage=$(mktemp -d "$out/stage.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    cp LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed "$stage/"
+    cp LICENSE THIRD-PARTY-LICENSES.txt nono-needed pixi-needed "$stage/"
+    echo "# Sandyard" >"$stage/README.md"
     cp bin/sandyard bin/sandyard-wall "$stage/"
     chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
-    time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git log -1 --format=%ct)}
+    time=1767225600
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
         -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
@@ -101,12 +102,13 @@ NON_REPRODUCIBLE_ARCHIVE_SH = textwrap.dedent(
     mkdir -p "$out"
     stage=$(mktemp -d "$out/stage.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    cp LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed "$stage/"
+    cp LICENSE THIRD-PARTY-LICENSES.txt nono-needed pixi-needed "$stage/"
+    echo "# Sandyard" >"$stage/README.md"
     cp bin/sandyard bin/sandyard-wall "$stage/"
     printf '# built-in=%s\\n' "$PWD" >>"$stage/sandyard"
     chmod 644 "$stage/LICENSE" "$stage/README.md" "$stage/THIRD-PARTY-LICENSES.txt" "$stage/nono-needed" "$stage/pixi-needed"
     chmod 755 "$stage/sandyard" "$stage/sandyard-wall"
-    time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 --git-dir=.git log -1 --format=%ct)}
+    time=1767225600
     (cd "$stage" && tar --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$time" \
         -cf archive.tar LICENSE README.md THIRD-PARTY-LICENSES.txt nono-needed pixi-needed sandyard sandyard-wall)
     name=sandyard-x86_64-linux.tar.gz
@@ -143,6 +145,11 @@ def git(cwd: Path, *args: str) -> None:
     )
 
 
+# What the pretend archive.sh reads, as packaging/program-files.txt names it for the real one.
+FIXTURE_SOURCE = ("Cargo.toml", "LICENSE", "THIRD-PARTY-LICENSES.txt", "bin", "nono-needed",
+                  "packaging/archive.sh", "packaging/install.sh", "packaging/program-files.txt", "pixi-needed")
+
+
 def make_fixture_repo(base: Path, *, archive_sh: str = FAKE_ARCHIVE_SH) -> Path:
     repo = base / "repo"
     (repo / "packaging").mkdir(parents=True)
@@ -158,6 +165,7 @@ def make_fixture_repo(base: Path, *, archive_sh: str = FAKE_ARCHIVE_SH) -> Path:
     (repo / "bin" / "sandyard-wall").write_bytes(PRETEND_WALL)
     (repo / "packaging" / "archive.sh").write_text(archive_sh, encoding="utf-8")
     shutil.copy2(ROOT / "packaging" / "install.sh", repo / "packaging" / "install.sh")
+    (repo / release.evidence.LIST).write_text("".join(f"{name}\n" for name in FIXTURE_SOURCE), encoding="utf-8")
     (repo / "tests" / "release" / "requirements.tsv").write_text(SAMPLE_TABLE, encoding="utf-8")
     (repo / "Cargo.toml").write_text(f'[package]\nname = "sandyard"\nversion = "{VERSION}"\n', encoding="utf-8")
     (repo / "CHANGELOG.md").write_text(f"# Changelog\n\n## {VERSION}\n\n- First.\n\n## 0.2.0\n", encoding="utf-8")
@@ -188,12 +196,11 @@ def head(repo: Path, rev: str = "HEAD") -> str:
 
 
 def archive_of(repo: Path) -> str:
-    """The SHA-256 of the archive of HEAD with the time of the commit, as publish.py records it."""
+    """The SHA-256 of the archive of HEAD."""
     with tempfile.TemporaryDirectory(prefix="test-release-archive-") as tmp:
         source = Path(tmp) / "source"
         release.run_git(repo, "clone", "--quiet", str(repo), str(source))
-        env = {key: value for key, value in release.git_env().items() if key != "SOURCE_DATE_EPOCH"}
-        subprocess.run(["sh", "packaging/archive.sh", str(Path(tmp) / "out")], cwd=source, env=env, check=True,
+        subprocess.run(["sh", "packaging/archive.sh", str(Path(tmp) / "out")], cwd=source, env=release.git_env(), check=True,
                        stdout=subprocess.DEVNULL)
         return hashlib.sha256((Path(tmp) / "out" / release.ARCHIVE_NAME).read_bytes()).hexdigest()
 
@@ -220,7 +227,10 @@ def write_auto(
     system: str = "Ubuntu 24.04.2 LTS",
     rows: list[dict[str, object]] | None = None,
     archive_sha: str | None = None,
+    repo: Path | None = None,
 ) -> Path:
+    # The fixture repository of the test is beside the file.
+    repo = repo or path.parent / "repo"
     if rows is None:
         rows = [
             {
@@ -264,8 +274,9 @@ def write_auto(
         "time": "2026-12-14T06:00:00Z",
         "sandyard_sha256": sandyard_sha,
         "sandyard_wall_sha256": wall_sha,
-        # The fixture repository of the test is beside the file.
-        "archive_sha256": archive_of(path.parent / "repo") if archive_sha is None else archive_sha,
+        "source": release.source_of(repo, "HEAD")[:12],
+        "tests_tree": head(repo, "HEAD^{tree}"),
+        "archive_sha256": archive_of(repo) if archive_sha is None else archive_sha,
         "results": seen(rows),
     }
     if not payload["archive_sha256"]:
@@ -605,11 +616,9 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("the following arguments are required: --commit", proc.stderr)
 
-    def test_only_the_tested_archive_with_the_time_of_its_commit_is_released(self) -> None:
+    def test_only_the_tested_archive_is_released(self) -> None:
         published = archive_of(self.repo)
-        # A time of the caller does not reach the builds: the page names what publish.py can reproduce.
-        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1700000100"}):
-            page = (self.run_ok() / PAGE_NAME).read_text(encoding="utf-8")
+        page = (self.run_ok() / PAGE_NAME).read_text(encoding="utf-8")
         self.assertIn(f"| `{release.ARCHIVE_NAME}` | `{published}` |", page)
         shutil.rmtree(self.out)
         # The same programs in another archive, and an older file that does not name its archive.
@@ -682,6 +691,7 @@ class ReleaseScriptTests(unittest.TestCase):
                 "version": VERSION,
                 "archive_sha256": hashlib.sha256((out / release.ARCHIVE_NAME).read_bytes()).hexdigest(),
                 "tree": head(self.repo, "HEAD^{tree}"),
+                "source": release.source_of(self.repo, "HEAD"),
             },
         )
         self.assertEqual(
@@ -975,7 +985,7 @@ class ReleaseScriptTests(unittest.TestCase):
 
     def test_two_builds_that_differ_refused(self) -> None:
         bad_repo = make_fixture_repo(self.base / "bad", archive_sh=NON_REPRODUCIBLE_ARCHIVE_SH)
-        auto = write_auto(self.base / "auto.json")
+        auto = write_auto(self.base / "auto.json", repo=bad_repo)
         person = write_person(self.base / "person.toml", default_person_rows())
         with self.assertRaises(release.ReleaseError) as ctx:
             release.run_release(
@@ -1335,18 +1345,218 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
 
+class LaterCommitTests(unittest.TestCase):
+    """Results count for a later commit as long as nothing has changed that they were made with."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="test-later-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.repo = make_fixture_repo(self.base)
+        for name in ("foo", "bar"):
+            (self.repo / "tests" / f"{name}.rs").write_text(f"fn {name}() {{}}\n", encoding="utf-8")
+        commit_all(self.repo)
+        self.first = head(self.repo)
+        self.auto = write_auto(self.base / "auto.json")
+        self.person = write_person(self.base / "person.toml", default_person_rows())
+        self.ubuntu = write_os_release(self.base / "ubuntu-release")
+
+    def change(self, name: str) -> None:
+        path = self.repo / name
+        path.write_text(path.read_text(encoding="utf-8") + "\n# another line\n", encoding="utf-8")
+        commit_all(self.repo)
+
+    def go(self, *autos: Path) -> Path:
+        out = self.base / "out"
+        shutil.rmtree(out, ignore_errors=True)
+        with redirect_stdout(io.StringIO()):
+            code = release.run_release(
+                repo=self.repo, expected_commit=head(self.repo), table_path=self.repo / release.evidence.TABLE,
+                auto_paths=list(autos), person_path=self.person, out_dir=out, rehearsal=False, os_release=self.ubuntu)
+        self.assertEqual(code, release.EXIT_OK)
+        return out
+
+    def refused(self, says: str, *autos: Path) -> None:
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go(*autos)
+        self.assertIn(says, str(stopped.exception))
+        self.assertFalse((self.base / "out").exists())
+
+    def repeated(self, name: str = "again.json", **change: object) -> Path:
+        """What run.py --rows writes for the commit that is there now, with only the row of bar."""
+        path = write_auto(self.base / name)
+        found = json.loads(path.read_text(encoding="utf-8"))
+        rows = [row for row in found["results"] if row["requirement"] == "Auto req two"]
+        found |= {"results": rows, "some_rows": True, "time": "2026-12-15T06:00:00Z"} | change
+        path.write_text(json.dumps(found), encoding="utf-8")
+        return path
+
+    def red(self, path: Path) -> Path:
+        """The same results, only the row of bar has failed."""
+        found = json.loads(path.read_text(encoding="utf-8"))
+        for row in found["results"]:
+            if row["requirement"] == "Auto req two":
+                row.pop("runs", None)
+                row |= {"result": "failed", "detail": "failed"}
+        path.write_text(json.dumps(found), encoding="utf-8")
+        return path
+
+    def test_a_page_and_another_test_leave_every_result_valid(self) -> None:
+        archive = (self.go(self.auto) / release.ARCHIVE_NAME).read_bytes()
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/new.md").write_text("# New\n", encoding="utf-8")
+        (self.repo / "tests/new.rs").write_text("", encoding="utf-8")
+        commit_all(self.repo)
+        self.assertNotEqual(head(self.repo), self.first)
+        self.assertEqual((self.go(self.auto) / release.ARCHIVE_NAME).read_bytes(), archive)
+
+    def test_a_changed_test_needs_its_own_row_again_and_no_other(self) -> None:
+        self.change("tests/bar.rs")
+        self.refused("automated results (Ubuntu 24.04.2 LTS): 1 row(s) have to run again, because tests/bar.rs has "
+                     "changed: Auto req two\n", self.auto)
+        page = (self.go(self.auto, self.repeated()) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("All 4 requirements passed.", page)
+        # Changed once more: the repeated row is an old one too, and the row of foo still counts.
+        again = self.repeated()
+        self.change("tests/bar.rs")
+        self.refused("1 row(s) have to run again, because tests/bar.rs has changed: Auto req two\n", self.auto, again)
+
+    def test_repeated_rows_count_only_for_the_same_program_and_the_last_run_counts(self) -> None:
+        self.change("tests/bar.rs")
+        for label, change, says in (
+            ("red", {"results": [{"requirement": "Auto req two", "result": "failed", "tests": ["bar::test_three"],
+                                  "test_build": [], "detail": "failed", "seconds": 0.1}]}, "failed automated requirement"),
+            ("other archive", {"archive_sha256": OTHER_SHA}, "are about another program than its whole table: archive_sha256"),
+            ("other program", {"sandyard_sha256": OTHER_SHA}, "are about another program than its whole table: sandyard_sha256"),
+            ("other source", {"source": "f" * 12}, "are about another program than its whole table: source"),
+            ("older", {"time": "2026-12-13T06:00:00Z"}, "are not later than its whole table"),
+            ("the same time", {"time": "2026-12-14T06:00:00Z"}, "are not later than its whole table"),
+            ("no time", {"time": "yesterday"}, "that is no time like"),
+            ("another row", {"results": [{"requirement": "New", "result": "passed", "tests": ["bar::x"]}]},
+             "have one that its whole table does not have: New"),
+            ("other system", {"os_version_id": "26.04"}, "need the results of the whole table of the same system"),
+            ("no files", {"tests_tree": ""}, "do not name the files of their tests"),
+            ("unknown files", {"tests_tree": "f" * 40}, "do not name the files of their tests"),
+        ):
+            with self.subTest(label):
+                self.refused(says, self.auto, self.repeated(**change))
+        self.refused("need the results of the whole table of the same system", self.repeated())
+        self.go(self.auto, self.repeated())
+
+    def test_no_row_can_name_the_files_of_its_tests_by_itself(self) -> None:
+        # The whole table is from before the change of bar, and its row says that it is from after it.
+        self.change("tests/bar.rs")
+        found = json.loads(self.auto.read_text(encoding="utf-8"))
+        found["results"][1]["tests_tree"] = head(self.repo, "HEAD^{tree}")
+        self.auto.write_text(json.dumps(found), encoding="utf-8")
+        self.refused("a single row names the files of its tests: Auto req two", self.auto)
+
+    def test_a_repeated_row_goes_through_the_same_rule_as_the_whole_table(self) -> None:
+        self.change("tests/bar.rs")
+        again = self.repeated()
+        self.change("tests/foo.rs")
+        self.refused("1 row(s) have to run again, because tests/foo.rs has changed: Auto req one\n", self.auto, again)
+        (self.repo / "tests/helper.txt").write_text("", encoding="utf-8")
+        commit_all(self.repo)
+        self.refused("2 row(s) have to run again, because tests/helper.txt has changed", self.auto, again)
+
+    def test_a_red_row_that_is_repeated_alone_is_named_with_both_ends(self) -> None:
+        red = self.red(self.auto)
+        self.refused("failed automated requirement", red)
+        page = (self.go(red, self.repeated()) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("| 2 | Auto req two | passed, repeated after a failure |", page)
+        self.assertIn("Ran again alone: Ubuntu 24.04.2 LTS: failed at `2026-12-14T06:00:00Z`, then passed at "
+                      "`2026-12-15T06:00:00Z`", page)
+        self.assertIn("| 1 | Auto req one | passed |", page)
+        # A row that was skipped was not green either.
+        skipped = self.base / "skipped.json"
+        skipped.write_text(red.read_text(encoding="utf-8").replace('"result": "failed"', '"result": "skipped"'), encoding="utf-8")
+        self.assertIn("skipped at `2026-12-14T06:00:00Z`, then passed at",
+                      (self.go(skipped, self.repeated()) / PAGE_NAME).read_text(encoding="utf-8"))
+        # Also when its test was repaired in between.
+        self.change("tests/bar.rs")
+        page = (self.go(red, self.repeated()) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("then passed at `2026-12-15T06:00:00Z`", page)
+
+    def test_a_green_row_that_ran_again_because_its_test_changed_is_nothing_to_name(self) -> None:
+        self.change("tests/bar.rs")
+        page = (self.go(self.auto, self.repeated()) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertNotIn("Ran again alone", page)
+        self.assertNotIn("repeated after", page)
+
+    def test_a_second_repeat_without_a_change_is_refused(self) -> None:
+        red = self.red(self.auto)
+        second = self.red(self.repeated("second.json"))
+        self.refused("failed automated requirement", red, second)
+        third = self.repeated("third.json", time="2026-12-16T06:00:00Z")
+        says = ("ran again more than once, and nothing had changed for it: Auto req two (failed at 2026-12-14T06:00:00Z, "
+                "failed at 2026-12-15T06:00:00Z, and passed at 2026-12-16T06:00:00Z)")
+        self.refused(says, red, second, third)
+        # In any order, and a change that is not for this row gives no other try.
+        self.refused(says, third, second, red)
+        self.change("tests/foo.rs")
+        third = self.repeated("third.json", time="2026-12-16T06:00:00Z")
+        self.refused(says, red, second, third)
+        # A change for it does, and the page names all three. After that the count begins anew, also for the way back.
+        self.change("tests/bar.rs")
+        changed = self.repeated("changed.json", time="2026-12-17T06:00:00Z")
+        first_row = json.loads(changed.read_text(encoding="utf-8"))
+        first_row["results"] = [row for row in json.loads(write_auto(self.base / "all.json").read_text(encoding="utf-8"))["results"]
+                                if row["requirement"].startswith("Auto")]
+        changed.write_text(json.dumps(first_row), encoding="utf-8")
+        page = (self.go(red, second, changed) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("failed at `2026-12-14T06:00:00Z`, then failed at `2026-12-15T06:00:00Z`, then passed at "
+                      "`2026-12-17T06:00:00Z`", page)
+        git(self.repo, "checkout", "-q", "HEAD~1", "--", "tests/bar.rs")
+        commit_all(self.repo)
+        back = self.repeated("back.json", time="2026-12-18T06:00:00Z")
+        self.refused("ran again more than once, and nothing had changed for it: Auto req two", red, second, changed, back)
+
+    def test_another_program_or_an_unknown_change_needs_everything_again(self) -> None:
+        for name, says in (("LICENSE", "the program is built from other files"),
+                           ("packaging/install.sh", "the program is built from other files"),
+                           (release.SESSION_SCRIPT_PATH, "it is neither a page nor a test of its own"),
+                           (release.evidence.TABLE, "it is neither a page nor a test of its own"), ("CHANGELOG.md", "")):
+            with self.subTest(name):
+                git(self.repo, "reset", "-q", "--hard", self.first)
+                (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / name).touch()
+                self.change(name)
+                if not says:
+                    self.go(self.auto)
+                    continue
+                with self.assertRaises(release.ReleaseError) as stopped:
+                    self.go(self.auto)
+                self.assertRegex(str(stopped.exception), rf"2 row\(s\) have to run again, because .*{says}")
+
+    def test_a_changed_session_script_runs_again(self) -> None:
+        script = self.repo / release.SESSION_SCRIPT_PATH
+        script.write_text("", encoding="utf-8")
+        commit_all(self.repo)
+        tree = head(self.repo, "HEAD^{tree}")
+        values = {field.name: "" for field in dataclasses.fields(release.SessionResults)}
+        session = release.SessionResults(**values | {"kind": "server", "checks": (), "tests_tree": tree})
+        self.change("tests/bar.rs")
+        release.check_still_counts(self.repo, head(self.repo), [], [], [session])
+        self.change(release.SESSION_SCRIPT_PATH)
+        with self.assertRaisesRegex(release.ReleaseError, r"session results \(server\) have to run again"):
+            release.check_still_counts(self.repo, head(self.repo), [], [], [session])
+
+
 class ReleaseRunCountTests(unittest.TestCase):
     def test_ci_recognizes_quoted_ubuntu_ids(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        check = next(line.strip() for line in ci.splitlines() if line.endswith("then ubuntu=1; fi"))
+        [check] = re.findall(r"(?m)^ +(system=.*/etc/os-release .*\n +ubuntu=\n.*then ubuntu=1; fi)$", ci)
         check = check.replace("/etc/os-release", '"$1"')
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "os-release"
             for value, expected in [("ubuntu", "1"), ('"ubuntu"', "1"), ("'ubuntu'", "1"),
                                     ("debian", ""), ("ubuntu-extra", "")]:
                 path.write_text(f"ID={value}\n", encoding="utf-8")
-                script = f'ubuntu=\n{check}\nprintf "%s" "$ubuntu"'
+                script = f'set -euo pipefail\n{check}\nprintf "%s" "$ubuntu"'
                 self.assertEqual(subprocess.check_output(["bash", "-c", script, "_", path], text=True), expected, value)
+            path.unlink()  # Without an answer it is no other system, but an error.
+            self.assertNotEqual(subprocess.run(["bash", "-c", script, "_", path], stderr=subprocess.DEVNULL).returncode, 0)
 
     def test_generated_text_tests_run_in_ci_and_in_the_release_table(self) -> None:
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -1499,9 +1709,9 @@ class ReleaseRunSkipTests(unittest.TestCase):
 
     def test_row_resolution_door_and_summary_on_each_system(self) -> None:
         rows = release_run.load_table(release_run.TABLE)
-        self.assertEqual(len(rows), 174)
+        self.assertEqual(len(rows), 177)
 
-        # On Ubuntu 24.04 and 26.04 nothing changes: 168 automated, 6 needs a person, 0 not_on_system.
+        # On Ubuntu 24.04 and 26.04 nothing changes: 171 automated, 6 needs a person, 0 not_on_system.
         ubuntu_counts = {"run": 0, "needs_person": 0, "not_on_system": 0}
         for req, tests_str, _tags in rows:
             kind, items, _note = release_run.resolve_row_for_system(req, tests_str, "ubuntu")
@@ -1509,10 +1719,10 @@ class ReleaseRunSkipTests(unittest.TestCase):
             if kind == "run":
                 expected_items = [t.strip() for t in tests_str.split(",") if t.strip()]
                 self.assertEqual(items, expected_items)
-        self.assertEqual(ubuntu_counts, {"run": 168, "needs_person": 6, "not_on_system": 0})
+        self.assertEqual(ubuntu_counts, {"run": 171, "needs_person": 6, "not_on_system": 0})
         self.assertEqual(
-            release_run.format_summary(168, 0, 0, 6),
-            "Summary: 168 passed, 0 failed, 6 needs a person",
+            release_run.format_summary(171, 0, 0, 6),
+            "Summary: 171 passed, 0 failed, 6 needs a person",
         )
         installed_wall = Path("/home/example/.local/lib/sandyard/current/sandyard-wall")
         self.assertEqual(
@@ -1524,9 +1734,9 @@ class ReleaseRunSkipTests(unittest.TestCase):
         # test gives way to the counterpart of the system, and SANDYARD_TEST_DOOR points beside
         # the installed binary.
         for os_id, counterpart, expected_counts in (
-            ("arch", release_run.ARCH_TEST_COUNTERPARTS, {"run": 166, "needs_person": 6, "not_on_system": 2}),
-            ("omarchy", release_run.ARCH_TEST_COUNTERPARTS, {"run": 166, "needs_person": 6, "not_on_system": 2}),
-            ("debian", release_run.DEBIAN_TEST_COUNTERPARTS, {"run": 167, "needs_person": 6, "not_on_system": 1}),
+            ("arch", release_run.ARCH_TEST_COUNTERPARTS, {"run": 169, "needs_person": 6, "not_on_system": 2}),
+            ("omarchy", release_run.ARCH_TEST_COUNTERPARTS, {"run": 169, "needs_person": 6, "not_on_system": 2}),
+            ("debian", release_run.DEBIAN_TEST_COUNTERPARTS, {"run": 170, "needs_person": 6, "not_on_system": 1}),
         ):
             not_here = release_run.not_on_system(os_id)
             counts = {"run": 0, "needs_person": 0, "not_on_system": 0}
@@ -1619,7 +1829,7 @@ class RowPrograms:
 
     def of(self, item: str) -> set[str]:
         crate, name = item.split("::", 1)
-        own = self.files.get(f"tests/{crate}.rs", {})
+        own = self.files.get(f"tests/{crate}.rs") or self.files.get(f"tests/{crate}/main.rs", {})
         todo = [place for place in own.get(name.rsplit("::", 1)[-1], []) if place[0] == ""]
         if not todo:
             raise AssertionError(f"no test {item}")
@@ -1794,7 +2004,8 @@ class ReleaseRunPackageTests(unittest.TestCase):
         """Exit code, message, whether it installed, and whether it built."""
         table = self.base / "requirements.tsv"
         table.write_text(self.HEAD + rows, encoding="utf-8")
-        out = self.base / "results.json"
+        out = self.base / "target/results.json"
+        out.parent.mkdir(exist_ok=True)
         out.write_text("earlier", encoding="utf-8")
         (self.base / "debug").mkdir(exist_ok=True)
         for name in ("sandyard", "sandyard-wall"):
@@ -1928,6 +2139,22 @@ class ReleaseRunPackageTests(unittest.TestCase):
         person = [("A person looks", f"needs a person: {release_run.NTFS_TEST}", set())]
         asked_person = [entry.name for entry in release_run.programs_needed_on(person, "debian")]
         self.assertEqual(asked_person.count("git"), 1)
+
+    def test_list_names_missing_build_tools_before_building(self) -> None:
+        self.absent = {"cargo", "rustc"}
+        code, said, installed, built = self.start(self.OTHER_ROW, listing=True)
+        self.assertEqual((code, installed, built), (2, False, False))
+        for tool in self.absent:
+            self.assertIn(tool, said)
+
+    def test_build_failure_shows_the_compiler_diagnostic(self) -> None:
+        diagnostic = "linker named cc was not found"
+        message = json.dumps({"reason": "compiler-message", "message": {"rendered": diagnostic}})
+        with mock.patch.object(release_run, "run", side_effect=subprocess.CalledProcessError(
+                101, ["cargo", "test"], output=message + "\n")), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(subprocess.CalledProcessError):
+                release_run.build_tests("x86_64")
+        self.assertIn(diagnostic, err.getvalue())
 
     def test_list_asks_for_no_runtime_program(self) -> None:
         self.absent = {"sudo", "openssl", "curl", "git", "strace", "mkntfs", "lowntfs-3g",
@@ -2248,11 +2475,152 @@ class SeesOnlyTheTest:
     def __init__(self, bins: dict[str, Path]) -> None:
         self.found = [start(path.name, release_run.sha256(path)) for path in bins.values()]
 
+    def sees(self, _program: Path, _checksum: str) -> bool:
+        return True
+
     def begin(self, _sizes: list[int]) -> None:
         pass
 
     def end(self) -> list[dict[str, object]]:
         return self.found
+
+    def close(self) -> None:
+        pass
+
+
+class FilesOfTheRunTests(unittest.TestCase):
+    """A result names the files that were there before the build, and none when they became others."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="test-release-files-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.repo = make_fixture_repo(self.base)
+        self.test = self.repo / "tests/foo.rs"
+        self.test.write_text("the body that is built\n", encoding="utf-8")
+        commit_all(self.repo)
+        self.first, self.tree = head(self.repo), head(self.repo, "HEAD^{tree}")
+        self.out = self.base / "target/results.json"
+        self.out.parent.mkdir()
+
+    def another_body(self) -> None:
+        self.test.write_text("a body that nobody has run\n", encoding="utf-8")
+        commit_all(self.repo)
+
+    def start(self, changes_while: str) -> tuple[int, str, list[str]]:
+        """The whole runner with every program replaced. Other files come while this function works."""
+        done: list[str] = []
+        debug = self.base / "debug"
+        debug.mkdir(exist_ok=True)
+        installed = [self.base / name for name in ("installed", "installed-wall", "nono", "pixi")]
+        for path, content in zip([*installed, debug / "sandyard", debug / "sandyard-wall"],
+                                 (PRETEND_SANDYARD, PRETEND_WALL, b"", b"", b"built", b"built")):
+            path.write_bytes(content)
+        exe = self.base / "foo-test"
+        exe.write_bytes(b"the test program")
+
+        def step(name: str, answer: object):
+            def works(*_args: object, **_words: object) -> object:
+                done.append(name)
+                if name == changes_while:
+                    self.another_body()
+                return answer
+            return works
+
+        real_tree, real_run = release_run.tests_tree, release_run.run
+        table = self.base / "table.tsv"
+        table.write_text("requirement\ttests\tenv\nA row\tfoo::t\t\n", encoding="utf-8")
+        said = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            enter = stack.enter_context
+            enter(mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}))
+            enter(mock.patch.object(sys, "argv", ["run.py", "--table", str(table), "--out", str(self.out)]))
+            for name, value in {
+                "ROOT": self.base,
+                "_install_signal_handlers": lambda: None,
+                "detect_system": lambda: ("System", "debian", "13", "6.12", "x86_64"),
+                "missing_needed_programs": lambda *_args: [],
+                "check_list": lambda *_args: 0,
+                "tests_tree": lambda added_workflow=None: real_tree(self.repo, added_workflow),
+                "run": lambda cmd, **words: real_run(cmd, **words) if cmd[0] == "git" else subprocess.CompletedProcess(cmd, 0, ""),
+                "build_tests": step("build tests", ({"foo": exe}, debug)),
+                "build_archive": step("build archive", self.base / "archive"),
+                "archive_sums": lambda _archive: {"archive": "a" * 64, "sandyard": SANDYARD_SHA, "sandyard-wall": WALL_SHA},
+                "install_from_archive": step("install", tuple(installed)),
+                "run_one_test": step("test", (True, "passed", False)),
+                "Starts": lambda _places: SeesOnlyTheTest({"foo": exe}),
+                "read_sandyard_version": lambda _program: (VERSION, "0123456789ab"),
+                "verify_test_launcher_matches_archive": lambda *_args, **_words: None,
+                "has_active_graphical_session": lambda _uid: False,
+                "start_user_session": lambda: None,
+                "stop_user_session": lambda _handle: None,
+                "start_outside_net": lambda: None,
+                "stop_outside_net": lambda: None,
+            }.items():
+                enter(mock.patch.object(release_run, name, value))
+            enter(contextlib.redirect_stdout(said))
+            enter(contextlib.redirect_stderr(said))
+            try:
+                code = release_run.main()
+            except SystemExit as end:  # a wrong word on the command line
+                code = end.code
+        return code, said.getvalue(), done
+
+    def test_the_files_from_before_the_build_are_in_the_results(self) -> None:
+        code, said, done = self.start("nothing")
+        self.assertEqual((code, done), (0, ["build tests", "build archive", "install", "test"]), said)
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["tests_tree"], self.tree)
+
+    def test_other_files_after_a_build_stop_the_run_before_the_installation(self) -> None:
+        for step in ("build tests", "build archive"):
+            with self.subTest(step):
+                git(self.repo, "reset", "-q", "--hard", self.first)
+                self.out.write_text("earlier", encoding="utf-8")
+                code, said, done = self.start(step)
+                self.assertEqual((code, self.out.exists()), (2, False), said)
+                self.assertNotIn("install", done)
+                self.assertIn("The files here became others while the programs were built", said)
+
+    def test_other_files_during_the_tests_leave_a_result_that_counts_nowhere(self) -> None:
+        code, said, _done = self.start("test")
+        self.assertEqual(code, 1, said)
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["tests_tree"], "")
+        self.assertIn("The files here became others during the run", said)
+
+    def test_a_repeat_keeps_the_result_and_a_place_beside_the_files_is_refused(self) -> None:
+        for _ in range(3):
+            code, said, done = self.start("nothing")
+            self.assertEqual((code, done[-1]), (0, "test"), said)
+            self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["tests_tree"], self.tree)
+        self.out = self.base / "again.json"
+        self.out.write_text("earlier", encoding="utf-8")
+        code, said, done = self.start("nothing")
+        self.assertEqual((code, done), (2, []), said)
+        self.assertIn("Put it under target/", said)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "earlier")
+        # The way in the head of release.py goes there.
+        self.assertIn(" --out target/", release.__doc__)
+
+    def test_a_git_setting_of_the_caller_leads_to_no_other_files(self) -> None:
+        other = self.base / "other"
+        subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "clone", "-q", str(self.repo), str(other)], check=True)
+        self.test.write_text("a body that is in no commit\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            self.assertEqual(release_run.tests_tree(self.repo), "")
+            with mock.patch.object(debian_session, "ROOT", self.repo):
+                self.assertEqual(debian_session.tests_tree(), "")
+            self.assertEqual(release_run.tests_tree(other), self.tree)
+            self.assertNotIn("GIT_DIR", release.git_env())
+            asked = debian_session.quiet("git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", self.repo, "rev-parse", "--show-toplevel", text=True)
+            self.assertEqual(asked.stdout.strip(), str(self.repo.resolve()))
+
+    def test_files_that_are_no_commit_are_named_before_the_work(self) -> None:
+        # A build reads such a file too, so an unknown one is as bad as a changed one.
+        (self.repo / "unknown.toml").write_text("x\n", encoding="utf-8")
+        code, said, done = self.start("nothing")
+        self.assertEqual((code, done[-1]), (0, "test"), said)
+        self.assertLess(said.index("count for no release"), said.index("Requirement"))
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["tests_tree"], "")
 
 
 class ReleaseRunPlatformTests(unittest.TestCase):
@@ -2298,7 +2666,7 @@ class ReleaseRunPlatformTests(unittest.TestCase):
             (installed / name).write_bytes(content)
         self.programs = tuple(installed / name for name in ("sandyard", "sandyard-wall", "nono", "pixi"))
         self.bins = {crate: base / f"{crate}-test" for crate in ("setup", "install", "foo")}
-        self.args = argparse.Namespace(out=base / "results.json")
+        self.args = argparse.Namespace(out=base / "results.json", rows=None, added_workflow=None)
 
     def check_installed(self, args: argparse.Namespace, table: Path) -> int:
         args.repeat_without_sandyard = None
@@ -2310,10 +2678,11 @@ class ReleaseRunPlatformTests(unittest.TestCase):
         with (
             mock.patch.object(release_run, "sha256", installed),
             mock.patch.object(release_run, "verify_test_launcher_matches_archive"),
+            mock.patch.object(release_run, "tests_tree", return_value="7" * 40),
         ):
             return release_run.check_installed(
                 args, release_run.load_table(table), self.bins, self.debug_dir, self.originals, self.programs,
-                "the sum of the archive", SeesOnlyTheTest(self.bins),
+                "the sum of the archive", SeesOnlyTheTest(self.bins), tree="7" * 40,
             )
 
     def run_installed(
@@ -2374,7 +2743,7 @@ class ReleaseRunPlatformTests(unittest.TestCase):
             self.assertEqual(program, b"test build" if name in replaced else PRETEND_SANDYARD)
             return *results.get(name, (True, "passed")), name in own
 
-        args = argparse.Namespace(out=self.args.out, expect_desktop=expect_desktop_flag)
+        args = argparse.Namespace(out=self.args.out, rows=None, added_workflow=None, expect_desktop=expect_desktop_flag)
         printed = io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, {}, clear=False))
@@ -2426,7 +2795,7 @@ class ReleaseRunPlatformTests(unittest.TestCase):
             with self.subTest(case=label):
                 events: list[str] = []
                 err = io.StringIO()
-                args = argparse.Namespace(out=self.args.out, expect_desktop=False)
+                args = argparse.Namespace(out=self.args.out, rows=None, added_workflow=None, expect_desktop=False)
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.object(release_run, "detect_system", return_value=("System", "debian", "13", "6.12", "x86_64")))
                     stack.enter_context(mock.patch.object(release_run, "place_and_verify", return_value=(SANDYARD_SHA, WALL_SHA)))
@@ -2459,7 +2828,7 @@ class ReleaseRunPlatformTests(unittest.TestCase):
             self.assertEqual(handle, {"mock": True})
             events.append("user session off")
 
-        args = argparse.Namespace(out=self.args.out, expect_desktop=False)
+        args = argparse.Namespace(out=self.args.out, rows=None, added_workflow=None, expect_desktop=False)
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(release_run, "detect_system", return_value=("System", "ubuntu", "24.04", "6.8", "x86_64")))
             stack.enter_context(mock.patch.object(release_run, "place_and_verify", return_value=(SANDYARD_SHA, WALL_SHA)))
@@ -2966,6 +3335,8 @@ class UserLoginTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "Class=user\nState=closing\n", "")
             if cmd[:2] == ["loginctl", "show-user"]:
                 return subprocess.CompletedProcess(cmd, 0, " ".join(sessions.keys()) + "\n", "")
+            if cmd[:2] == ["loginctl", "list-sessions"]:
+                return subprocess.CompletedProcess(cmd, 0, "".join(f"{sid} 1000 me\n" for sid in sessions), "")
             if cmd[:3] == ["sudo", "systemctl", "stop"]:
                 state["sshd_running"] = False
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -2980,6 +3351,26 @@ class UserLoginTests(unittest.TestCase):
         self.assertTrue(any(c[:3] == ["sudo", "loginctl", "terminate-session"] for c in cmds))
         self.assertFalse(any("usermod" in c or "passwd" in c for c in cmds))
         self._assert_home_untouched()
+
+    def test_a_session_is_gone_only_when_logind_says_so(self) -> None:
+        for shown, listed, code, exists in [(0, "", 0, True), (1, "42 1000 me seat0\n", 0, True),
+                                            (1, "7 1000 me seat0\n", 0, False), (1, "", 0, False), (1, "", 1, None)]:
+            def fake_run(cmd: list[str], *, check: bool = True, **_opts) -> subprocess.CompletedProcess[str]:
+                if cmd[1] == "show-session":
+                    return subprocess.CompletedProcess(cmd, shown, "State=closing\n", "")
+                # As the real one says it, when the user has no session left and also when logind is away.
+                if cmd[1] == "show-user":
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                if check and code:
+                    raise subprocess.CalledProcessError(code, cmd)
+                return subprocess.CompletedProcess(cmd, code, listed, "")
+
+            with self.subTest(shown=shown, listed=listed, code=code), mock.patch.object(user_login, "run_cmd", fake_run):
+                if exists is None:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        user_login.session_exists_in_any_state("42")
+                else:
+                    self.assertIs(user_login.session_exists_in_any_state("42"), exists)
 
     def test_failure_at_every_step_leaves_nothing_behind(self) -> None:
         cases = [
@@ -3394,6 +3785,19 @@ class DebianSessionTests(unittest.TestCase):
                 with self.assertRaisesRegex(session.Problem, "missing prerequisite.*user bus"):
                     login.wait()
 
+    def test_the_files_are_named_before_the_installation(self) -> None:
+        session = debian_session
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.multiple(session, PLACE=Path(folder) / "place", lingers=lambda: False, manager=lambda: "inactive",
+                                answer_of=lambda *_words: "", without_kvm=lambda: None, say=lambda _words: None),
+            mock.patch.object(session, "tests_tree", return_value="7" * 40) as tree,
+            mock.patch.object(session, "must", side_effect=RuntimeError("the installation")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "the installation"):
+                session.before_restart(Path("unused"))
+            tree.assert_called_once_with()
+
     def test_only_a_throwaway_debian_13_machine_may_be_used_up(self) -> None:
         here = {"GITHUB_ACTIONS": "true"}
         debian = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nVERSION_ID="13"\nID=debian\n'
@@ -3517,7 +3921,7 @@ class DebianSessionTests(unittest.TestCase):
             sandyard.write_text(
                 "#!/bin/sh\n"
                 '[ -n "$HOME" ] || { echo "sandyard: refused: internal-error: HOME environment variable is not set" >&2; exit 1; }\n'
-                "echo 'sandyard 0.4.0 (0123456789ab)'\n",
+                "echo 'sandyard 0.4.0 (source 0123456789ab)'\n",
                 encoding="utf-8",
             )
             sandyard.chmod(0o755)
@@ -3526,7 +3930,7 @@ class DebianSessionTests(unittest.TestCase):
             self.assertEqual(release_run.read_sandyard_version(sandyard), ("0.4.0", "0123456789ab"))
             info = debian_session.installed_binary_info(cur)
             self.assertEqual(info["version"], "0.4.0")
-            self.assertEqual(info["commit"], "0123456789ab")
+            self.assertEqual(info["source"], "0123456789ab")
             self.assertEqual(info["sandyard_sha256"], hashlib.sha256(sandyard.read_bytes()).hexdigest())
             self.assertEqual(info["sandyard_wall_sha256"], hashlib.sha256(b"wall-bytes").hexdigest())
 
@@ -3535,9 +3939,10 @@ class DebianSessionTests(unittest.TestCase):
             sandyard.write_text(good.replace("0.4.0", "0.4.0-dev"), encoding="utf-8")
             self.assertEqual(release_run.read_sandyard_version(sandyard), ("0.4.0-dev", "0123456789ab"))
             self.assertEqual(debian_session.installed_binary_info(cur)["version"], "0.4.0-dev")
-            # Neither release check may count a label or a changed checkout as a clean commit.
-            for suffix in ("", " (commit unknown)", " (0123456789ab, changed)", " (0123456789a)", " (gggggggggggg)"):
-                sandyard.write_text(good.replace(" (0123456789ab)", suffix), encoding="utf-8")
+            # Neither release check may count a label, a changed checkout or a commit as a clean source.
+            for suffix in ("", " (source unknown)", " (source 0123456789ab, changed)", " (source 0123456789a)",
+                           " (source gggggggggggg)", " (0123456789ab)"):
+                sandyard.write_text(good.replace(" (source 0123456789ab)", suffix), encoding="utf-8")
                 with self.subTest(reader="run", suffix=suffix):
                     self.assertEqual(release_run.read_sandyard_version(sandyard), ("", ""))
                 with self.subTest(reader="debian_session", suffix=suffix):
@@ -3566,10 +3971,10 @@ class DebianSessionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
 
-            def build(name: str, commit: str) -> Path:
+            def build(name: str, source: str) -> Path:
                 place = base / name
                 place.mkdir()
-                (place / "sandyard").write_text(f"#!/bin/sh\necho 'sandyard 0.5.0 ({commit})'\n", encoding="utf-8")
+                (place / "sandyard").write_text(f"#!/bin/sh\necho 'sandyard 0.5.0 (source {source})'\n", encoding="utf-8")
                 (place / "sandyard").chmod(0o755)
                 (place / "sandyard-wall").write_bytes(b"the same wall helper")
                 return place
@@ -3610,7 +4015,7 @@ class DebianSessionTests(unittest.TestCase):
                 with mock.patch.object(debian_session, "read", return_value='ID=debian\nVERSION_ID="13"\n'):
                     debian_session.write_session_result(state, success)
                 written = json.loads(success.read_text(encoding="utf-8"))
-                self.assertEqual((written["result"], written["commit"], written["sandyard_sha256"]),
+                self.assertEqual((written["result"], written["source"], written["sandyard_sha256"]),
                                  ("passed", "0123456789ab", state["sandyard_sha256"]))
 
 
@@ -3639,6 +4044,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.table.write_text(self.MULTI_TABLE, encoding="utf-8")
         self.ubuntu = write_os_release(self.base / "ubuntu-release")
         self.commit = head(self.repo)
+        self.source = release.source_of(self.repo, "HEAD")[:12]
+        self.tree = head(self.repo, "HEAD^{tree}")
         self.person = write_person(
             self.base / "person.toml",
             [
@@ -3663,7 +4070,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
         desktop_check: str,
         kernel: str,
         when: str,
-        commit: str | None = None,
+        source: str | None = None,
         version: str | None = VERSION,
         sandyard_sha: str = SANDYARD_SHA,
         wall_sha: str = WALL_SHA,
@@ -3735,10 +4142,11 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "sandyard_sha256": sandyard_sha,
             "sandyard_wall_sha256": wall_sha,
             "archive_sha256": archive_of(self.repo),
+            "tests_tree": self.tree,
             "results": seen(rows),
         }
-        if commit is not None:
-            payload["commit"] = commit
+        if source is not None:
+            payload["source"] = source
         if version is not None:
             payload["version"] = version
         path = self.base / name
@@ -3755,7 +4163,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
         script: str = "tests/release/debian_session.py",
         os_id: str = "debian",
         os_version_id: str = "13",
-        commit: str | None = None,
+        source: str | None = None,
         version: str = VERSION,
         sandyard_sha: str = SANDYARD_SHA,
         wall_sha: str = WALL_SHA,
@@ -3772,7 +4180,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "kernel": "6.12.122+deb13-amd64",
             "time": when,
             "version": version,
-            "commit": self.commit if commit is None else commit,
+            "source": self.source if source is None else source,
+            "tests_tree": self.tree,
             "sandyard_sha256": sandyard_sha,
             "sandyard_wall_sha256": wall_sha,
             "checks": ["logout", "linger", "restart", "encryption"] if checks is None else checks,
@@ -3791,7 +4200,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 desktop_check="desktop checked",
                 kernel="6.12.10-arch1-1",
                 when="2026-12-22T21:00:00Z",
-                commit=self.commit,
+                source=self.source,
             ),
             self.write_system_auto(
                 "debian-desktop.json",
@@ -3801,7 +4210,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 desktop_check="desktop checked",
                 kernel="6.12.122+deb13-amd64",
                 when="2026-12-22T21:10:00Z",
-                commit=self.commit,
+                source=self.source,
             ),
             self.write_system_auto(
                 "debian-server.json",
@@ -3811,7 +4220,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 desktop_check="desktop not checked",
                 kernel="6.12.122+deb13-amd64",
                 when="2026-12-22T21:20:00Z",
-                commit=self.commit,
+                source=self.source,
             ),
             self.write_system_auto(
                 "ubuntu-24.json",
@@ -3821,7 +4230,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 desktop_check="desktop not checked",
                 kernel="6.8.0-55-generic",
                 when="2026-12-22T21:30:00Z",
-                commit=self.commit,
+                source=self.source,
             ),
             self.write_system_auto(
                 "ubuntu-26.json",
@@ -3831,7 +4240,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 desktop_check="desktop not checked",
                 kernel="6.14.0-10-generic",
                 when="2026-12-22T21:40:00Z",
-                commit=self.commit,
+                source=self.source,
             ),
         ]
         sessions = [
@@ -3908,9 +4317,13 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "| 3 | Person req one | passed, checked by a person |\n"
             "| 4 | Person req two | passed, checked by a person |\n\n"
             "## Checksums (SHA-256)\n\n"
-            f"Built from commit `{self.commit}`.\n\n"
-            "That commit is in the development history, which is not published. The public commit of this release "
-            "names it in its `Sandyard-source` line, and `sandyard --version` prints its first 12 characters.\n\n"
+            f"Built from the source with the checksum `{release.source_of(self.repo, 'HEAD')}`. "
+            "`sandyard --version` prints its first 12 digits.\n\n"
+            f"The source is the public commit with the tag `v{VERSION}`. In a clone of the repository, "
+            f"`sh packaging/archive.sh --source v{VERSION}` prints the same checksum. It covers every file that the program "
+            "is built from, and no test and no other page.\n\n"
+            f"The release was made at commit `{self.commit}` of the development history, which is not published. "
+            "The public commit names it in its `Sandyard-source` line.\n\n"
             "| File | SHA-256 |\n"
             "| --- | --- |\n"
             f"| `sandyard-x86_64-linux.tar.gz` | `{arc_sha}` |\n"
@@ -3960,7 +4373,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop not checked",
             kernel="6.8.0-55-generic",
             when="2026-12-22T21:30:00Z",
-            commit=self.commit,
+            source=self.source,
         )
         for name, autos, sessions in (("out-one", [ubuntu], []), ("out-all", *self.five_system_files())):
             with self.subTest(name):
@@ -4103,9 +4516,13 @@ class MultiSystemReleaseTests(unittest.TestCase):
             f"| 3 | {self.COMMON_ROW} | passed, with a test build |\n"
             f"| 4 | {self.PERSON_ROW} | passed, checked by a person |\n\n"
             "## Checksums (SHA-256)\n\n"
-            f"Built from commit `{self.commit}`.\n\n"
-            "That commit is in the development history, which is not published. The public commit of this release "
-            "names it in its `Sandyard-source` line, and `sandyard --version` prints its first 12 characters.\n\n"
+            f"Built from the source with the checksum `{release.source_of(self.repo, 'HEAD')}`. "
+            "`sandyard --version` prints its first 12 digits.\n\n"
+            f"The source is the public commit with the tag `v{VERSION}`. In a clone of the repository, "
+            f"`sh packaging/archive.sh --source v{VERSION}` prints the same checksum. It covers every file that the program "
+            "is built from, and no test and no other page.\n\n"
+            f"The release was made at commit `{self.commit}` of the development history, which is not published. "
+            "The public commit names it in its `Sandyard-source` line.\n\n"
             "| File | SHA-256 |\n"
             "| --- | --- |\n"
             f"| `sandyard-x86_64-linux.tar.gz` | `{arc_sha}` |\n"
@@ -4248,48 +4665,48 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn("debian_empty_home_without_rust_installs_checks_and_runs_a_yard", str(ctx.exception))
         self.assertFalse((self.base / "refuse-bad-counterpart").exists())
 
-        # 5. Commit mismatch (different commit, dirty `, changed`, missing on one, or missing on all).
-        for label, bad_commit in (("other", "a" * 40), ("dirty", f"{self.commit[:12]}, changed"), ("missing", None)):
+        # 5. Source mismatch (another source, the whole checksum or a commit, dirty `, changed`, missing on one, or missing on all).
+        for label, bad_source in (("other", "a" * 12), ("commit", self.commit[:12]), ("dirty", f"{self.source}, changed"), ("missing", None)):
             bad_c = self.write_system_auto(
-                f"bad-commit-{label}.json",
+                f"bad-source-{label}.json",
                 system="Debian GNU/Linux 13 (trixie)",
                 os_id="debian",
                 os_version_id="13",
                 desktop_check="desktop not checked",
                 kernel="6.12.122+deb13-amd64",
                 when="2026-12-22T21:20:00Z",
-                commit=bad_commit,
+                source=bad_source,
             )
-            out_name = f"refuse-commit-{label}"
+            out_name = f"refuse-source-{label}"
             with self.assertRaises(release.ReleaseError) as ctx:
                 run([ubuntu24, bad_c], (), out_name)
-            self.assertIn("commit", str(ctx.exception))
+            self.assertIn("missing source" if bad_source is None else "source mismatch", str(ctx.exception))
             self.assertFalse((self.base / out_name).exists())
 
-        no_commit_u = self.write_system_auto(
-            "no-commit-u.json",
+        no_source_u = self.write_system_auto(
+            "no-source-u.json",
             system="Ubuntu 24.04.2 LTS",
             os_id="ubuntu",
             os_version_id="24.04",
             desktop_check="desktop not checked",
             kernel="6.8.0-55-generic",
             when="2026-12-22T21:30:00Z",
-            commit=None,
+            source=None,
         )
-        no_commit_d = self.write_system_auto(
-            "no-commit-d.json",
+        no_source_d = self.write_system_auto(
+            "no-source-d.json",
             system="Debian GNU/Linux 13 (trixie)",
             os_id="debian",
             os_version_id="13",
             desktop_check="desktop not checked",
             kernel="6.12.122+deb13-amd64",
             when="2026-12-22T21:20:00Z",
-            commit=None,
+            source=None,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
-            run([no_commit_u, no_commit_d], (), "refuse-commit-all-missing")
-        self.assertIn("missing commit", str(ctx.exception))
-        self.assertFalse((self.base / "refuse-commit-all-missing").exists())
+            run([no_source_u, no_source_d], (), "refuse-source-all-missing")
+        self.assertIn("missing source", str(ctx.exception))
+        self.assertFalse((self.base / "refuse-source-all-missing").exists())
 
         # 6. Version mismatch (wrong, missing on one, or missing on all).
         for label, bad_ver in (("wrong", "0.3.0"), ("missing", None)):
@@ -4301,7 +4718,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 desktop_check="desktop not checked",
                 kernel="6.12.122+deb13-amd64",
                 when="2026-12-22T21:20:00Z",
-                commit=self.commit,
+                source=self.source,
                 version=bad_ver,
             )
             out_name = f"refuse-ver-{label}"
@@ -4318,7 +4735,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop not checked",
             kernel="6.8.0-55-generic",
             when="2026-12-22T21:30:00Z",
-            commit=self.commit,
+            source=self.source,
             version=None,
         )
         no_ver_d = self.write_system_auto(
@@ -4329,7 +4746,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop not checked",
             kernel="6.12.122+deb13-amd64",
             when="2026-12-22T21:20:00Z",
-            commit=self.commit,
+            source=self.source,
             version=None,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
@@ -4346,7 +4763,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop not checked",
             kernel="6.12.122+deb13-amd64",
             when="2026-12-22T21:20:00Z",
-            commit=self.commit,
+            source=self.source,
             sandyard_sha=OTHER_SHA,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
@@ -4363,7 +4780,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop not checked",
             kernel="6.12.122+deb13-amd64",
             when="2026-12-22T21:21:00Z",
-            commit=self.commit,
+            source=self.source,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
             run([ubuntu24, debian_server, dup_debian_server], (), "refuse-dup-debian")
@@ -4378,7 +4795,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop checked",
             kernel="6.12.10-arch1-1",
             when="2026-12-22T21:05:00Z",
-            commit=self.commit,
+            source=self.source,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
             run([ubuntu24, autos[0], omarchy], (), "refuse-dup-arch")
@@ -4394,7 +4811,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="desktop not checked",
             kernel="6.12.0",
             when="2026-12-22T21:00:00Z",
-            commit=self.commit,
+            source=self.source,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
             run([ubuntu24, fedora], (), "refuse-fedora")
@@ -4409,19 +4826,19 @@ class MultiSystemReleaseTests(unittest.TestCase):
             desktop_check="maybe",
             kernel="6.12.122+deb13-amd64",
             when="2026-12-22T21:00:00Z",
-            commit=self.commit,
+            source=self.source,
         )
         with self.assertRaises(release.ReleaseError) as ctx:
             run([ubuntu24, bad_desktop], (), "refuse-bad-desktop")
         self.assertIn("desktop_check", str(ctx.exception))
         self.assertFalse((self.base / "refuse-bad-desktop").exists())
 
-        # 10. Session refusals: failed result, wrong script, wrong commit, wrong version,
+        # 10. Session refusals: failed result, wrong script, wrong source, wrong version,
         # wrong checksum, missing check, and duplicate kind.
         bad_sessions = (
             ("failed", self.write_session("s-fail.json", kind="server", when="2026-12-22T21:25:00Z", result="failed"), "not 'passed'"),
             ("script", self.write_session("s-script.json", kind="server", when="2026-12-22T21:25:00Z", script="other.py"), "unexpected script"),
-            ("commit", self.write_session("s-commit.json", kind="server", when="2026-12-22T21:25:00Z", commit="b" * 40), "commit mismatch"),
+            ("source", self.write_session("s-source.json", kind="server", when="2026-12-22T21:25:00Z", source="b" * 12), "source mismatch"),
             ("version", self.write_session("s-ver.json", kind="server", when="2026-12-22T21:25:00Z", version="0.3.0"), "version mismatch"),
             ("sha", self.write_session("s-sha.json", kind="server", when="2026-12-22T21:25:00Z", sandyard_sha=OTHER_SHA), "checksum mismatch"),
             ("checks", self.write_session("s-chk.json", kind="server", when="2026-12-22T21:25:00Z", checks=["logout", "linger", "restart"]), "missing required checks"),
@@ -4485,7 +4902,7 @@ class PromiseListTests(unittest.TestCase):
     SAME_ATTEMPT = "the same attempt (archive)"
     # These helpers start Sandyard: the first ones the program itself, the others a stand-in.
     STARTS = re.compile(r'Owner::new\(|env!\("CARGO_BIN_EXE_sandyard"\)')
-    STAND_IN = re.compile(r"Lab::new\(|with_patience\(|current_exe\(|\btest_build\(")
+    STAND_IN = re.compile(r"Lab::new\(|with_patience\(|current_exe\(|\btest_build\(|\btest_run::")
     # The list is public. Names of other repositories, folders, people, cards and commits stay out, also as a part of a word.
     PRIVATE = re.compile(
         r"sandyard-[a-z]+|/home/(?!yard\b)|/root/|~/|#\d|\b[A-Z]{1,3}\d{1,3}\b"
@@ -4543,12 +4960,15 @@ class PromiseListTests(unittest.TestCase):
         """The test with all functions of its own file that it calls, without comments."""
         crate, name, ignored = release_run.parse_test(test)
         path = ROOT / "tests" / f"{crate}.rs"
-        if not path.is_file():
+        if path.is_file():
+            files = [path]
+        elif (ROOT / "tests" / crate / "main.rs").is_file():
+            files = sorted((ROOT / "tests" / crate).glob("*.rs"))
+        else:
             return None
-        files = [path]
         if with_helpers:
-            # STARTS and STAND_IN know the ways into these two files by their names.
-            known = {"owner.rs", "failpoints.rs"}
+            # STARTS and STAND_IN know the ways into these files by their names.
+            known = {"owner.rs", "failpoints.rs", "test_run.rs"}
             files += [p for p in sorted((ROOT / "tests" / "helpers").glob("*.rs")) if p.name not in known]
         functions: dict[str, list[str]] = {}
         for file in files:
@@ -4845,13 +5265,19 @@ class DebugDoorTests(unittest.TestCase):
 
     def needs_a_door(self, test: str) -> list[str]:
         """The doors of the debug build that this test asks the installed program for."""
+        crate = release_run.parse_test(test)[0]
+        single = ROOT / "tests" / f"{crate}.rs"
+        if single.is_file():
+            own = single.read_text(encoding="utf-8")
+        else:
+            own = "\n".join(
+                p.read_text(encoding="utf-8") for p in sorted((ROOT / "tests" / crate).glob("*.rs"))
+            )
         text = PromiseListTests.source_of(test, with_helpers=True)
         if text is None:
             # source_of cannot cut this one out of its file, so the whole file is searched: too much, never too little.
-            file = ROOT / "tests" / f"{release_run.parse_test(test)[0]}.rs"
-            text = file.read_text(encoding="utf-8")
+            text = own
         found = []
-        own = (ROOT / "tests" / f"{release_run.parse_test(test)[0]}.rs").read_text(encoding="utf-8")
         starts, stand_in = PromiseListTests.STARTS, self.STAND_IN_OWNER
         if re.search(r"(?m)^(?:pub )?struct Owner\b", own):  # its own Owner starts no program
             starts = re.compile(r'env!\("CARGO_BIN_EXE_sandyard"\)')
@@ -5024,22 +5450,54 @@ class ReleaseRunProgramTests(unittest.TestCase):
         self.assertIn(f"grep -aho '{pattern}'", (ROOT / "packaging" / "archive.sh").read_text(encoding="utf-8"))
         self.assertRegex(release_run.FAILING_PROGRAM, pattern)
 
-    def test_the_archive_that_it_builds_has_the_time_of_the_commit(self) -> None:
-        asked: list[dict[str, str] | None] = []
+    def test_the_results_name_the_files_of_the_tests_only_when_they_are_those_of_a_commit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-release-") as folder:
+            repo = make_fixture_repo(Path(folder))
+            self.assertEqual(release_run.tests_tree(repo), head(repo, "HEAD^{tree}"))
+            # cargo reads files that Git does not know, for example its settings.
+            (repo / "notes.txt").write_text("Git does not know it.\n", encoding="utf-8")
+            self.assertEqual(release_run.tests_tree(repo), "")
+            (repo / "notes.txt").unlink()
+            self.assertEqual(release_run.tests_tree(repo), head(repo, "HEAD^{tree}"))
+            (repo / "CHANGELOG.md").write_text("changed\n", encoding="utf-8")
+            self.assertEqual(release_run.tests_tree(repo), "")
+            self.assertEqual(release_run.tests_tree(repo / "bin"), "")
 
-        def run(cmd: list[str], *, env: dict[str, str] | None = None, **_words: object):
-            asked.append(env)
-            return subprocess.CompletedProcess(cmd, 0, "target/release-archive/sandyard-x86_64-linux.tar.gz\n")
+    def test_the_workflow_that_starts_the_machine_is_left_out_of_the_files_of_the_tests(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-release-") as folder:
+            repo = make_fixture_repo(Path(folder))
+            workflows = repo / ".github" / "workflows"
+            workflows.mkdir(parents=True, exist_ok=True)
+            (workflows / "ci.yml").write_text("name: of the commit\n", encoding="utf-8")
+            commit_all(repo)
+            released = head(repo, "HEAD^{tree}")
+            (workflows / "suite.yml").write_text("name: of the machine\n", encoding="utf-8")
+            commit_all(repo)
+            machine = head(repo, "HEAD^{tree}")
 
-        with mock.patch.object(release_run, "run", run), mock.patch.object(release_run.shutil, "rmtree"), \
-                mock.patch.dict(os.environ, SOURCE_DATE_EPOCH="1700000100"):
-            release_run.build_archive()
-            path = os.environ["PATH"]
-        [env] = asked
-        self.assertIsNotNone(env)
-        assert env is not None
-        self.assertNotIn("SOURCE_DATE_EPOCH", env)
-        self.assertEqual(env["PATH"], path)
+            self.assertEqual(release_run.tests_tree(repo), machine)
+            self.assertNotEqual(machine, released)
+            index = (repo / ".git" / "index").read_bytes()
+            self.assertEqual(release_run.tests_tree(repo, "suite.yml"), released)
+            self.assertEqual((repo / ".git" / "index").read_bytes(), index)
+            self.assertEqual(head(repo, "HEAD^{tree}"), machine)
+            # A file that is not there, and one that is no workflow, give no tree.
+            for name in ("other.yml", "", "../../CHANGELOG.md", "ci.yml/../suite.yml", "suite.yml\n"):
+                self.assertEqual(release_run.tests_tree(repo, name), "", name)
+            # Another change beside the workflow stays in the tree, so no commit has it.
+            (repo / "CHANGELOG.md").write_text("changed\n", encoding="utf-8")
+            self.assertEqual(release_run.tests_tree(repo, "suite.yml"), "")
+            commit_all(repo)
+            self.assertNotIn(release_run.tests_tree(repo, "suite.yml"), ("", released, machine))
+
+    def test_only_the_rows_in_the_file_run_and_an_unknown_one_is_named(self) -> None:
+        rows = [("One", "a::b", set()), ("Two", "c::d", {"door"}), ("Three", "e::f", set())]
+        with tempfile.TemporaryDirectory(prefix="test-release-") as folder:
+            named = Path(folder) / "rows"
+            named.write_text("Two\n\nOne\n", encoding="utf-8")
+            self.assertEqual(release_run.named_rows(rows, named), (rows[:2], []))
+            named.write_text("Two\nTw\n", encoding="utf-8")
+            self.assertEqual(release_run.named_rows(rows, named), ([rows[1]], ["Tw"]))
 
     def test_the_sums_come_from_the_archive_itself(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-release-") as folder:
@@ -5226,8 +5684,8 @@ class ReleaseRunResultTests(unittest.TestCase):
                                   start_user_session=lambda: None, stop_user_session=lambda _handle: None),
               mock.patch.object(release_run.time, "sleep"), redirect_stdout(io.StringIO()) as printed):
             code = release_run.check_installed(
-                release_run.argparse.Namespace(out=out, repeat_without_sandyard=repeat), rows, self.bins, self.place,
-                self.base / "originals", self.installed, "the sum of the archive", Seen())
+                release_run.argparse.Namespace(out=out, rows=None, added_workflow=None, repeat_without_sandyard=repeat), rows, self.bins, self.place,
+                self.base / "originals", self.installed, "the sum of the archive", Seen(), tree=release_run.tests_tree())
         # A setup failure can stop the run before either the table or the results file exists.
         self.table = printed.getvalue().partition("\nRequirement")[2]
         return code, json.loads(out.read_text(encoding="utf-8"))
@@ -5310,7 +5768,7 @@ class ReleaseRunResultTests(unittest.TestCase):
     def test_the_page_counts_a_test_only_when_its_start_was_seen(self) -> None:
         archive, wall = (release_run.sha256(path) for path in self.installed[:2])
         built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "the sum of the archive", archive, wall,
-                                     "", "", "", "")
+                                     "", "", "", "", "0123456789ab" + "1" * 28)
         table = [release.Requirement("Row", ("a::starts",), False, "")]
         nobody = release.PersonResults("tested", {})
         results = self.base / "results.json"
@@ -5333,10 +5791,18 @@ class ReleaseRunResultTests(unittest.TestCase):
                 "automated result does not say which program a::starts started "
                 "(run tests/release/run.py again on Test): Row"])
 
+        # An empty results list is refused.
+        empty = json.loads(results.read_text(encoding="utf-8"))
+        empty["results"] = []
+        results.write_text(json.dumps(empty), encoding="utf-8")
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.parse_auto_results(results)
+        self.assertIn("automated results: 'results' must be a non-empty list", ctx.exception.problems)
+
     def test_the_page_counts_only_the_starts_of_a_good_run(self) -> None:
         archive, wall = (release_run.sha256(path) for path in self.installed[:2])
         built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "the sum of the archive", archive, wall,
-                                     "", "", "", "")
+                                     "", "", "", "", "0123456789ab" + "1" * 28)
         table = [release.Requirement("Row", ("a::starts",), False, "")]
         nobody = release.PersonResults("tested", {})
         results = self.base / "results.json"
@@ -5375,7 +5841,7 @@ class ReleaseRunResultTests(unittest.TestCase):
     def test_only_the_named_stand_in_of_a_test_is_no_other_sandyard(self) -> None:
         archive, wall = (release_run.sha256(path) for path in self.installed[:2])
         built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "the sum of the archive", archive, wall,
-                                     "", "", "", "")
+                                     "", "", "", "", "0123456789ab" + "1" * 28)
         table = [release.Requirement("Row", ("a::stands",), False, "")]
         nobody = release.PersonResults("tested", {})
         stand_in = self.script("stand-in", "# no Sandyard")
@@ -5445,7 +5911,8 @@ class ReleaseRunResultTests(unittest.TestCase):
         self.assertIn("cp /usr/bin/bash sandyard-0.2", upgrade)
         tests = {t.strip() for _req, cell, _tags in release_run.load_table(release_run.TABLE) for t in cell.split(",")}
         archive, wall = "a" * 64, "b" * 64
-        built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "c" * 64, archive, wall, "", "", "", "")
+        built = release.BuiltArchive("0123456789ab" + "0" * 28, b"", b"", "c" * 64, archive, wall, "", "", "", "",
+                                     release.source_of(ROOT, "HEAD"))
         nobody = release.PersonResults("tested", {})
 
         def page(test: str, starts: list[tuple[str, Path | bytes]]) -> tuple[str, list[str]]:
@@ -5459,7 +5926,7 @@ class ReleaseRunResultTests(unittest.TestCase):
             row = {"requirement": "Row", "result": "passed", "tests": [test], "test_build": [], "detail": "passed",
                    "runs": [{"test": test, "result": "passed", "started": started, "programs": programs}]}
             results = Path(self.tmp.name) / "page.json"
-            write_auto(results, sandyard_sha=archive, wall_sha=wall, rows=[row], archive_sha="c" * 64)
+            write_auto(results, sandyard_sha=archive, wall_sha=wall, rows=[row], archive_sha="c" * 64, repo=ROOT)
             try:
                 release.validate_results([release.Requirement("Row", (test,), False, "")], built,
                                          release.parse_auto_results(results), nobody)
@@ -5740,7 +6207,8 @@ class ReleaseRunResultTests(unittest.TestCase):
         self.assertEqual((code, len(said["repeated_without_sandyard"])), (0, 2))
 
 
-# Pretend tools for the C library of the Arm64 archive. The variable FAULT makes one of them fail or give the wrong thing.
+# Pretend tools for the C library of the Arm64 archive. FAULT makes one of them fail or give the wrong thing. It stands in
+# the file `fault` beside them, because archive.sh lets no variable of the caller reach a compiler.
 ARM64_LIBRARY_TOOLS = {
     # As the real one: it looks into the folders after -B, and says only the name when it finds nothing.
     "aarch64-linux-gnu-gcc": """
@@ -5785,8 +6253,23 @@ ARM64_LIBRARY_TOOLS = {
 
 def write_arm64_library_tools(tools: Path) -> None:
     for name, text in ARM64_LIBRARY_TOOLS.items():
-        (tools / name).write_text(f"#!/bin/sh\nset -eu\nTOOLS={shlex.quote(str(tools))}\n{textwrap.dedent(text)}", encoding="utf-8")
+        (tools / name).write_text(f"#!/bin/sh\nset -eu\nTOOLS={shlex.quote(str(tools))}\n"
+                                  f'[ ! -f "$TOOLS/fault" ] || FAULT=$(cat "$TOOLS/fault")\n{textwrap.dedent(text)}', encoding="utf-8")
         (tools / name).chmod(0o755)
+
+
+def make_archive_source(work: Path) -> None:
+    """A repository that is as small as the real packaging/archive.sh allows."""
+    for name in ("packaging/archive.sh", "packaging/install.sh", "src/nono.rs", "src/conda.rs"):
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / name, work / name)
+    names = ("LICENSE", "packaging/archive.sh", "packaging/install.sh", release.evidence.LIST, "src")
+    (work / release.evidence.LIST).write_text("".join(f"{name}\n" for name in names), encoding="utf-8")
+    (work / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+    (work / "README.md").write_text("# Sandyard\n", encoding="utf-8")
+    (work / ".gitignore").write_text("target\n", encoding="utf-8")
+    git(work, "init", "-q", "-b", "main")
+    commit_all(work)
 
 
 class Arm64TrialArchiveTests(unittest.TestCase):
@@ -5935,6 +6418,7 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             with self.subTest(run_release_bad_installer=bad_label):
                 (self.repo / "packaging" / "install.sh").write_bytes(bad_installer)
                 commit_all(self.repo)
+                auto = write_auto(self.base / "auto.json")
                 out_inst = self.base / f"out-installer-{bad_label}"
                 with self.assertRaises(release.ReleaseError) as ctx:
                     release.run_release(
@@ -6005,12 +6489,8 @@ class Arm64TrialArchiveTests(unittest.TestCase):
 
     def test_the_arm64_archive_takes_only_the_updated_c_library(self) -> None:
         work, tools = self.base / "library work", self.base / "library-tools"
-        for folder in (work / "packaging", tools):
-            folder.mkdir(parents=True)
-        shutil.copy2(ROOT / "packaging/archive.sh", work / "packaging/archive.sh")
-        (work / ".gitignore").write_text("target\n", encoding="utf-8")
-        git(work, "init", "-q", "-b", "main")
-        commit_all(work)
+        tools.mkdir()
+        make_archive_source(work)
         write_arm64_library_tools(tools)
         for name, text in (("rustc", "echo 'rustc 1.100.1 (fixture)'"), ("uname", 'echo "$MACHINE"'), ("cargo", (
             'echo "$1" >>"$TOOLS/cargo-calls"; [ "$1" = build ] || exit 0\n'
@@ -6021,7 +6501,8 @@ class Arm64TrialArchiveTests(unittest.TestCase):
         def build(fault: str, machine: str = "x86_64", how: tuple[str, ...] = ("--arm64",)) -> subprocess.CompletedProcess[str]:
             for name in ("cargo-calls", "apt-calls", "built"):
                 (tools / name).unlink(missing_ok=True)
-            env = {**os.environ, "PATH": f"{tools}:/usr/bin:/bin", "FAULT": fault, "MACHINE": machine}
+            (tools / "fault").write_text(fault, encoding="utf-8")
+            env = {**os.environ, "PATH": f"{tools}:/usr/bin:/bin", "MACHINE": machine}
             out = self.base / "library-out"
             done = subprocess.run(["sh", str(work / "packaging/archive.sh"), *how, str(out)],
                                   env=env, capture_output=True, text=True)
@@ -6064,7 +6545,7 @@ class Arm64TrialArchiveTests(unittest.TestCase):
                 self.assertFalse((tools / "built").exists())
         # A build for PCs asks for none of it.
         build("", how=())
-        self.assertEqual((tools / "built").read_text(), "||build --release --locked --bins --target-dir target/dist\n")
+        self.assertEqual((tools / "built").read_text(), f"||build --release --locked --bins --target-dir {work}/target/dist\n")
         self.assertFalse((tools / "apt-calls").exists())
 
     def test_archive_sh_unsets_arm64_switch_on_pc_and_builds_arm64_trial(self) -> None:
@@ -6072,44 +6553,37 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44 + payload
 
         work = self.base / "arch-work"
-        (work / "packaging").mkdir(parents=True)
-        (work / "src").mkdir(parents=True)
-        for rel in ("packaging/archive.sh", "packaging/install.sh", "src/nono.rs", "src/conda.rs"):
-            shutil.copy2(ROOT / rel, work / rel)
-        (work / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
-        (work / "README.md").write_text("# Sandyard\n", encoding="utf-8")
-        (work / ".gitignore").write_text("target\n", encoding="utf-8")
-        git(work, "init", "-q", "-b", "main")
-        git(work, "add", ".")
-        git(work, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init")
-        work_commit = head(work)
+        make_archive_source(work)
+        work_source = release.source_of(work, "HEAD")
 
         tools = self.base / "tools"
         tools.mkdir()
-        # Stub cargo writes real 64-bit LE ELF headers, ARM64 switch mark, and 40-digit commit mark;
-        # STUB_CARGO_MODE lets each negative test inject a specific defect without prebuilt routes.
+        # Stub cargo writes real 64-bit LE ELF headers, ARM64 switch mark, and 40-digit source mark;
+        # the file `mode` beside it lets each negative test inject a specific defect without prebuilt routes.
         fake_cargo = tools / "cargo"
         fake_cargo.write_text(
             "#!/bin/sh\n"
             "if [ \"$1\" = fetch ]; then exit 0; fi\n"
             "[ \"$1\" = build ] || exit 1\n"
-            "dest=target/dist/release\n"
+            "base= sub=release\n"
             "target=x86_64-unknown-linux-gnu\n"
             "prev=\n"
             "for arg in \"$@\"; do\n"
-            "  if [ \"$prev\" = --target ]; then target=$arg; dest=\"target/dist/$arg/release\"; fi\n"
+            "  if [ \"$prev\" = --target ]; then target=$arg; sub=\"$arg/release\"; fi\n"
+            "  if [ \"$prev\" = --target-dir ]; then base=$arg; fi\n"
             "  prev=$arg\n"
             "done\n"
+            "dest=$base/$sub\n"
             "mkdir -p \"$dest\"\n"
             "/usr/bin/python3 - \"$dest\" \"$target\" \"${SANDYARD_ARM64_SUPPORTED:-unset}\" "
-            "\"${SANDYARD_COMMIT_FULL:-unknown}\" \"${STUB_CARGO_MODE:-good}\" <<'PY'\n"
+            "\"${SANDYARD_SOURCE_FULL:-unknown}\" \"$(cat \"${0%/*}/mode\" 2>/dev/null || echo good)\" <<'PY'\n"
             "import os, pathlib, sys\n"
-            "dest, target, sw, commit, mode = sys.argv[1:]\n"
+            "dest, target, sw, source, mode = sys.argv[1:]\n"
             "def elf(machine, body):\n"
             "    return b'\\x7fELF\\x02\\x01\\x01' + b'\\x00'*11 + machine.to_bytes(2, 'little') + b'\\x00'*44 + body\n"
             "mach = 183 if (target.startswith('aarch64') or sw == '1') else 62\n"
             "mark = b'SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\\x00' if sw == '1' else b'SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\\x00'\n"
-            "cmark = f'SANDYARD_BUILD_COMMIT:{commit}\\x00'.encode()\n"
+            "cmark = f'SANDYARD_BUILD_SOURCE:{source}\\x00'.encode()\n"
             "s_body = b'GLIBC_2.39\\x00ARM64=' + sw.encode() + b'\\x00' + mark + cmark\n"
             "w_body = b'GLIBC_2.39\\x00' + cmark\n"
             "s_bytes = elf(mach, s_body)\n"
@@ -6122,10 +6596,10 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             "    s_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\\x00' + cmark)\n"
             "elif mode == 'double-mark':\n"
             "    s_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\\x00SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\\x00' + cmark)\n"
-            "elif mode == 'stale-wall-commit':\n"
-            "    w_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_COMMIT:' + b'0'*40 + b'\\x00')\n"
-            "elif mode == 'stale-sandyard-commit':\n"
-            "    s_bytes = elf(mach, b'GLIBC_2.39\\x00' + mark + b'SANDYARD_BUILD_COMMIT:' + b'0'*40 + b'\\x00')\n"
+            "elif mode == 'stale-wall-source':\n"
+            "    w_bytes = elf(mach, b'GLIBC_2.39\\x00SANDYARD_BUILD_SOURCE:' + b'0'*40 + b'\\x00')\n"
+            "elif mode == 'stale-sandyard-source':\n"
+            "    s_bytes = elf(mach, b'GLIBC_2.39\\x00' + mark + b'SANDYARD_BUILD_SOURCE:' + b'0'*40 + b'\\x00')\n"
             "pathlib.Path(dest, 'sandyard').write_bytes(s_bytes)\n"
             "pathlib.Path(dest, 'sandyard-wall').write_bytes(w_bytes)\n"
             "PY\n",
@@ -6154,7 +6628,6 @@ class Arm64TrialArchiveTests(unittest.TestCase):
         env = {
             **os.environ,
             "PATH": f"{tools}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "SOURCE_DATE_EPOCH": "1700000000",
             "SANDYARD_ARM64_SUPPORTED": "1",
         }
         # PC build must ignore ambient SANDYARD_ARM64_SUPPORTED=1.
@@ -6174,8 +6647,8 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             self.assertNotIn(release.ARM64_NONO_SHA256.encode(), tf.extractfile("nono-needed").read())
             self.assertIn(b"(x86_64-unknown-linux-gnu)", tf.extractfile("THIRD-PARTY-LICENSES.txt").read())
 
-        # Arm64 trial build explicitly enables SANDYARD_ARM64_SUPPORTED=1, passes 40-digit commit,
-        # verifies ELF/mark/commit on both binaries, and writes archive + build-info + trial install.sh.
+        # Arm64 trial build explicitly enables SANDYARD_ARM64_SUPPORTED=1, passes the 40-digit source,
+        # verifies ELF/mark/source on both binaries, and writes archive + build-info + trial install.sh.
         arm_out = self.base / "arm-out"
         arm_proc = subprocess.run(
             ["sh", str(work / "packaging/archive.sh"), "--arm64-trial", str(arm_out)],
@@ -6199,7 +6672,7 @@ class Arm64TrialArchiveTests(unittest.TestCase):
         build_info = build_info_path.read_text(encoding="utf-8")
         self.assertIn(f"archive_sha256={arm_sha}\n", build_info)
         self.assertIn(f"install_sha256={inst_sha}\n", build_info)
-        self.assertIn(f"commit={work_commit}\n", build_info)
+        self.assertIn(f"source={work_source}\n", build_info)
         self.assertIn("target=aarch64-unknown-linux-gnu\n", build_info)
         self.assertIn("rustc=rustc 1.100.1 (fixture)\n", build_info)
         self.assertIn("linker=aarch64-linux-gnu-gcc (Ubuntu 13.3.0) 13.3.0\n", build_info)
@@ -6218,25 +6691,25 @@ class Arm64TrialArchiveTests(unittest.TestCase):
         for name in kept:
             self.assertEqual((public_out / name).read_bytes(), (arm_out / name).read_bytes(), name)
 
-        # A public checkout has another commit. It gives the same bytes only with the whole released commit.
+        # A public checkout has another commit, and other files beside the source. It gives the same bytes.
         published = self.base / "published"
         git(self.base, "clone", "-q", str(work), str(published))
-        tree = release.run_git(work, "rev-parse", "HEAD^{tree}").strip()
-        git(published, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q",
-            "--allow-empty", "-m", f"Sandyard\n\nSandyard-source: {work_commit[:12]} 1700000000 {tree}")
-        self.assertNotEqual(head(published), work_commit)
-        no_time = {key: value for key, value in env.items() if key != "SOURCE_DATE_EPOCH"}
-        for label, more, code, says in (
-            ("whole", [work_commit], 0, ""),
-            ("short", [work_commit[:12]], 2, "40 digits"),
-            ("missing", [], 2, "takes only OUT"),
-            ("another", ["f" * 40], 1, f"begins with {work_commit[:12]}"),
+        (published / "docs").mkdir()
+        (published / "docs/public.md").write_text("Only here.\n", encoding="utf-8")
+        commit_all(published)
+        tree = head(published, "HEAD^{tree}")
+        for label, digest, more, code, says in (
+            ("whole", work_source, [], 0, ""),
+            ("more words", work_source, ["f" * 40], 2, "Usage: "),
+            ("another source", "f" * 40, [], 1, "Check out the published release commit"),
         ):
             with self.subTest(reproduce=label):
+                git(published, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q",
+                    "--allow-empty", "-m", f"Sandyard\n\nSandyard-source: {'a' * 12} {digest} {tree}")
                 again = self.base / f"arm-again-{label}"
                 got = subprocess.run(
                     ["sh", str(published / "packaging/archive.sh"), "--arm64", str(again), "--reproduce", *more],
-                    env=no_time, capture_output=True, text=True,
+                    env=env, capture_output=True, text=True,
                 )
                 self.assertEqual(got.returncode, code, got.stderr)
                 self.assertIn(says, got.stderr)
@@ -6259,7 +6732,7 @@ class Arm64TrialArchiveTests(unittest.TestCase):
                 self.assertIn("takes only OUT", rej.stderr)
                 self.assertFalse(out_rej.exists())
 
-        # --arm64-trial refuses a source export without a Git commit at the start (even with SOURCE_DATE_EPOCH).
+        # --arm64-trial refuses a source export without a Git commit at the start.
         export_dir = self.base / "source-export"
         shutil.copytree(work, export_dir, ignore=shutil.ignore_patterns(".git", "target"))
         out_export = self.base / "arm-export-out"
@@ -6270,7 +6743,7 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(exp_proc.returncode, 1)
-        self.assertIn("40-digit commit", exp_proc.stderr)
+        self.assertIn("requires a Git checkout", exp_proc.stderr)
         self.assertFalse(out_export.exists())
 
         # --arm64-trial refuses a dirty Git checkout with uncommitted changes (writing nothing to OUT).
@@ -6339,21 +6812,31 @@ class Arm64TrialArchiveTests(unittest.TestCase):
         self.assertIn("cannot be packed as a PC release", bad_pc_proc.stderr)
         self.assertEqual(list(bad_pc_out.iterdir()) if bad_pc_out.exists() else [], [])
 
+        # A header that could not be read is not the one of a script, for which these questions do not count.
+        od_out, od = self.base / "od-out", tools / "od"
+        od.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        od.chmod(0o755)
+        od_proc = subprocess.run(["sh", str(work / "packaging/archive.sh"), str(od_out), str(bad_pc_progs)], env=env, capture_output=True, text=True)
+        od.unlink()
+        self.assertNotEqual(od_proc.returncode, 0)
+        self.assertEqual(list(od_out.iterdir()) if od_out.exists() else [], [])
+
         # Before anything is written to OUT, --arm64-trial refuses non-ELF, wrong-arch wall, OFF switch,
-        # duplicate switch marks, and stale commits in either sandyard or sandyard-wall.
+        # duplicate switch marks, and a stale source in either sandyard or sandyard-wall.
         for bad_mode, expected_err in (
             ("non-elf", "is not an ELF binary"),
             ("wrong-arch-wall", "is not built for aarch64-unknown-linux-gnu"),
             ("switch-off", "exactly one Arm64 build-switch mark and it must be ON"),
             ("double-mark", "exactly one Arm64 build-switch mark and it must be ON"),
-            ("stale-wall-commit", f"does not carry commit {work_commit}"),
-            ("stale-sandyard-commit", f"does not carry commit {work_commit}"),
+            ("stale-wall-source", f"does not carry its source {work_source}"),
+            ("stale-sandyard-source", f"does not carry its source {work_source}"),
         ):
             with self.subTest(bad_trial_build=bad_mode):
                 bad_out = self.base / f"arm-bad-{bad_mode}"
+                (tools / "mode").write_text(bad_mode, encoding="utf-8")
                 bad_proc = subprocess.run(
                     ["sh", str(work / "packaging/archive.sh"), "--arm64-trial", str(bad_out)],
-                    env={**env, "STUB_CARGO_MODE": bad_mode},
+                    env=env,
                     capture_output=True,
                     text=True,
                 )
@@ -6362,13 +6845,13 @@ class Arm64TrialArchiveTests(unittest.TestCase):
                 self.assertEqual(list(bad_out.iterdir()) if bad_out.exists() else [], [])
 
         # Runner build-info & installer_for_archive verification accept the matching sidecar/installer
-        # (with both 40-digit and 12-digit expected_commit) and refuse every mismatch.
+        # (with both 40-digit and 12-digit expected_source) and refuse every mismatch.
         parsed_info = release_run.verify_arm64_build_info(
-            arm_arc, arm_sha, expected_commit=work_commit, base_installer=work / "packaging/install.sh"
+            arm_arc, arm_sha, expected_source=work_source, base_installer=work / "packaging/install.sh"
         )
-        self.assertEqual(parsed_info["commit"], work_commit)
+        self.assertEqual(parsed_info["source"], work_source)
         release_run.verify_arm64_build_info(
-            arm_arc, arm_sha, expected_commit=work_commit[:12], base_installer=work / "packaging/install.sh"
+            arm_arc, arm_sha, expected_source=work_source[:12], base_installer=work / "packaging/install.sh"
         )
         self.assertEqual(
             release_run.installer_for_archive(arm_arc, arch="aarch64", base_installer=work / "packaging/install.sh"),
@@ -6378,19 +6861,19 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             release_run.installer_for_archive(pc_arc, arch="x86_64", base_installer=work / "packaging/install.sh"),
             work / "packaging/install.sh",
         )
-        # Changing only the 40th digit of expected_commit must fail (full 40-digit comparison).
-        wrong_last = work_commit[:-1] + ("0" if work_commit[-1] != "0" else "1")
-        with self.assertRaisesRegex(ValueError, "expected commit"):
+        # Changing only the 40th digit of expected_source must fail (full 40-digit comparison).
+        wrong_last = work_source[:-1] + ("0" if work_source[-1] != "0" else "1")
+        with self.assertRaisesRegex(ValueError, "expected source"):
             release_run.verify_arm64_build_info(
-                arm_arc, arm_sha, expected_commit=wrong_last, base_installer=work / "packaging/install.sh"
+                arm_arc, arm_sha, expected_source=wrong_last, base_installer=work / "packaging/install.sh"
             )
         with self.assertRaisesRegex(ValueError, "archive_sha256"):
-            release_run.verify_arm64_build_info(arm_arc, "0" * 64, expected_commit=work_commit[:12])
-        with self.assertRaisesRegex(ValueError, "commit"):
-            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit="0" * 12)
+            release_run.verify_arm64_build_info(arm_arc, "0" * 64, expected_source=work_source[:12])
+        with self.assertRaisesRegex(ValueError, "source"):
+            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_source="0" * 12)
         orig_info = build_info
         for bad_name, bad_text, pattern in (
-            ("short-commit", orig_info.replace(f"commit={work_commit}", f"commit={work_commit[:12]}"), "40-digit"),
+            ("short-source", orig_info.replace(f"source={work_source}", f"source={work_source[:12]}"), "40 digits"),
             ("prebuilt-mode", orig_info.replace("cross-x86_64-to-aarch64", "prebuilt-aarch64").replace("native-aarch64", "prebuilt-aarch64"), "not supported"),
             ("wrong-rustc", orig_info.replace("rustc=rustc 1.100.1 (fixture)", "rustc=not-rustc"), "rustc"),
             ("missing-linker", orig_info.replace("linker=", "other="), "keys mismatch"),
@@ -6403,10 +6886,10 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             with self.subTest(bad=bad_name):
                 build_info_path.write_text(bad_text, encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, pattern):
-                    release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit=work_commit[:12])
+                    release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_source=work_source[:12])
         build_info_path.write_text(orig_info, encoding="utf-8")
 
-        # verify_arm64_build_info compares target, arm64_supported, and 40-digit commit against BOTH
+        # verify_arm64_build_info compares target, arm64_supported, and 40-digit source against BOTH
         # binaries inside the archive (catching a valid .build-info paired with mismatched binaries).
         def repack_arm(sandyard_bytes: bytes, wall_bytes: bytes) -> tuple[Path, str]:
             out_dir = self.base / f"repack-{hashlib.sha256(sandyard_bytes + wall_bytes).hexdigest()[:8]}"
@@ -6427,20 +6910,20 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             )
             return arc_p, arc_digest
 
-        good_cmark = f"SANDYARD_BUILD_COMMIT:{work_commit}\0".encode()
-        bad_cmark = f"SANDYARD_BUILD_COMMIT:{'f' * 40}\0".encode()
+        good_cmark = f"SANDYARD_BUILD_SOURCE:{work_source}\0".encode()
+        bad_cmark = f"SANDYARD_BUILD_SOURCE:{'f' * 40}\0".encode()
         good_arm_s = make_elf(183, b"GLIBC_2.39\0" + release.ARM64_SWITCH_ON_MARK + good_cmark)
         good_arm_w = make_elf(183, b"GLIBC_2.39\0" + good_cmark)
         for bad_label, s_b, w_b, pattern in (
             ("off-launcher", make_elf(183, b"GLIBC_2.39\0" + release.ARM64_SWITCH_OFF_MARK + good_cmark), good_arm_w, "contradicts arm64_supported"),
             ("x86-wall", good_arm_s, make_elf(62, b"GLIBC_2.39\0" + good_cmark), "does not match target"),
-            ("stale-wall-commit", good_arm_s, make_elf(183, b"GLIBC_2.39\0" + bad_cmark), "carries commit"),
+            ("stale-wall-source", good_arm_s, make_elf(183, b"GLIBC_2.39\0" + bad_cmark), "carries source"),
         ):
             with self.subTest(bad_archive_binary=bad_label):
                 bad_p, bad_digest = repack_arm(s_b, w_b)
                 with self.assertRaisesRegex(ValueError, pattern):
                     release_run.verify_arm64_build_info(
-                        bad_p, bad_digest, expected_commit=work_commit, base_installer=work / "packaging/install.sh"
+                        bad_p, bad_digest, expected_source=work_source, base_installer=work / "packaging/install.sh"
                     )
 
         # Tampered trial install.sh (even if install_sha256 is updated) is refused against packaging/install.sh.
@@ -6451,10 +6934,10 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             encoding="utf-8",
         )
         with self.assertRaisesRegex(ValueError, "with only arm64_supported=1"):
-            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit=work_commit[:12])
+            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_source=work_source[:12])
         build_info_path.unlink()
         with self.assertRaisesRegex(ValueError, "Missing Arm64 build-info"):
-            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_commit=work_commit[:12])
+            release_run.verify_arm64_build_info(arm_arc, arm_sha, expected_source=work_source[:12])
 
         with tarfile.open(arm_arc, "r:gz") as tf:
             self.assertEqual(sorted(tf.getnames()), list(release.EXPECTED_ARCHIVE_MEMBERS))
@@ -6527,20 +7010,21 @@ class Arm64TrialArchiveTests(unittest.TestCase):
             events: list[str] = []
             err = io.StringIO()
             out_json = box / "results.json"
-            args = argparse.Namespace(out=out_json, repeat_without_sandyard=None, expect_desktop=False)
+            args = argparse.Namespace(out=out_json, rows=None, added_workflow=None, repeat_without_sandyard=None, expect_desktop=False)
             with (
                 mock.patch.object(release_run, "run", side_effect=lambda *a, **k: events.append("run") or subprocess.CompletedProcess([], 0, "")),
                 mock.patch.object(release_run, "start_user_session", side_effect=lambda: events.append("session") or None),
                 mock.patch.object(release_run, "stop_user_session"),
                 mock.patch.object(release_run, "has_active_graphical_session", return_value=False),
                 mock.patch.object(release_run, "read_sandyard_version", return_value=(VERSION, "0123456789ab")),
+                mock.patch.object(release_run, "tests_tree", return_value="7" * 40),
                 mock.patch.object(release_run, "run_one_test", side_effect=lambda *a, **k: events.append("test") or (True, "passed", False)),
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(err),
             ):
                 code = release_run.check_installed(
                     args, rows, bins, debug_dir, originals, programs, "arc-sum",
-                    SeesOnlyTheTest(bins), system_info=("Debian", "debian", "13", "6.12", arch),
+                    SeesOnlyTheTest(bins), tree="7" * 40, system_info=("Debian", "debian", "13", "6.12", arch),
                 )
             return code, err.getvalue(), events
 
@@ -6884,6 +7368,7 @@ class TrialBuildReleaseRefusalTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, dirty),
             mock.patch.object(release, "run_git", return_value=""),
+            mock.patch.object(release, "source_of", return_value="b" * 40),
             mock.patch.object(release.subprocess, "run", side_effect=fake_run),
         ):
             with self.assertRaises(release.ReleaseError):
@@ -6911,12 +7396,14 @@ FAKE_ARM64_PY = textwrap.dedent(
     """\
     import gzip, hashlib, io, pathlib, subprocess, sys, tarfile
     out = pathlib.Path(sys.argv[1])
-    commit = subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "rev-parse", "HEAD"],
-                            check=True, capture_output=True, text=True).stdout.strip()
-    MACHINE, SWITCH, COMMIT, NONO, TARGET, EXTRA = 183, "1", commit, "NONO_SUM", "aarch64-unknown-linux-gnu", b""
+    # As packaging/evidence.py counts it.
+    names = pathlib.Path("packaging/program-files.txt").read_text().split()
+    listed = subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "ls-tree", "-r", "-z", "HEAD", "--", *names],
+                            check=True, capture_output=True).stdout
+    MACHINE, SWITCH, SOURCE, NONO, TARGET, EXTRA = 183, "1", hashlib.sha256(listed).hexdigest()[:40], "NONO_SUM", "aarch64-unknown-linux-gnu", b""
     # FAULT
     elf = b"\\x7fELF\\x02\\x01\\x01" + bytes(11) + MACHINE.to_bytes(2, "little") + bytes(44)
-    mark = f"SANDYARD_BUILD_COMMIT:{COMMIT}\\0".encode()
+    mark = f"SANDYARD_BUILD_SOURCE:{SOURCE}\\0".encode()
     files = {
         "LICENSE": pathlib.Path("LICENSE").read_bytes(),
         "README.md": pathlib.Path("README.md").read_bytes(),
@@ -6957,7 +7444,7 @@ class Arm64ReleaseTests(unittest.TestCase):
         self.ubuntu = write_os_release(self.base / "ubuntu-release")
 
     def page(self, name: str, text: str) -> None:
-        (self.repo / name).parent.mkdir(exist_ok=True)
+        (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / name).write_text(text, encoding="utf-8")
         commit_all(self.repo)
 
@@ -6976,7 +7463,7 @@ class Arm64ReleaseTests(unittest.TestCase):
             self.end(folder, step, commit=head(self.repo), rehearsal=made_up)
         results = folder / "09-table/files/release-results.json"
         packed = hashlib.sha256(archive.read_bytes()).hexdigest()
-        write_auto(results, sandyard_sha=self.sums[0], wall_sha=self.sums[1], archive_sha=packed)
+        write_auto(results, sandyard_sha=self.sums[0], wall_sha=self.sums[1], archive_sha=packed, repo=self.repo)
         self.change(results, lambda found: found.update(arch="aarch64"))
         installer = hashlib.sha256((built / "install.sh").read_bytes()).hexdigest()
         (folder / "04-archive/files/build-info").write_text(
@@ -7001,7 +7488,8 @@ class Arm64ReleaseTests(unittest.TestCase):
         path.write_text(text)
 
     def go(self, day: Path | None, *, rehearsal: bool = False, name: str = "out", code: int = release.EXIT_OK,
-           missing: tuple[str, ...] = (), renewal: tuple[str, str] = ("tested", "tested"), systems: int = 1) -> Path:
+           missing: tuple[str, ...] = (), renewal: tuple[str, str] = ("tested", "tested"), systems: int = 1,
+           again: Path | None = None) -> Path:
         """Makes the release and gives its folder, or raises ReleaseError and has written nothing.
 
         `missing` names the computers, "pc" or "arm64", on which a person did not make the first check.
@@ -7013,12 +7501,12 @@ class Arm64ReleaseTests(unittest.TestCase):
         for where, made in (("pc", rows), ("arm64", there)):
             if where in missing:
                 made[0] = {"requirement": made[0]["requirement"], "result": "not tested", "reason": "No time."}
-        autos = [write_auto(self.base / "auto.json")]
+        autos = [write_auto(self.base / "auto.json"), *([again] if again else [])]
         if systems == 2:
             autos.append(write_auto(self.base / "auto-26.json", system="Ubuntu 26.04 LTS"))
             for path, number in zip(autos, ("24.04", "26.04"), strict=True):
                 self.change(path, lambda found: found.update(
-                    os_version_id=number, commit=head(self.repo), version=VERSION, desktop_check="desktop checked"))
+                    os_version_id=number, version=VERSION, desktop_check="desktop checked"))
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             try:
                 ended = release.run_release(
@@ -7039,7 +7527,7 @@ class Arm64ReleaseTests(unittest.TestCase):
         self.assertEqual(ended, code)
         return out
 
-    def refused(self, says: str, day: Path | None, **how: bool) -> None:
+    def refused(self, says: str, day: Path | None, **how: object) -> None:
         with self.assertRaises(release.ReleaseError) as stopped:
             self.go(day, **how)
         self.assertIn(says, str(stopped.exception))
@@ -7183,11 +7671,50 @@ class Arm64ReleaseTests(unittest.TestCase):
             ("a trial of the tool", lambda day: (day / numbers).write_text("A TRIAL OF THE TOOL, which proves nothing\n"), "which is no result"),
         ])
 
+    def test_a_day_counts_for_a_later_commit_only_when_nothing_but_pages_has_changed(self) -> None:
+        day = self.day()
+        self.page("docs/new.md", "# New\n")
+        self.go(day)
+        # Files for the program and its tests, and notes beside the tests, are no pages.
+        for name in ("tests/new.rs", "docs/schema/new.json", "tests/folder/orders.md"):
+            with self.subTest(name):
+                self.page(name, "x\n")
+                self.refused("step 08-prove was made with commit", day)
+                git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+        self.page("tests/new.rs", "")
+        self.go(self.day())
+        self.page("LICENSE", "Another licence\n")
+        self.refused("step 08-prove was made with commit", day)
+
+    def test_repeated_rows_of_the_server_take_the_place_of_those_of_the_day(self) -> None:
+        """A page changes the results of the tests that read it, and they can run again there alone."""
+        day = self.day()
+        table = day / "09-table/files/release-results.json"
+        again = self.base / "again.json"
+        shutil.copy(table, again)
+        self.change(again, lambda found: found.update(
+            results=found["results"][:1], some_rows=True, time="2026-12-15T06:00:00Z"))
+        self.change(table, lambda found: found["results"][0].update(result="failed"))
+        self.refused("Arm64: failed automated requirement", day)
+        page = (self.go(day, again=again) / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("- **Ran again alone:** Auto req one (Ubuntu 24.04.2 LTS: failed at `2026-12-14T06:00:00Z`, then "
+                      "passed at `2026-12-15T06:00:00Z`).", page)
+        self.assertIn("| 1 | Auto req one | passed |", page)
+        with mock.patch.object(release.evidence, "PAGE_TESTS", ("foo",)):
+            self.page("docs/new.md", "# New\n")
+            self.refused("Arm64: automated results (Ubuntu 24.04.2 LTS): 1 row(s) have to run again, because docs/new.md has "
+                         "changed: Auto req one", day, again=again)
+            self.change(again, lambda found: found.update(tests_tree=head(self.repo, "HEAD^{tree}")))
+            self.go(day, again=again)
+        # Without the day there is no whole table to which they belong.
+        with mock.patch.object(release, "ARM64_HEADING", "## Nothing"):
+            self.refused("need the results of the whole table of the same system", None, again=again)
+
     def test_an_archive_that_is_not_the_right_one_for_arm64_is_refused(self) -> None:
         for fault, says in (
             ("MACHINE = 62", "sandyard-wall is not a 64-bit Arm64 program"),
             ('SWITCH = "0"', "not built with Arm64 support switched on"),
-            ('COMMIT = "f" * 40', "sandyard does not carry the commit"),
+            ('SOURCE = "f" * 40', "sandyard does not carry its source"),
             ('NONO = "1" * 64', "nono-needed does not name the Arm64 program"),
             ('TARGET = "x86_64-unknown-linux-gnu"', "THIRD-PARTY-LICENSES.txt was not made for Arm64"),
             (f"EXTRA = {release.TRIAL_BUILD_MARKER!r}", "trial marker"),

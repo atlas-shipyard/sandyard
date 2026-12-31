@@ -39,6 +39,9 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "packaging"))
+import evidence  # noqa: E402
+
 PLACE = ROOT / "target" / "debian-session"
 SANDYARD = Path.home() / ".local/bin/sandyard"
 UID = os.getuid()
@@ -50,7 +53,7 @@ SERVER, HOST = "51.15.20.30", "shop.example"
 GIT = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
 LIMITS = ["--memory", "512M", "--max-processes", "128", "--cpus", "1", "--time-limit", "1h"]
 ENCRYPTED, PRIVATE = b"sandyard-secret-v1:systemd-creds\n", b"sandyard-secret-v1:raw\n"
-VERSION_LINE_RE = re.compile(r"^sandyard\s+([0-9]+\.[0-9]+\.[0-9]+(?:-dev)?)\s+\(([0-9a-f]{12})\)$")
+VERSION_LINE_RE = re.compile(r"^sandyard\s+([0-9]+\.[0-9]+\.[0-9]+(?:-dev)?)\s+\(source ([0-9a-f]{12})\)$")
 SESSION_CHECKS = ("logout", "linger", "restart", "encryption")
 
 # The agent. It notes what it finds from earlier runs, saves work of its own, uses the key, and then
@@ -135,6 +138,8 @@ def until(what: str, seconds: float, question: Callable[[], object]) -> object:
 
 def quiet(*command: object, **options: object) -> subprocess.CompletedProcess:
     """Runs a program and keeps what it says."""
+    if command[0] == "git":
+        options.setdefault("env", evidence.git_env())
     return subprocess.run([str(c) for c in command], capture_output=True, **options)
 
 
@@ -829,7 +834,7 @@ def os_info(os_release: str) -> tuple[str, str, str]:
 
 
 def installed_binary_info(current: Path) -> dict[str, str]:
-    """Checksums, version, and commit of the installed sandyard and sandyard-wall."""
+    """Checksums, version, and source of the installed sandyard and sandyard-wall."""
     sandyard = current / "sandyard"
     wall = current / "sandyard-wall"
     sum_s = hashlib.sha256(sandyard.read_bytes()).hexdigest()
@@ -848,10 +853,15 @@ def installed_binary_info(current: Path) -> dict[str, str]:
     assert match is not None
     return {
         "version": match.group(1),
-        "commit": match.group(2),
+        "source": match.group(2),
         "sandyard_sha256": sum_s,
         "sandyard_wall_sha256": sum_w,
     }
+
+
+def tests_tree() -> str:
+    """The Git tree of the files here, or nothing when they are not exactly those of a commit."""
+    return evidence.clean_tree(ROOT)
 
 
 def the_same_installation(state: dict[str, object]) -> dict[str, str]:
@@ -869,6 +879,7 @@ def build_session_result(
     kernel: str,
     desktop: bool,
     when: str,
+    tree: str = "",
 ) -> dict[str, object]:
     """Small JSON evidence record consumed by packaging/release.py --session."""
     pretty, os_id, version_id = os_info(os_release)
@@ -883,7 +894,9 @@ def build_session_result(
         "kernel": kernel,
         "time": when,
         "version": str(state.get("version", "")),
-        "commit": str(state.get("commit", "")),
+        "source": str(state.get("source", "")),
+        # packaging/release.py takes this for a later commit too when this script is the same there.
+        "tests_tree": tree,
         "sandyard_sha256": str(state.get("sandyard_sha256", "")),
         "sandyard_wall_sha256": str(state.get("sandyard_wall_sha256", "")),
         "checks": list(SESSION_CHECKS),
@@ -902,6 +915,8 @@ def before_restart(archive: Path) -> None:
         say("before installation: no active user manager, checking the bus at login")
     PLACE.mkdir(parents=True, mode=0o700)
     without_kvm()
+    # The files from before the first check, not those that are here when the last one has passed.
+    tree = tests_tree()
     say("installing the archive")
     print(must("sh", ROOT / "packaging/install.sh", archive.resolve()), flush=True)
     binary_info = installed_binary_info(Path.home() / ".local/lib/sandyard/current")
@@ -997,6 +1012,7 @@ def before_restart(archive: Path) -> None:
     login.log_out()
     owner.goes_on(run, "work-3")
     state = {"boot": boot(), "keys": keys, "marker": marker, "run": run, "step": owner.step(),
+             "tests_tree": tree if tree == tests_tree() else "",
              "secret": hashlib.sha256(owner.secret.read_bytes()).hexdigest(), **binary_info}
     with open(PLACE / "state.json", "x", opener=lambda p, f: os.open(p, f, 0o600)) as f:
         json.dump(state, f)
@@ -1084,6 +1100,8 @@ def write_session_result(state: dict[str, object], out: Path | None) -> None:
         kernel=os.uname().release,
         desktop=Login.desktop,
         when=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        # Both parts ran from the same files, or nobody can say from which.
+        tree=tree if (tree := tests_tree()) == state.get("tests_tree") else "",
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -1100,6 +1118,8 @@ def main() -> int:
     after.add_argument("--out", type=Path, default=None, help="Path to write JSON result for packaging/release.py --session.")
     part.add_parser("serve", help=argparse.SUPPRESS)
     options = parser.parse_args()
+    if options.part == "after-restart" and options.out and (why := evidence.bad_place(ROOT, options.out)):
+        parser.error(f"--out: {why}")
     if options.part != "serve":
         a_machine_to_throw_away()
     try:

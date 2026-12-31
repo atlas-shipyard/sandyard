@@ -546,6 +546,7 @@ fn measure_handover() {
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         };
         yards::write_copy_metadata(&layout.copy_meta_file, &meta).unwrap();
         let size = if fixture == "large" { 150 << 20 } else { 8 };

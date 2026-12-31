@@ -19,6 +19,7 @@
       "additionalProperties": false,
       "required": [
         "keys",
+        "secret_values_checked",
         "unretired_legacy"
       ],
       "properties": {
@@ -43,7 +44,7 @@
                 "type": "string"
               },
               "state": {
-                "description": "A missing or empty secret file for a binding gives missing-secret.",
+                "description": "For a binding, missing-secret means the file is absent, lacks a recognized header or data after it, or exceeds the reader's size limit. Ready describes the binding and file checks. The value can still be incomplete or unreadable.",
                 "type": "string",
                 "enum": [
                   "ready",
@@ -117,6 +118,10 @@
               }
             }
           }
+        },
+        "secret_values_checked": {
+          "description": "Listing checks file headers and sizes without reading or decrypting key values.",
+          "const": false
         },
         "unretired_legacy": {
           "type": "array",

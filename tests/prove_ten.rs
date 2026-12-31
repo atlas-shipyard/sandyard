@@ -10,6 +10,7 @@ mod helpers;
 
 use helpers::{
     failpoints::{roles, until},
+    memory::{free_mib, wait_for_memory},
     owner::{Owner, property},
     prove::{LastOrder, Work, nothing_is_left, place, services, traced},
     terminal::{Guard, Window},
@@ -201,13 +202,6 @@ fn hold_memory(mib: u64) -> Guard {
     child
 }
 
-fn free_mib() -> u64 {
-    let text = fs::read_to_string("/proc/meminfo").unwrap();
-    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"));
-    let kib = line.unwrap().trim().strip_suffix(" kB").unwrap();
-    kib.parse::<u64>().unwrap() / 1024
-}
-
 /// The plain part, the ten and the summary, as every user has them. Nothing goes to another computer.
 #[test]
 fn a_user_sees_ten_yards_and_the_greedy_one_stopped_for_the_others() {
@@ -216,7 +210,7 @@ fn a_user_sees_ten_yards_and_the_greedy_one_stopped_for_the_others() {
 
 /// About five minutes: `cargo test --test prove_ten -- --ignored`.
 #[test]
-#[ignore = "it takes five minutes"]
+#[ignore = "not in ci.yml: tests/release/run.py runs it, because it takes five minutes"]
 fn as_long_as_for_a_user() {
     whole_try("", 160);
 }
@@ -454,20 +448,23 @@ fn memory_that_is_held_outside_comes_first() {
     let _last = LastOrder(&place);
     fs::write(owner.base.join("fail"), SHORT).unwrap();
     // On a large computer the test would have to take too much.
-    if free_mib() > 20_000 {
+    let (available, usable_before) = free_mib();
+    if available > 20_000 {
         return println!("this computer has too much memory for this test");
     }
-    let held = hold_memory(free_mib() - 1_600);
+    let held = hold_memory(available - 1_600);
     let (code, out, err) = Try::start(&mut ten(&owner, &["--yes"])).end();
     drop(held);
     assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
     assert!(err.contains("MiB of free memory here, and this computer has"));
     assert!(err.contains("Nothing was started.") && !place.exists());
 
+    wait_for_memory(usable_before);
     let mut late = Try::start(&mut ten(&owner, &["--yes", "--json"]));
     late.comes_to(4);
     // Below what the ten leave, and above what would end anything of the system.
-    let held = hold_memory(free_mib() - 620);
+    let (available, _) = free_mib();
+    let held = hold_memory(available - 620);
     let answers = late.answers();
     drop(held);
     assert_eq!(words(&answers)[0], "invalid");
@@ -599,6 +596,36 @@ fn without_the_watch_nothing_is_called_stopped() {
     assert!(why.contains("nobody stopped it"), "{why}");
     assert!(!why.contains("stopped for the others"), "{why}");
     nothing_is_left(&owner);
+}
+
+#[test]
+fn ctrl_c_reports_a_folder_that_could_not_be_removed() {
+    let _turn = turn();
+    let Some(owner) = Owner::new() else { return };
+    let place = place(&owner);
+    let _last = LastOrder(&place);
+    fs::write(owner.base.join("fail"), SHORT).unwrap();
+    let mut started = Try::start(&mut ten(&owner, &["--yes"]));
+    started.comes_to(3);
+    let extra = place.join("unexpected");
+    fs::write(&extra, "keep").unwrap();
+    started.child.signal(libc::SIGINT);
+    assert_eq!(started.child.end().signal(), Some(libc::SIGINT));
+    assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
+    fs::remove_file(extra).unwrap();
+    let mut next = Try::start(&mut ten(&owner, &["--yes"]));
+    next.comes_to(3);
+    next.child.signal(libc::SIGINT);
+    assert_eq!(next.child.end().signal(), Some(libc::SIGINT));
+    nothing_is_left(&owner);
+    let text = started.said();
+    assert!(
+        text.contains("Not everything of this try could be removed from"),
+        "{text}"
+    );
+    assert!(text.contains(place.to_str().unwrap()), "{text}");
+    assert!(text.contains("Look at it, and move it away"), "{text}");
+    assert!(!text.contains("The next `sandyard prove`"), "{text}");
 }
 
 /// In each part of the try, Ctrl-C leaves nothing. After a kill the yards end by themselves, and the

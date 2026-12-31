@@ -1,8 +1,5 @@
 //! Pages must name command lines that the parser takes.
 //!
-//! Open, because this task does not change the refusals page:
-//! - `docs/refusals.md`: `sandyard allow --until-stop`
-//!
 //! A quoted argument with spaces is split at those spaces.
 //! The messages of the source are not checked here: that reader does not fit in 350 lines.
 
@@ -15,7 +12,6 @@ use std::path::{Path, PathBuf};
 
 const TOKEN: &str = "v1.0123456789abcdef0123456789abcdef.1700000000000.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const SKIP: &[(&str, &str)] = &[("docs/refusals.md", "sandyard allow --until-stop")];
 
 fn placeholder(w: &str) -> &str {
     match w {
@@ -265,9 +261,7 @@ fn check(found: &[(String, usize, String)]) {
     let (vis, hid) = names();
     let (mut fail, mut n, mut seen) = (Vec::new(), 0, BTreeSet::new());
     for (file, line, text) in found {
-        if SKIP.iter().any(|(f, t)| f == file && t == text)
-            || !seen.insert((file.clone(), *line, text.clone()))
-        {
+        if !seen.insert((file.clone(), *line, text.clone())) {
             continue;
         }
         n += 1;

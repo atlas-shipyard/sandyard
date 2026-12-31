@@ -13,6 +13,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::report::Shown;
+use crate::test::record::{self, LastTest};
 
 pub const REFUSAL_EXIT_CODE: i32 = 1;
 
@@ -521,6 +522,49 @@ impl<'de> Deserialize<'de> for YardId {
     }
 }
 
+/// A validated SHA-256 worktree digest (64 lowercase hexadecimal digits), matching
+/// `ProjectIdentity::worktree_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct WorktreeId(String);
+
+impl WorktreeId {
+    pub fn new(raw: impl Into<String>) -> SandyardResult<Self> {
+        let s = raw.into();
+        if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(s))
+        } else {
+            Err(Refusal::new(
+                RefusalKind::InvalidRules,
+                "Invalid worktree identifier: expected 64 lowercase hexadecimal digits.",
+            ))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WorktreeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorktreeId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(|e| serde::de::Error::custom(e.message))
+    }
+}
+
+fn deserialize_some_worktree_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<WorktreeId>, D::Error> {
+    WorktreeId::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PresetKind {
@@ -616,6 +660,16 @@ impl SandyardPaths {
 
     pub fn review_repo_dir(&self, yard: &YardId) -> PathBuf {
         self.reviews_dir.join(yard.as_str())
+    }
+
+    /// The folders of the tests lie here, one for each run. No list of yards has them.
+    pub fn tests_dir(&self) -> PathBuf {
+        self.yards_dir.with_file_name("tests")
+    }
+
+    /// The folder of one test, with its lock, its duplicate and its home, see [`crate::test`].
+    pub fn test_dir(&self, run_id: &RunId) -> PathBuf {
+        self.tests_dir().join(run_id.as_str())
     }
 
     pub fn run_log_path(&self, run_id: &RunId) -> PathBuf {
@@ -840,13 +894,16 @@ pub enum RunMode {
     /// A program waits for the end, see [`crate::task`]. When it says stop, the yard ends. When it is
     /// gone without a word, the run goes on, as an unattended one does.
     WaitedFor,
+    /// The agent's last commit is tested in a folder of its own, see [`crate::test`]. Always closed: no
+    /// server, sign-in or port, and nobody can open one or join in. It ends with its launcher.
+    Test,
 }
 
 impl RunMode {
     /// Whether the run goes on when its launcher is gone.
     pub fn goes_on_alone(self) -> bool {
         match self {
-            Self::Interactive => false,
+            Self::Interactive | Self::Test => false,
             Self::Unattended | Self::WaitedFor => true,
         }
     }
@@ -1485,6 +1542,71 @@ pub struct CopyMetadata {
     /// does not have it, and 0.5 passes over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunId>,
+    /// Only for `sandyard result`. No command decides anything by it, so a damaged one stops none: it is
+    /// [`LastLanding::NotKnown`]. Without it, no landing is recorded, for example after an older Sandyard has
+    /// written this note. That does not say that nothing has landed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "LastLanding::tolerant"
+    )]
+    pub last_landing: Option<LastLanding>,
+}
+
+/// The last landing of a copy by `land`, in its note and in `sandyard result --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "facts", rename_all = "kebab-case")]
+pub enum LastLanding {
+    Recorded(Box<LandingFacts>),
+    /// `land` was interrupted after Git had begun to change the branch, or it began with a mark that an earlier
+    /// one had left, or the record is damaged. When `land` is interrupted before Git begins, nothing has landed
+    /// and the record of the landing before stays. The empty value is the `null` in `facts`.
+    NotKnown(()),
+}
+
+/// What `land` knew when it landed. It does not change when the owner takes the commits back. The agent has
+/// chosen nothing in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingFacts {
+    pub yard: YardId,
+    pub worktree_id: WorktreeId,
+    pub base_commit: String,
+    pub head_commit: String,
+    /// Always true, because `land` takes nothing else.
+    pub shown_by_diff: bool,
+    /// The last test of the commits that landed: no field when no test was recorded, `null` when the last one
+    /// did not count for them, for example because it was about a newer commit.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "record::there"
+    )]
+    pub last_test: Option<Option<LastTest>>,
+}
+
+impl LastLanding {
+    /// Takes only what Sandyard can have written exactly so. If one part is wrong, nobody knows which one.
+    fn tolerant<'de, D: Deserializer<'de>>(field: D) -> Result<Option<Self>, D::Error> {
+        let there = serde_json::Value::deserialize(field)?;
+        let landing = Self::deserialize(&there).ok().filter(|landing| {
+            landing.fits_together()
+                && serde_json::to_value(landing).is_ok_and(|again| again == there)
+        });
+        Ok(Some(landing.unwrap_or(Self::NotKnown(()))))
+    }
+
+    fn fits_together(&self) -> bool {
+        let Self::Recorded(facts) = self else {
+            return true;
+        };
+        let commits = [&facts.base_commit, &facts.head_commit];
+        let test = facts.last_test.as_ref().and_then(Option::as_ref);
+        commits
+            .iter()
+            .all(|id| crate::sync::is_commit_id(id.as_bytes()))
+            && facts.shown_by_diff
+            && test.is_none_or(LastTest::fits_together)
+    }
 }
 
 /// 0.4 does not know what 0.5 keeps in a yard, and could delete work there. It expects yes or no in the
@@ -1783,6 +1905,13 @@ pub enum LogEvent {
         time: Timestamp,
         run_id: RunId,
         yard: YardId,
+        /// The copy's worktree identifier (`ProjectIdentity::worktree_id`), if recorded.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_some_worktree_id"
+        )]
+        worktree_id: Option<WorktreeId>,
         preset: Option<PresetKind>,
         version: String,
         allowed_servers: Vec<AllowedServer>,
@@ -2639,6 +2768,7 @@ mod tests {
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         };
         meta.invalidate_review();
         assert_eq!(meta.offers, ["ccc"]);

@@ -1140,7 +1140,7 @@ fn did_not_end(name: &str, status: ExitStatus) -> Refusal {
 }
 
 /// A file in memory. Unlike a pipe, it holds nobody up and does not care who is still alive.
-fn memory(content: &[u8]) -> io::Result<File> {
+pub(crate) fn memory(content: &[u8]) -> io::Result<File> {
     // SAFETY: the name is a C string, and the call has no other memory argument.
     let fd = unsafe { libc::memfd_create(c"sandyard-git".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {

@@ -1649,6 +1649,7 @@ mod owner_bundle {
                 has_git_lfs: false,
                 neutral_author: false,
                 last_run: None,
+                last_landing: None,
             };
             write_copy_metadata(&meta_file, &meta).unwrap();
             project.clear();

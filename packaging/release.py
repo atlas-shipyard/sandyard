@@ -11,11 +11,28 @@ there. The commit that is released changes only these lines, and it comes before
   - ` (unreleased)` goes from the top section of CHANGELOG.md.
 
 The next change after the release puts a new section with ` (unreleased)` on top of CHANGELOG.md and its
-number with `-dev` in the same places. The test `the_version_says_whether_it_is_released` in
-tests/docs.rs is red until these lines fit together.
+number with `-dev` in the same places. The test `docs::the_version_says_whether_it_is_released` is red
+until these lines fit together.
 
 Pass `--auto` once per tested system (default: one file, `<repo>/target/release-results.json`),
 and `--session` for JSON result files written by `tests/release/debian_session.py after-restart`.
+
+The results do not have to be from the commit that is released. They count for it as long as the program is
+built from the same files and only pages or single tests have changed since. packaging/evidence.py has this
+rule, and this script refuses every result that does not count by it. So after a change:
+
+  1. python3 packaging/evidence.py OLD --rows target/again.txt
+     OLD is the commit of the results. It says what has to run again. Only with exit code 3 is that a part, and
+     only then the file with its rows is there. With 4 everything runs again, without --rows.
+  2. Commit first, then on each system: tests/release/run.py --archive ARCHIVE --rows target/again.txt --out target/again.json
+     The archive is the one that was tested: the new commit gives the same bytes.
+     When what starts the machine puts a workflow of its own beside those of the commit, name it with
+     --added-workflow NAME.yml, there and in the first run. Without that no result counts for any commit.
+  3. Give target/again.json here with one more --auto, beside the first results of that system. Its rows take the place of
+     the old ones. The rows of the Arm64 server go in the same way, beside --arm64.
+
+A red row can be repeated in the same way, once. The release page then names it with both ends. A second
+repeat of a row while nothing has changed for it is refused: a test that passes at the third try shows nothing.
 
 With `--arm64 DAY` the release also gets the archive for Arm64 and the installer that accepts both
 kinds of computer. DAY is the folder with the results of the test day on the Arm64 server: one folder
@@ -42,8 +59,10 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
+from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import getpass
 import hashlib
 import importlib.util
@@ -61,6 +80,74 @@ import tarfile
 import tempfile
 import tomllib
 
+
+def _load_sibling(mod_name: str, filename: str):
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = sys.modules[mod_name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+evidence = _load_sibling("sandyard_evidence", "evidence.py")
+first_try_judge = _load_sibling("sandyard_first_try_judge", "first_try_judge.py")
+FIRST_TRY_INVALIDATING_FILES = (
+    "docs/install.md",
+    "packaging/install.sh",
+    "packaging/first_try.py",
+    "packaging/first_try_judge.py",
+)
+FIRST_TRY_MAX_AGE_DAYS = 3
+LAST_FULL_RELEASE_FILE = "packaging/last-full-release.txt"
+# The fast gate is authorized only for 0.7.x and 0.8.x (building on full release 0.6.0); 0.9.0 is the next full milestone release.
+FAST_ALLOWED_MINORS: dict[tuple[int, int], str] = {
+    (0, 7): "0.6.0",
+    (0, 8): "0.6.0",
+}
+GATE_MODEL_FAMILIES: tuple[str, ...] = ("claude", "gpt", "gemini", "grok")
+FAST_UBUNTU_SLOTS = ("ubuntu-24.04", "ubuntu-26.04")
+MEASURE_SYSTEMS: tuple[str, ...] = (
+    "arch",
+    "debian-13-desktop",
+    "debian-13-server",
+    "ubuntu-24.04",
+    "ubuntu-26.04",
+)
+FAST_FIRST_TRY_ORDER: tuple[tuple[str, str], ...] = (
+    ("arch", "Arch (official image)"),
+    ("debian-13-desktop", "Debian 13 (desktop, from server image)"),
+    ("debian-13", "Debian 13 (server)"),
+    ("ubuntu-24.04", "Ubuntu 24.04"),
+    ("ubuntu-26.04", "Ubuntu 26.04"),
+)
+
+# Narrow list of ordinary program files (with one word why); pages sit outside program-files.txt.
+# Every other file in packaging/program-files.txt counts as protected.
+FAST_ORDINARY_PROGRAM_FILES: dict[str, str] = {
+    "LICENSE": "notice",
+    "src/prove/curves.txt": "curves",
+}
+
+# Resource-limit and measurement-sensitive files: changing any of these (or a directory split
+# under <stem>/) requires judged tests/release/measure.py results for this commit across all five systems.
+FAST_MEASURE_PATHS: tuple[str, ...] = (
+    "src/budget.rs",
+    "src/memory.rs",
+    "src/reserve.rs",
+    "src/rules.rs",
+    "src/run.rs",
+    "src/service.rs",
+    "src/supervisor.rs",
+    "src/test.rs",
+    "src/timeout.rs",
+    "src/types.rs",
+)
+MEASURE_START_REQ = "A quick start adds at most 0.4s typical and 0.5s at 95th percentile"
+MEASURE_MEMORY_REQ = "Idle memory after 30 seconds is at most 45 MiB"
+CARGO_VERSION_LINE_RE = re.compile(r'^version = "[0-9]+\.[0-9]+\.[0-9]+(?:-dev)?"$')
+VERSION_TAG_RE = re.compile(r"^v([0-9]+\.[0-9]+\.[0-9]+)$")
+
 ARCHIVE_NAME = "sandyard-x86_64-linux.tar.gz"
 CHECKSUM_NAME = f"{ARCHIVE_NAME}.sha256"
 ARM64_ARCHIVE_NAME = "sandyard-aarch64-linux.tar.gz"
@@ -71,9 +158,11 @@ SOURCE_NAME = "release-source.json"
 # What tests/release/run.py writes for a test whose start counts: the program of the archive, only a wall helper,
 # no Sandyard at all, or the test program itself under another name. Everything else is refused.
 COUNTED_STARTS = ("archive", "wall_only", "none", "test_program")
-SOURCE_KEYS = ("commit", "version", "archive_sha256", "tree")
+SOURCE_KEYS = ("commit", "version", "archive_sha256", "tree", "source")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-COMMIT_PREFIX_RE = re.compile(r"^[0-9a-f]{12}$")
+UTC_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+# What `sandyard --version` prints of the checksum of the source.
+SOURCE_PREFIX_RE = re.compile(r"^[0-9a-f]{12}$")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 DOCS_URL = "https://github.com/atlas-shipyard/sandyard/blob/main/docs/"
 README_URL = "https://github.com/atlas-shipyard/sandyard/blob/main/README.md"
@@ -171,6 +260,7 @@ SESSION_REQUIRED_CHECKS = ("logout", "linger", "restart", "encryption")
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_INCOMPLETE = 3
+EXIT_REHEARSAL = 4
 
 KNOWN_LIMITS: tuple[tuple[str, str, str], ...] = (
     (
@@ -324,6 +414,18 @@ class BuiltArchive:
     nono_sha256: str
     pixi_version: str
     pixi_sha256: str
+    # The checksum of the files that it is built from.
+    source: str = ""
+
+
+@dataclass(frozen=True)
+class RowEnd:
+    """How one run of a row ended."""
+
+    time: str
+    result: str
+    # The Git tree with the tests that ran.
+    tests_tree: str
 
 
 @dataclass(frozen=True)
@@ -338,9 +440,19 @@ class AutoResults:
     os_id: str = ""
     os_version_id: str = ""
     desktop_check: str = ""
-    commit: str = ""
+    source: str = ""
     version: str = ""
     arch: str = ""
+    # The Git tree with the tests that ran.
+    tests_tree: str = ""
+    # Only the rows that had to run again.
+    some_rows: bool = False
+    # Every end of the rows that ran again, the first one first. Only with_repeated_rows writes this.
+    ends: dict[str, tuple[RowEnd, ...]] = field(default_factory=dict)
+
+    def tree_of(self, requirement: str) -> str:
+        """The Git tree with the tests from which the result of this row is."""
+        return self.ends[requirement][-1].tests_tree if requirement in self.ends else self.tests_tree
 
 
 @dataclass(frozen=True)
@@ -374,10 +486,62 @@ class SessionResults:
     kernel: str
     time: str
     version: str
-    commit: str
+    source: str
     sandyard_sha256: str
     sandyard_wall_sha256: str
     checks: tuple[str, ...]
+    tests_tree: str = ""
+    archive_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class GateCiRun:
+    system: str
+    commit: str
+    result: str
+    passed: int
+    failed: int
+    output_sha256: str
+    steps: tuple[str, ...]
+    # The steps of each part, when the run was split into parts. None for one whole run of ci.yml.
+    parts: dict[str, tuple[str, ...]] | None = None
+
+
+@dataclass(frozen=True)
+class GateReading:
+    family: str
+    commit: str
+    verdict: str
+    report_sha256: str
+
+
+@dataclass(frozen=True)
+class GateResults:
+    ci: dict[str, GateCiRun]
+    writer_family: str
+    readings: tuple[GateReading, ...]
+
+
+@dataclass(frozen=True)
+class MeasureResults:
+    system: str
+    arch: str
+    source_tree: str
+    commit: str
+    archive_sha256: str
+    sandyard_sha256: str
+    wall_sha256: str
+    wanted_problems: tuple[str, ...]
+    start_verdict: str
+    memory_verdict: str
+    start_numbers: tuple[str, ...]
+    memory_numbers: tuple[str, ...]
+    start_exceeded: tuple[str, ...]
+    memory_exceeded: tuple[str, ...]
+    start_problems: tuple[str, ...]
+    memory_problems: tuple[str, ...]
+    old_commit: str = ""
+    old_archive_sha256: str = ""
 
 
 def load_release_run():
@@ -431,12 +595,15 @@ def slot_label(sys_key: str, kind: str) -> str:
     return sys_key
 
 
-def commit_matches(recorded: str, expected_commit: str) -> bool:
-    if COMMIT_RE.fullmatch(recorded):
-        return recorded == expected_commit
-    if COMMIT_PREFIX_RE.fullmatch(recorded):
-        return recorded == expected_commit[:12]
-    return False
+def source_matches(recorded: str, expected: str) -> bool:
+    return bool(SOURCE_PREFIX_RE.fullmatch(recorded)) and recorded == expected[:12]
+
+
+def source_of(repo: Path, commit: str) -> str:
+    try:
+        return evidence.source_digest(repo, commit)
+    except evidence.Unknown as exc:
+        raise ReleaseError(f"It is not known what {commit} is built from: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -461,11 +628,10 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def git_env() -> dict[str, str]:
-    env = os.environ.copy()
+    env = evidence.git_env()
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
-    env["LC_ALL"] = "C"
     env["GIT_CONFIG_COUNT"] = "2"
     env["GIT_CONFIG_KEY_0"] = "maintenance.auto"
     env["GIT_CONFIG_VALUE_0"] = "false"
@@ -562,16 +728,25 @@ def check_no_trial_build_config(repo: Path, commit: str) -> None:
         )
 
 
+REHEARSAL_BANNER = (
+    "> **Rehearsal only.** This page was produced in rehearsal mode and is not a published release."
+)
+
+
 def check_page_version(page_text: str, version: str, rehearsal: bool) -> None:
     heading = f"# Sandyard {version}" + (" (rehearsal)" if rehearsal else "")
     first = page_text.split("\n", 1)[0]
     if first != heading:
         raise ReleaseError(f"The release page begins with {first!r}, not {heading!r}.")
+    if rehearsal and REHEARSAL_BANNER not in page_text:
+        raise ReleaseError("Rehearsal page is missing the rehearsal banner.")
+    if not rehearsal and REHEARSAL_BANNER in page_text:
+        raise ReleaseError("Non-rehearsal page contains the rehearsal banner.")
 
 
 def source_text(built: "BuiltArchive", version: str, tree: str) -> str:
     """The small file that publish.py takes: what was built, and from which source."""
-    values = dict(zip(SOURCE_KEYS, (built.commit, version, built.archive_sha256, tree)))
+    values = dict(zip(SOURCE_KEYS, (built.commit, version, built.archive_sha256, tree, built.source)))
     return json.dumps(values, indent=2) + "\n"
 
 
@@ -587,16 +762,14 @@ def require_clean_checkout(repo: Path) -> str:
     return commit
 
 
-def load_requirements(path: Path) -> list[Requirement]:
-    if not path.is_file():
-        raise ReleaseError(f"Requirements table not found: {path}")
+def load_requirements_text(text: str, label: str) -> list[Requirement]:
     lines = [
         line.rstrip("\n")
-        for line in path.read_text(encoding="utf-8").splitlines()
+        for line in text.splitlines()
         if line.strip() and not line.startswith("#")
     ]
     if len(lines) < 2:
-        raise ReleaseError(f"Requirements table has no rows: {path}")
+        raise ReleaseError(f"Requirements table has no rows: {label}")
     rows: list[Requirement] = []
     seen: set[str] = set()
     for line in lines[1:]:
@@ -604,9 +777,9 @@ def load_requirements(path: Path) -> list[Requirement]:
         req = parts[0].strip()
         tests_str = parts[1].strip() if len(parts) > 1 else ""
         if not req:
-            raise ReleaseError(f"Empty requirement in {path}")
+            raise ReleaseError(f"Empty requirement in {label}")
         if req in seen:
-            raise ReleaseError(f"Duplicate requirement in {path}: {req}")
+            raise ReleaseError(f"Duplicate requirement in {label}: {req}")
         seen.add(req)
         if tests_str.startswith("needs a person:"):
             note = tests_str.partition(":")[2].strip()
@@ -614,19 +787,31 @@ def load_requirements(path: Path) -> list[Requirement]:
         else:
             tests = tuple(t.strip() for t in tests_str.split(",") if t.strip())
             if not tests:
-                raise ReleaseError(f"Requirement has no test names in {path}: {req}")
+                raise ReleaseError(f"Requirement has no test names in {label}: {req}")
             twice = sorted({t for t in tests if tests.count(t) > 1})
             if twice:
-                raise ReleaseError(f"Requirement names a test twice in {path}: {', '.join(twice)}: {req}")
+                raise ReleaseError(f"Requirement names a test twice in {label}: {', '.join(twice)}: {req}")
             tags = [t.strip() for t in parts[2].split(",")] if len(parts) > 2 else []
             counts = [t.removeprefix("cases:") for t in tags if t.startswith("cases:")]
             if counts and counts != [str(len(tests))]:
                 raise ReleaseError(
-                    f"Requirement says {', '.join(counts)} cases and names {len(tests)} tests in {path}: {req}"
+                    f"Requirement says {', '.join(counts)} cases and names {len(tests)} tests in {label}: {req}"
                 )
             cases = len(tests) if counts else 0
             rows.append(Requirement(text=req, tests=tests, needs_person=False, person_note="", cases=cases))
     return rows
+
+
+def load_requirements(path: Path) -> list[Requirement]:
+    if not path.is_file():
+        raise ReleaseError(f"Requirements table not found: {path}")
+    return load_requirements_text(path.read_text(encoding="utf-8"), str(path))
+
+
+def load_commit_requirements(repo: Path, commit: str) -> list[Requirement]:
+    """Read tests/release/requirements.tsv directly from the candidate commit."""
+    text = run_git(repo, "show", f"{commit}:{evidence.TABLE}")
+    return load_requirements_text(text, f"{commit[:12]}:{evidence.TABLE}")
 
 
 def refuse_arm64_switch_env(env: dict[str, str] | os._Environ[str] | None = None) -> None:
@@ -644,6 +829,7 @@ def read_commit_installer(repo: Path, commit: str) -> bytes:
     """Read packaging/install.sh directly from `commit` via git show."""
     proc = subprocess.run(
         ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(repo), "show", f"{commit}:packaging/{INSTALL_SCRIPT_NAME}"],
+        env=git_env(),
         capture_output=True,
         check=False,
     )
@@ -865,6 +1051,7 @@ def inspect_archive(
     checksum_bytes: bytes,
     commit: str,
     *,
+    source: str = "",
     installer_bytes: bytes | None = None,
 ) -> BuiltArchive:
     if installer_bytes is not None:
@@ -901,11 +1088,12 @@ def inspect_archive(
         nono_sha256=nono_line[1],
         pixi_version=pixi_line[0],
         pixi_sha256=pixi_line[1],
+        source=source,
     )
 
 
-def inspect_arm64_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str) -> BuiltArchive:
-    """Demand an archive for Arm64, with support switched on, from exactly this commit."""
+def inspect_arm64_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: str, *, source: str) -> BuiltArchive:
+    """Demand an archive for Arm64, with support switched on, from exactly this source."""
     members, names, actual_sha = unpack_archive(archive_bytes, checksum_bytes, ARM64_ARCHIVE_NAME)
     if tuple(sorted(names)) != EXPECTED_ARCHIVE_MEMBERS:
         raise ReleaseError(
@@ -920,13 +1108,13 @@ def inspect_arm64_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: s
     first = members["THIRD-PARTY-LICENSES.txt"].decode("utf-8", errors="replace").split("\n", 1)[0]
     if "(aarch64-unknown-linux-gnu)" not in first:
         problems.append(f"THIRD-PARTY-LICENSES.txt was not made for Arm64 ({first!r})")
-    commit_mark = f"SANDYARD_BUILD_COMMIT:{commit}\0".encode()
+    source_mark = f"SANDYARD_BUILD_SOURCE:{source}\0".encode()
     for name in ("sandyard", "sandyard-wall"):
         data = members[name]
         if len(data) < 20 or data[4] != 2 or _elf_machine(data) != ELF_EM_AARCH64:
             problems.append(f"{name} is not a 64-bit Arm64 program")
-        if data.count(b"SANDYARD_BUILD_COMMIT:") != 1 or data.count(commit_mark) != 1:
-            problems.append(f"{name} does not carry the commit {commit}")
+        if data.count(b"SANDYARD_BUILD_SOURCE:") != 1 or data.count(source_mark) != 1:
+            problems.append(f"{name} does not carry its source {source}")
         if TRIAL_BUILD_MARKER in data:
             problems.append(f"{name} contains the `{TRIAL_FEATURE}` trial marker")
     if (
@@ -947,6 +1135,7 @@ def inspect_arm64_archive(archive_bytes: bytes, checksum_bytes: bytes, commit: s
         nono_sha256=pins["nono"][1],
         pixi_version=pins["pixi"][0],
         pixi_sha256=pins["pixi"][1],
+        source=source,
     )
 
 
@@ -959,9 +1148,8 @@ def build_archive_twice(repo: Path, commit: str, *, arm64_installer: bytes | Non
     archive_name = ARM64_ARCHIVE_NAME if arm64 else ARCHIVE_NAME
     checksum_name = f"{archive_name}.sha256"
     refuse_arm64_switch_env()
+    source = source_of(repo, commit)
     build_env = os.environ.copy()
-    # The time of the commit, which publish.py records for `archive.sh --reproduce`.
-    build_env.pop("SOURCE_DATE_EPOCH", None)
     build_env.pop(ARM64_SWITCH_ENV, None)
     for key in list(build_env):
         if key in {
@@ -1037,7 +1225,8 @@ def build_archive_twice(repo: Path, commit: str, *, arm64_installer: bytes | Non
         )
     if sum1 != sum2:
         raise ReleaseError("Two fresh builds produced different .sha256 files.")
-    return inspect_arm64_archive(arc1, sum1, commit) if arm64 else inspect_archive(arc1, sum1, commit)
+    inspect = inspect_arm64_archive if arm64 else inspect_archive
+    return inspect(arc1, sum1, commit, source=source)
 
 
 def is_single_line(value: object) -> bool:
@@ -1059,11 +1248,11 @@ def parse_auto_results(path: Path) -> AutoResults:
         if not is_single_line(raw.get(key)):
             problems.append(f"automated results: missing or invalid {key}")
     optional_str: dict[str, str] = {}
-    for key in ("archive_sha256", "os_id", "os_version_id", "desktop_check", "commit", "version", "arch"):
+    for key in ("archive_sha256", "os_id", "os_version_id", "desktop_check", "source", "version", "arch", "tests_tree"):
         val = raw.get(key)
         if val is None:
             optional_str[key] = ""
-        elif key == "os_version_id" and val == "":
+        elif key in ("os_version_id", "tests_tree") and val == "":
             optional_str[key] = ""
         elif is_single_line(val):
             assert isinstance(val, str)
@@ -1072,8 +1261,8 @@ def parse_auto_results(path: Path) -> AutoResults:
             problems.append(f"automated results: invalid {key}")
             optional_str[key] = ""
     raw_rows = raw.get("results")
-    if not isinstance(raw_rows, list):
-        problems.append("automated results: 'results' must be a list")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        problems.append("automated results: 'results' must be a non-empty list")
         raise ReleaseError(problems)
 
     rows: dict[str, dict[str, object]] = {}
@@ -1088,6 +1277,10 @@ def parse_auto_results(path: Path) -> AutoResults:
         assert isinstance(req, str)
         if req in rows:
             problems.append(f"automated results: duplicate requirement: {req}")
+            continue
+        if "tests_tree" in entry:
+            # run.py names the tree once, for all rows of a file.
+            problems.append(f"automated results: a single row names the files of its tests: {req}")
             continue
         rows[req] = entry
 
@@ -1104,10 +1297,1200 @@ def parse_auto_results(path: Path) -> AutoResults:
         os_id=optional_str["os_id"],
         os_version_id=optional_str["os_version_id"],
         desktop_check=optional_str["desktop_check"],
-        commit=optional_str["commit"],
+        source=optional_str["source"],
         version=optional_str["version"],
         arch=optional_str["arch"],
+        tests_tree=optional_str["tests_tree"],
+        some_rows=raw.get("some_rows", False) is not False,
     )
+
+
+def with_repeated_rows(repo: Path, autos: Sequence[AutoResults]) -> list[AutoResults]:
+    """One result for each system: the whole table, with the rows that ran again later in the place of the old ones.
+
+    The last run of a row counts, also when it is the one that failed. A row can run again as often as something
+    has changed for it by the rule of packaging/evidence.py, and once without a change.
+    """
+    def system(auto: AutoResults) -> tuple[str, ...]:
+        return (auto.os_id, auto.os_version_id, auto.desktop_check, auto.arch)
+
+    def check_named(auto: AutoResults) -> None:
+        if not UTC_TIME_RE.fullmatch(auto.time):
+            raise ReleaseError(f"The results of {auto.system} say {auto.time!r}, and that is no time like 2026-01-31T12:00:00Z.")
+        try:
+            if not COMMIT_RE.fullmatch(auto.tests_tree):
+                raise evidence.Unknown("no tree")
+            evidence.tree_of(repo, auto.tests_tree)
+        except evidence.Unknown as exc:
+            raise ReleaseError(
+                f"The results of {auto.system} at {auto.time} do not name the files of their tests, or this repository does "
+                f"not have them ({exc}). So nothing says why its rows ran again."
+            ) from exc
+
+    whole = [auto for auto in autos if not auto.some_rows]
+    since: dict[tuple[str, str], object] = {}
+    for more in sorted((auto for auto in autos if auto.some_rows), key=lambda auto: auto.time):
+        places = [at for at, auto in enumerate(whole) if system(auto) == system(more)]
+        if len(places) != 1:
+            raise ReleaseError(
+                f"The repeated rows of {more.system} ({more.desktop_check or 'desktop not named'}) need the results of the "
+                f"whole table of the same system beside them, once, and there are {len(places)}."
+            )
+        first = whole[places[0]]
+        for what in ("archive_sha256", "sandyard_sha256", "sandyard_wall_sha256", "source", "version"):
+            if getattr(first, what) != getattr(more, what):
+                raise ReleaseError(
+                    f"The repeated rows of {more.system} are about another program than its whole table: {what} is "
+                    f"{getattr(more, what) or '(empty)'}, and not {getattr(first, what) or '(empty)'}."
+                )
+        check_named(first)
+        check_named(more)
+        if more.time <= first.time:
+            raise ReleaseError(f"The repeated rows of {more.system} are not later than its whole table.")
+        ends = dict(first.ends)
+        for name, row in more.rows.items():
+            if name not in first.rows:
+                raise ReleaseError(f"The repeated rows of {more.system} have one that its whole table does not have: {name}")
+            before = ends.get(name) or (RowEnd(first.time, str(first.rows[name].get("result")), first.tests_tree),)
+            tests = [test for one in (first.rows[name], row) for test in one.get("tests") or () if isinstance(test, str)]
+            same = []
+            for end in before:
+                trees = end.tests_tree, more.tests_tree
+                if trees not in since:
+                    since[trees] = evidence.again(repo, *trees)
+                if not since[trees].why(*tests):
+                    same.append(end)
+            if len(same) > 1:
+                raise ReleaseError(
+                    f"A row of {more.system} ran again more than once, and nothing had changed for it: {name} "
+                    f"({', '.join(f'{end.result} at {end.time}' for end in same)}, and {row.get('result')} at {more.time}). "
+                    "Find the reason, or run the whole table again."
+                )
+            ends[name] = (*before, RowEnd(more.time, str(row.get("result")), more.tests_tree))
+        whole[places[0]] = replace(first, rows=first.rows | more.rows, ends=ends)
+    return whole
+
+
+def repeated_after_red(req: Requirement, autos: Sequence[AutoResults]) -> str:
+    """The ends of this row on each system where an earlier one was not green, or nothing."""
+    return "; ".join(
+        f"{auto.system}: " + ", then ".join(f"{end.result} at `{end.time}`" for end in ends)
+        for auto in autos
+        if (ends := auto.ends.get(req.text)) and any(end.result != "passed" for end in ends)
+    )
+
+
+def check_still_counts(
+    repo: Path,
+    commit: str,
+    requirements: list[Requirement],
+    autos: Sequence[AutoResults],
+    sessions: Sequence[SessionResults] = (),
+) -> None:
+    """Refuse every result whose tests are other ones in this commit, by the rule of packaging/evidence.py."""
+    known: dict[str, object] = {}
+
+    def since(tree: str):
+        if tree not in known:
+            known[tree] = evidence.again(repo, tree, commit) if COMMIT_RE.fullmatch(tree) else evidence.Again(
+                everything="the results do not name the files of their tests")
+        return known[tree]
+
+    problems: list[str] = []
+    for auto in autos:
+        stale: dict[str, list[str]] = {}
+        for req in requirements:
+            row = auto.rows.get(req.text)
+            if row is None or req.needs_person:
+                continue
+            tests = row.get("tests")
+            names = [t for t in tests if isinstance(t, str)] if isinstance(tests, list) else []
+            if why := since(auto.tree_of(req.text)).why(*req.tests, *names):
+                stale.setdefault(why, []).append(req.text)
+        for why, names in stale.items():
+            shown = "; ".join(names[:3]) + (f"; and {len(names) - 3} more" if len(names) > 3 else "")
+            problems.append(f"automated results ({auto.system}): {len(names)} row(s) have to run again, because {why}: {shown}")
+    for sess in sessions:
+        if why := since(sess.tests_tree).why():
+            problems.append(f"session results ({sess.kind}) have to run again, because {why}")
+    if problems:
+        raise ReleaseError([*problems, "`python3 packaging/evidence.py OLD` says how."])
+
+
+def _blob_oid(repo: Path, commit: str, rel_path: str) -> str:
+    try:
+        out = evidence.git(repo, "ls-tree", "-z", "--full-tree", commit, "--", rel_path)
+    except evidence.Unknown as exc:
+        raise ReleaseError(f"first-try: could not read {rel_path} at {commit[:12]}: {exc}") from exc
+    entries = [e for e in out.split(b"\0") if e]
+    if len(entries) != 1:
+        raise ReleaseError(f"first-try: {rel_path} is missing at commit {commit[:12]}")
+    header = entries[0].split(b"\t", 1)[0].decode("ascii", errors="replace").split()
+    if len(header) != 3 or header[1] != "blob":
+        raise ReleaseError(f"first-try: {rel_path} at {commit[:12]} is not a regular file")
+    return header[2]
+
+
+def validate_first_try_results(
+    repo: Path,
+    commit: str,
+    built: BuiltArchive,
+    install_sha256: str,
+    first_try_dir: Path,
+    previous_version: str,
+    previous_sha256: str,
+    *,
+    expected_version: str | None = None,
+    max_age_days: float = FIRST_TRY_MAX_AGE_DAYS,
+    now=None,
+) -> dict[str, dict]:
+    """Validate the five official-image first-try JSON files using first_try_judge and evidence.py."""
+    if not first_try_dir.is_dir():
+        raise ReleaseError(f"first-try: --first-try path is not a directory: {first_try_dir}")
+    if not first_try_judge.SEMVER_RE.fullmatch(previous_version):
+        raise ReleaseError(f"first-try: invalid --previous-version {previous_version!r}")
+    if not HEX64_RE.fullmatch(previous_sha256):
+        raise ReleaseError(f"first-try: invalid --previous-sha256 {previous_sha256!r}")
+
+    files, path_errors = first_try_judge.collect_paths([first_try_dir])
+    if path_errors:
+        raise ReleaseError([f"first-try: {e}" for e in path_errors])
+
+    commits: set[str] = set()
+    tool_commits: set[str] = set()
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ReleaseError(f"first-try: cannot parse {path.name}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ReleaseError(f"first-try: {path.name} is not a JSON object")
+        c = data.get("commit")
+        tc = data.get("first_try_commit")
+        if not isinstance(c, str) or not COMMIT_RE.fullmatch(c):
+            raise ReleaseError(f"first-try: {path.name} has invalid commit {c!r}")
+        if not isinstance(tc, str) or not COMMIT_RE.fullmatch(tc):
+            raise ReleaseError(f"first-try: {path.name} has invalid first_try_commit {tc!r}")
+        commits.add(c)
+        tool_commits.add(tc)
+
+    if len(commits) != 1:
+        raise ReleaseError(f"first-try: results disagree on commit: {sorted(commits)}")
+    if len(tool_commits) != 1:
+        raise ReleaseError(f"first-try: results disagree on first_try_commit: {sorted(tool_commits)}")
+
+    tested_commit = next(iter(commits))
+    tool_commit = next(iter(tool_commits))
+
+    if tested_commit != commit:
+        res = evidence.again(repo, tested_commit, commit)
+        if res.everything:
+            raise ReleaseError(
+                f"first-try: results for {tested_commit[:12]} do not count for {commit[:12]}: {res.everything}"
+            )
+        bad_changes = [
+            name
+            for name in res.changed
+            if name in FIRST_TRY_INVALIDATING_FILES or not evidence.is_page(name)
+        ]
+        if bad_changes:
+            raise ReleaseError(
+                f"first-try: results for {tested_commit[:12]} must run again for {commit[:12]} because "
+                f"{', '.join(bad_changes)} changed"
+            )
+
+    if tool_commit != commit:
+        for script_rel in ("packaging/first_try.py", "packaging/first_try_judge.py"):
+            if _blob_oid(repo, tool_commit, script_rel) != _blob_oid(repo, commit, script_rel):
+                raise ReleaseError(
+                    f"first-try: {script_rel} changed between {tool_commit[:12]} and {commit[:12]}; run a new first try"
+                )
+
+    for rel in ("docs/install.md", "packaging/install.sh"):
+        if tested_commit != commit and _blob_oid(repo, tested_commit, rel) != _blob_oid(repo, commit, rel):
+            raise ReleaseError(
+                f"first-try: {rel} changed between {tested_commit[:12]} and {commit[:12]}; run a new first try"
+            )
+
+    green, errors, records = first_try_judge.judge_files(
+        [first_try_dir],
+        expected_commit=tested_commit,
+        expected_archive_sha256=built.archive_sha256,
+        expected_binaries={
+            "archive_sha256": built.archive_sha256,
+            "sandyard_sha256": built.sandyard_sha256,
+            "sandyard_wall_sha256": built.sandyard_wall_sha256,
+        },
+        expected_install_sha256=install_sha256,
+        expected_previous_version=previous_version,
+        expected_previous_sha256=previous_sha256,
+        expected_source_digest=built.source or None,
+        expected_version=expected_version,
+        max_age_days=max_age_days,
+        now=now,
+    )
+    if not green:
+        raise ReleaseError([f"first-try: {e}" for e in errors])
+    return records
+
+
+def _semver_tuple(ver: str) -> tuple[int, int, int]:
+    if not VERSION_RE.fullmatch(ver):
+        raise ReleaseError(f"Invalid release version: {ver!r}.")
+    a, b, c = ver.split(".")
+    return int(a), int(b), int(c)
+
+
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    try:
+        evidence.git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
+        return True
+    except evidence.Unknown:
+        return False
+
+
+def read_last_full_release(repo: Path, commit: str, candidate_version: str) -> tuple[str, str, str]:
+    """Read (version, archive_sha256, published_commit) for the last full release from the candidate commit."""
+    major, minor, _patch = _semver_tuple(candidate_version)
+    expected_full = FAST_ALLOWED_MINORS.get((major, minor))
+    if expected_full is None:
+        allowed = ", ".join(f"{a}.{b}.x" for a, b in FAST_ALLOWED_MINORS)
+        raise ReleaseError(f"--fast is allowed only for {allowed} releases, not {candidate_version}.")
+
+    text = run_git(repo, "show", f"{commit}:{LAST_FULL_RELEASE_FILE}")
+    entries = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(entries) != 1:
+        raise ReleaseError(
+            f"{LAST_FULL_RELEASE_FILE} at {commit[:12]} must contain exactly one "
+            "'<version> <archive-sha256> <published-commit>' line."
+        )
+    parts = entries[0].split()
+    if len(parts) != 3:
+        raise ReleaseError(
+            f"{LAST_FULL_RELEASE_FILE} at {commit[:12]} has invalid entry {entries[0]!r}; "
+            f"after publishing {expected_full} to the public repository, fill in "
+            f"'{expected_full} <64-hex-x86_64-archive-sha256> <40-hex-public-commit>'."
+        )
+    last_ver, last_sha, expected_commit = parts
+    if last_ver != expected_full:
+        raise ReleaseError(
+            f"{LAST_FULL_RELEASE_FILE} names {last_ver!r}, expected {expected_full!r} "
+            f"for {candidate_version} (fast releases in {major}.{minor}.x build on {expected_full})."
+        )
+    if not HEX64_RE.fullmatch(last_sha) or not COMMIT_RE.fullmatch(expected_commit):
+        raise ReleaseError(
+            f"{LAST_FULL_RELEASE_FILE} holds an unpublished placeholder or invalid digest/commit "
+            f"({entries[0]!r}); after publishing {expected_full} to the public repository, fill in "
+            f"'{expected_full} <64-hex-x86_64-archive-sha256> <40-hex-public-commit>' and run from "
+            "the public repository where that commit is an ancestor."
+        )
+    if _semver_tuple(last_ver) >= _semver_tuple(candidate_version):
+        raise ReleaseError(
+            f"Last full release {last_ver} in {LAST_FULL_RELEASE_FILE} must be older than {candidate_version}."
+        )
+    tag = f"v{last_ver}"
+    try:
+        tag_commit = evidence.git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").decode(
+            "utf-8", errors="replace"
+        ).strip()
+    except evidence.Unknown as exc:
+        raise ReleaseError(f"Required Git tag {tag!r} for last full release is missing.") from exc
+    if not COMMIT_RE.fullmatch(tag_commit):
+        raise ReleaseError(f"Required Git tag {tag!r} for last full release is missing.")
+    if tag_commit != expected_commit:
+        raise ReleaseError(
+            f"Git tag {tag!r} points to {tag_commit[:12]}, but {LAST_FULL_RELEASE_FILE} "
+            f"requires {expected_commit[:12]}."
+        )
+    if tag_commit == commit:
+        raise ReleaseError(
+            f"Git tag {tag!r} points to the candidate commit {commit[:12]} itself; it must point to an earlier release."
+        )
+    if not _is_ancestor(repo, tag_commit, commit):
+        raise ReleaseError(
+            f"Git tag {tag!r} ({tag_commit[:12]}) is not an ancestor of {commit[:12]}."
+        )
+    return last_ver, last_sha, tag_commit
+
+
+def find_previous_release(
+    repo: Path,
+    commit: str,
+    candidate_version: str,
+    *,
+    last_full_version: str | None = None,
+    last_full_sha256: str | None = None,
+    previous_sha256: str | None = None,
+) -> tuple[str, str]:
+    """Find (previous_version, tag_commit) from the newest ancestor version tag older than candidate_version."""
+    cand_tuple = _semver_tuple(candidate_version)
+    raw = run_git(repo, "tag", "--merged", commit, "--list", "v*")
+    candidates: list[tuple[tuple[int, int, int], str]] = []
+    for line in raw.splitlines():
+        tag = line.strip()
+        m = VERSION_TAG_RE.fullmatch(tag)
+        if not m:
+            continue
+        ver = m.group(1)
+        vt = _semver_tuple(ver)
+        if vt < cand_tuple:
+            candidates.append((vt, ver))
+    if not candidates:
+        raise ReleaseError(
+            f"No ancestor release tag v<X.Y.Z> older than {candidate_version} found for {commit[:12]}."
+        )
+    candidates.sort()
+    prev_tuple, prev_ver = candidates[-1]
+    prev_commit = run_git(repo, "rev-parse", "--verify", f"refs/tags/v{prev_ver}^{{commit}}").strip()
+    if not COMMIT_RE.fullmatch(prev_commit) or not _is_ancestor(repo, prev_commit, commit):
+        raise ReleaseError(f"Previous release tag v{prev_ver} is not a valid ancestor commit.")
+    if last_full_version is not None:
+        if prev_tuple < _semver_tuple(last_full_version):
+            raise ReleaseError(
+                f"Newest ancestor release tag v{prev_ver} is older than last full release {last_full_version}."
+            )
+        if prev_ver == last_full_version and previous_sha256 is not None and previous_sha256 != last_full_sha256:
+            raise ReleaseError(
+                f"--previous-sha256 ({previous_sha256}) does not match {LAST_FULL_RELEASE_FILE} "
+                f"({last_full_sha256}) for release {prev_ver}."
+            )
+    return prev_ver, prev_commit
+
+
+def _git_show_optional(repo: Path, commit: str, rel_path: str) -> str | None:
+    try:
+        return evidence.git(repo, "show", f"{commit}:{rel_path}").decode("utf-8", errors="replace")
+    except evidence.Unknown:
+        return None
+
+
+def _cargo_toml_only_version_bump(old_text: str | None, new_text: str | None) -> bool:
+    if old_text is None or new_text is None:
+        return False
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    if len(old_lines) != len(new_lines):
+        return False
+    diffs = [i for i, (a, b) in enumerate(zip(old_lines, new_lines)) if a != b]
+    if not diffs:
+        return True
+    if len(diffs) != 1:
+        return False
+    idx = diffs[0]
+    if not (CARGO_VERSION_LINE_RE.fullmatch(old_lines[idx]) and CARGO_VERSION_LINE_RE.fullmatch(new_lines[idx])):
+        return False
+    section = ""
+    for line in old_lines[:idx]:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped
+    return section == "[package]"
+
+
+def _cargo_lock_only_version_bump(old_text: str | None, new_text: str | None) -> bool:
+    if old_text is None or new_text is None:
+        return False
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    if len(old_lines) != len(new_lines):
+        return False
+    diffs = [i for i, (a, b) in enumerate(zip(old_lines, new_lines)) if a != b]
+    if not diffs:
+        return True
+    if len(diffs) != 1:
+        return False
+    idx = diffs[0]
+    if idx < 2:
+        return False
+    if old_lines[idx - 2].strip() != "[[package]]" or old_lines[idx - 1].strip() != 'name = "sandyard"':
+        return False
+    return bool(
+        CARGO_VERSION_LINE_RE.fullmatch(old_lines[idx]) and CARGO_VERSION_LINE_RE.fullmatch(new_lines[idx])
+    )
+
+
+def _program_paths_for(repo: Path, commit: str, *, allow_missing: bool = False) -> tuple[str, ...]:
+    if allow_missing and _git_show_optional(repo, commit, evidence.LIST) is None:
+        return ()
+    try:
+        return tuple(evidence.program_files(repo, commit))
+    except evidence.Unknown as exc:
+        raise ReleaseError(f"Could not read {evidence.LIST} at {commit[:12]}: {exc}") from exc
+
+
+def _in_program_files(path: str, entries: tuple[str, ...]) -> bool:
+    return any(path == entry or path.startswith(f"{entry}/") for entry in entries)
+
+
+def _matches_measure_path(path: str) -> bool:
+    for p in FAST_MEASURE_PATHS:
+        if path == p or (p.endswith(".rs") and path.startswith(f"{p[:-3]}/")):
+            return True
+    return False
+
+
+def classify_fast_changes(
+    repo: Path,
+    last_full_commit: str,
+    commit: str,
+) -> tuple[list[str], list[str]]:
+    """Classify changed paths between last_full_commit and commit (with --no-renames).
+
+    Returns (protected_files, measure_files). Every file that goes into the archive
+    (packaging/program-files.txt at either commit) is protected unless it stands in
+    FAST_ORDINARY_PROGRAM_FILES or is a version-only bump in Cargo.toml / Cargo.lock.
+    """
+    if not COMMIT_RE.fullmatch(last_full_commit):
+        raise ReleaseError(f"Invalid last full commit hash: {last_full_commit!r}.")
+    if not _is_ancestor(repo, last_full_commit, commit):
+        raise ReleaseError(
+            f"Last full commit {last_full_commit[:12]} is not an ancestor of {commit[:12]}."
+        )
+    try:
+        diff_stdout = evidence.git(repo, "diff", "--no-renames", "--name-only", "-z", f"{last_full_commit}..{commit}")
+    except evidence.Unknown as exc:
+        raise ReleaseError(
+            f"Could not inspect changes between {last_full_commit[:12]} and {commit[:12]}."
+        ) from exc
+    changed = [
+        raw.decode("utf-8", errors="surrogateescape")
+        for raw in diff_stdout.split(b"\0")
+        if raw
+    ]
+    if not changed:
+        return [], []
+
+    prog_entries = tuple(
+        dict.fromkeys(
+            (*_program_paths_for(repo, last_full_commit, allow_missing=True), *_program_paths_for(repo, commit))
+        )
+    )
+    protected: list[str] = []
+    measure: list[str] = []
+    for path in changed:
+        if not _in_program_files(path, prog_entries):
+            continue
+        if path == "Cargo.toml":
+            if not _cargo_toml_only_version_bump(
+                _git_show_optional(repo, last_full_commit, path),
+                _git_show_optional(repo, commit, path),
+            ):
+                protected.append(path)
+            continue
+        if path == "Cargo.lock":
+            if not _cargo_lock_only_version_bump(
+                _git_show_optional(repo, last_full_commit, path),
+                _git_show_optional(repo, commit, path),
+            ):
+                protected.append(path)
+            continue
+        if path in FAST_ORDINARY_PROGRAM_FILES:
+            continue
+        protected.append(path)
+        if _matches_measure_path(path):
+            measure.append(path)
+    return protected, measure
+
+
+def _missing_supported_slots(autos: Sequence[AutoResults]) -> list[str]:
+    missing: list[str] = []
+    for slot_sys, slot_kind, label in SUPPORTED_SYSTEM_SLOTS:
+        present = any(
+            system_key_for(a.os_id, a.os_version_id) == slot_sys
+            and (slot_kind is None or kind_for(a.desktop_check) == slot_kind)
+            for a in autos
+        )
+        if not present:
+            missing.append(label)
+    return missing
+
+
+def check_fast_protected_changes(
+    repo: Path,
+    last_full_commit: str,
+    commit: str,
+    autos: Sequence[AutoResults],
+    sessions: Sequence[SessionResults] = (),
+    measures: Sequence[MeasureResults] = (),
+) -> tuple[list[str], list[str]]:
+    """Refuse --fast when a protected or measurement-sensitive part changed without its heavy check."""
+    protected, measure_files = classify_fast_changes(repo, last_full_commit, commit)
+    if not protected:
+        return protected, measure_files
+
+    missing_slots = _missing_supported_slots(autos)
+    seen_sessions = {s.kind for s in sessions}
+    missing_sessions = [k for k in ("desktop", "server") if k not in seen_sessions]
+    seen_measures = {m.system for m in measures}
+    missing_measures = [s for s in MEASURE_SYSTEMS if s not in seen_measures]
+
+    problems: list[str] = []
+    if missing_slots or missing_sessions:
+        shown = ", ".join(protected[:5]) + (f", and {len(protected) - 5} more" if len(protected) > 5 else "")
+        lacks: list[str] = []
+        if missing_slots:
+            lacks.append(f"missing --auto for {', '.join(missing_slots)}")
+        if missing_sessions:
+            lacks.append(f"missing Debian 13 --session for {', '.join(missing_sessions)}")
+        problems.append(
+            f"fast release refused: protected file(s) changed since {last_full_commit[:12]} ({shown}); "
+            f"requires full automated suites on all five systems and both Debian 13 session checks "
+            f"({'; '.join(lacks)})."
+        )
+    if measure_files and missing_measures:
+        shown_m = ", ".join(measure_files[:5]) + (
+            f", and {len(measure_files) - 5} more" if len(measure_files) > 5 else ""
+        )
+        problems.append(
+            f"fast release refused: resource-limit/measurement file(s) changed since {last_full_commit[:12]} "
+            f"({shown_m}); requires judged tests/release/measure.py results (--measure) for all five systems "
+            f"(missing: {', '.join(missing_measures)})."
+        )
+    if problems:
+        raise ReleaseError(problems)
+    return protected, measure_files
+
+
+def _is_exact_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _canonical_family(value: object, label: str, problems: list[str]) -> str:
+    if not is_single_line(value):
+        problems.append(f"gate file: missing or invalid {label}")
+        return ""
+    assert isinstance(value, str)
+    norm = value.strip().lower()
+    if norm not in GATE_MODEL_FAMILIES:
+        allowed = ", ".join(GATE_MODEL_FAMILIES)
+        problems.append(
+            f"gate file: {label} {value!r} is not an allowed model family (use one of: {allowed}; company names are not accepted)"
+        )
+        return ""
+    return norm
+
+
+PARTS_PIXI_STEP = "Put pixi beside the program"
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            val = json.loads(s)
+            if isinstance(val, str):
+                return val
+        except json.JSONDecodeError:
+            pass
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _ci_workflow_steps(repo: Path, commit: str) -> list[tuple[str, bool]]:
+    """Return every non-failure step of .github/workflows/ci.yml at commit as (name, is_uses)."""
+    text = _git_show_optional(repo, commit, ".github/workflows/ci.yml")
+    if text is None:
+        raise ReleaseError(f"gate: .github/workflows/ci.yml not found at commit {commit[:12]}")
+    raw_steps: list[dict[str, object]] = []
+    in_steps = False
+    steps_indent = -1
+    step_indent = -1
+    cur: dict[str, object] | None = None
+    in_block_scalar = False
+    block_min_indent = -1
+
+    def _apply_step_field(target: dict[str, object], stripped_field: str, prop_indent: int) -> tuple[bool, int]:
+        if m_name := re.match(r"^name:\s*(.+?)\s*$", stripped_field):
+            target["name"] = _unquote_yaml_scalar(m_name.group(1))
+        elif re.match(r"^uses:\s*\S", stripped_field):
+            target["uses"] = True
+        elif re.match(r"^if:\s*failure\(\)\s*$", stripped_field):
+            target["fail"] = True
+        elif re.match(r"^[a-zA-Z0-9_-]+:\s*(?:&[A-Za-z0-9_-]+\s+)?[|>][0-9+-]*\s*$", stripped_field):
+            return True, prop_indent
+        return False, -1
+
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.lstrip(" ")
+
+        if in_block_scalar:
+            if indent > block_min_indent:
+                continue
+            in_block_scalar = False
+
+        if not in_steps:
+            if stripped == "steps:":
+                in_steps = True
+                steps_indent = indent
+            continue
+
+        if indent <= steps_indent:
+            in_steps = False
+            continue
+
+        if stripped.startswith("- ") and (step_indent == -1 or indent == step_indent):
+            if cur is not None:
+                raw_steps.append(cur)
+            step_indent = indent
+            cur = {"name": None, "uses": False, "fail": False}
+            in_block_scalar, block_min_indent = _apply_step_field(cur, stripped[2:].lstrip(" "), step_indent + 2)
+            continue
+
+        if cur is not None and indent == step_indent + 2:
+            in_block_scalar, block_min_indent = _apply_step_field(cur, stripped, step_indent + 2)
+
+    if cur is not None:
+        raw_steps.append(cur)
+
+    normal: list[tuple[str, bool]] = []
+    seen_names: set[str] = set()
+    for step in raw_steps:
+        name = step.get("name")
+        if not isinstance(name, str) or not name:
+            raise ReleaseError(f"gate: unnamed step in .github/workflows/ci.yml at {commit[:12]}")
+        if name in seen_names:
+            raise ReleaseError(f"gate: duplicate step name {name!r} in .github/workflows/ci.yml at {commit[:12]}")
+        seen_names.add(name)
+        if not step.get("fail"):
+            normal.append((name, bool(step.get("uses"))))
+    if not normal:
+        raise ReleaseError(f"gate: no non-failure step found in .github/workflows/ci.yml at {commit[:12]}")
+    return normal
+
+
+def _eval_const_ast(node: ast.AST, env: dict[str, object]) -> object:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: list[object] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                val = _eval_const_ast(elt.value, env)
+                if not isinstance(val, (tuple, list, dict)):
+                    raise ValueError("starred non-iterable")
+                out.extend(val)
+            else:
+                out.append(_eval_const_ast(elt, env))
+        return tuple(out) if isinstance(node, ast.Tuple) else out
+    if isinstance(node, ast.Dict):
+        return {
+            _eval_const_ast(k, env): _eval_const_ast(v, env)
+            for k, v in zip(node.keys, node.values)
+            if k is not None
+        }
+    raise ValueError("unsupported AST node")
+
+
+def _ci_parts_step_counts(
+    repo: Path,
+    commit: str,
+    ci_steps: list[tuple[str, bool]],
+) -> dict[str, tuple[Counter[str], Counter[str]]] | None:
+    """Compute the exact steps of each part of tests/ci/parts.py at commit.
+
+    Returns for each part (all_steps_counts, run_only_steps_counts) where run_only excludes `uses:` steps
+    (matching what `tests/ci/parts.py run PART` executes and logs), or None if tests/ci/parts.py
+    does not exist at commit. The parts stay apart, because several of them have the same step names.
+    """
+    text = _git_show_optional(repo, commit, "tests/ci/parts.py")
+    if text is None:
+        return None
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        raise ReleaseError(f"gate: could not parse tests/ci/parts.py at {commit[:12]}: {exc}") from exc
+
+    env: dict[str, object] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            try:
+                env[stmt.targets[0].id] = _eval_const_ast(stmt.value, env)
+            except ValueError:
+                pass
+
+    parts_names = env.get("PARTS")
+    sections = env.get("SECTIONS")
+    setup_name = env.get("SETUP")
+    if not isinstance(parts_names, (tuple, list)) or not isinstance(sections, list) or not isinstance(setup_name, str):
+        raise ReleaseError(f"gate: tests/ci/parts.py at {commit[:12]} is missing PARTS, SECTIONS, or SETUP")
+
+    names = [name for name, _is_uses in ci_steps]
+    begins: list[int | None] = [
+        next((i for i, name in enumerate(names) if name.startswith(str(words))), None)
+        for words, _who in sections
+    ]
+    if any(b is None for b in begins):
+        raise ReleaseError(f"gate: tests/ci/parts.py SECTIONS do not match ci.yml at {commit[:12]}")
+    begins_int = [int(b) for b in begins if b is not None]
+    if begins_int != sorted(begins_int) or begins_int[0] != 0:
+        raise ReleaseError(f"gate: tests/ci/parts.py SECTIONS are out of order for ci.yml at {commit[:12]}")
+
+    parts_tuple = tuple(str(p) for p in parts_names)
+    plans: dict[str, tuple[Counter[str], Counter[str]]] = {p: (Counter(), Counter()) for p in parts_tuple}
+    for i, (name, is_uses) in enumerate(ci_steps):
+        mine = next(
+            tuple(str(p) for p in who)
+            for (_words, who), begin in reversed(list(zip(sections, begins_int)))
+            if begin <= i
+        )
+        if unplanned := sorted(set(mine) - set(plans)):
+            raise ReleaseError(f"gate: tests/ci/parts.py SECTIONS name no part {unplanned} at {commit[:12]}")
+        for part in mine:
+            all_counts, run_counts = plans[part]
+            all_counts[name] += 1
+            if not is_uses:
+                run_counts[name] += 1
+        if name == setup_name:
+            for part in parts_tuple:
+                if part not in mine:
+                    for counts in plans[part]:
+                        counts[PARTS_PIXI_STEP] += 1
+    return plans
+
+
+def _step_list_faults(given: Counter[str], wanted: Counter[str]) -> str:
+    """Say how a list of steps differs from the wanted one, or nothing when they are the same."""
+    missing = sorted(name for name in wanted if given[name] == 0)
+    unknown = sorted(name for name in given if name not in wanted)
+    wrong_counts = sorted(
+        f"{name} (got {given[name]}, expected {wanted[name]})" for name in wanted if 0 < given[name] != wanted[name]
+    )
+    details: list[str] = []
+    if missing:
+        details.append(f"missing {len(missing)} step(s): {', '.join(missing)}")
+    if unknown:
+        details.append(f"unknown step(s): {', '.join(unknown)}")
+    if wrong_counts:
+        details.append(f"wrong step count(s): {', '.join(wrong_counts)}")
+    return "; ".join(details)
+
+
+def _validate_ci_step_list(
+    sys_name: str,
+    run: GateCiRun,
+    ci_steps: list[tuple[str, bool]],
+    parts_plans: dict[str, tuple[Counter[str], Counter[str]]] | None,
+    problems: list[str],
+) -> None:
+    given: Counter[str] = Counter(run.steps)
+    if run.parts is None:
+        if faults := _step_list_faults(given, Counter(name for name, _is_uses in ci_steps)):
+            problems.append(f"gate: ci.{sys_name}.steps does not match ci.yml ({faults})")
+        return
+    if parts_plans is None:
+        problems.append(f"gate: ci.{sys_name} has parts, and its commit has no tests/ci/parts.py")
+        return
+
+    details: list[str] = []
+    if missing := [part for part in parts_plans if part not in run.parts]:
+        details.append(f"missing part(s): {', '.join(missing)}")
+    if unknown := sorted(set(run.parts) - set(parts_plans)):
+        details.append(f"unknown part(s): {', '.join(unknown)}")
+    for part, (with_uses, run_only) in parts_plans.items():
+        steps = Counter(run.parts.get(part, ()))
+        if part in run.parts and steps not in (with_uses, run_only):
+            wanted = with_uses if any(steps[name] for name in with_uses if name not in run_only) else run_only
+            details.append(f"part {part} ({_step_list_faults(steps, wanted)})")
+    if details:
+        problems.append(f"gate: ci.{sys_name}.parts does not match tests/ci/parts.py ({'; '.join(details)})")
+    if given != Counter(name for steps in run.parts.values() for name in steps):
+        problems.append(f"gate: ci.{sys_name}.steps does not have the steps of its parts")
+
+
+def parse_gate_results(path: Path) -> GateResults:
+    if not path.is_file():
+        raise ReleaseError(f"Gate results file not found: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReleaseError(f"Could not read gate file {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ReleaseError(f"Gate file {path} must be a JSON object.")
+
+    problems: list[str] = []
+    extra_top = sorted(set(raw.keys()) - {"ci", "writer_family", "readings"})
+    if extra_top:
+        problems.append(f"gate file: unknown top-level key(s): {', '.join(extra_top)}")
+
+    writer_family_s = _canonical_family(raw.get("writer_family"), "writer_family", problems)
+
+    ci_raw = raw.get("ci")
+    ci_runs: dict[str, GateCiRun] = {}
+    if not isinstance(ci_raw, dict):
+        problems.append("gate file: 'ci' must be an object with keys 'ubuntu-24.04' and 'ubuntu-26.04'")
+    else:
+        extra_ci = sorted(set(ci_raw.keys()) - set(FAST_UBUNTU_SLOTS))
+        if extra_ci:
+            problems.append(f"gate file: unknown ci system(s): {', '.join(extra_ci)}")
+        allowed_ci_keys = {"system", "commit", "result", "passed", "failed", "output_sha256", "steps", "parts"}
+        for sys_name in FAST_UBUNTU_SLOTS:
+            entry = ci_raw.get(sys_name)
+            if not isinstance(entry, dict):
+                problems.append(f"gate file: missing or invalid ci.{sys_name}")
+                continue
+            extra_keys = sorted(set(entry.keys()) - allowed_ci_keys)
+            if extra_keys:
+                problems.append(f"gate file: ci.{sys_name} has unknown key(s): {', '.join(extra_keys)}")
+            entry_sys = entry.get("system")
+            c = entry.get("commit")
+            res = entry.get("result")
+            passed = entry.get("passed")
+            failed = entry.get("failed")
+            out_sha = entry.get("output_sha256")
+            steps_raw = entry.get("steps")
+            row_bad = False
+            if not is_single_line(entry_sys) or str(entry_sys).strip() != sys_name:
+                problems.append(f"gate file: ci.{sys_name}.system must equal {sys_name!r}, got {entry_sys!r}")
+                row_bad = True
+            if not isinstance(c, str) or not COMMIT_RE.fullmatch(c):
+                problems.append(f"gate file: ci.{sys_name}.commit must be a 40-char commit hash")
+                row_bad = True
+            if not is_single_line(res):
+                problems.append(f"gate file: ci.{sys_name}.result must be a non-empty string")
+                row_bad = True
+            if not _is_exact_int(passed) or passed <= 0:
+                problems.append(f"gate file: ci.{sys_name}.passed must be a positive integer")
+                row_bad = True
+            if not _is_exact_int(failed) or failed < 0:
+                problems.append(f"gate file: ci.{sys_name}.failed must be a non-negative integer")
+                row_bad = True
+            if not isinstance(out_sha, str) or not HEX64_RE.fullmatch(out_sha):
+                problems.append(f"gate file: ci.{sys_name}.output_sha256 must be a 64-char SHA-256")
+                row_bad = True
+            clean_steps: list[str] = []
+            if not isinstance(steps_raw, list) or not steps_raw:
+                problems.append(f"gate file: ci.{sys_name}.steps must be a non-empty list of passed step names")
+                row_bad = True
+            else:
+                for s_idx, s_val in enumerate(steps_raw):
+                    if not is_single_line(s_val):
+                        problems.append(f"gate file: ci.{sys_name}.steps[{s_idx}] must be a non-empty single-line string")
+                        row_bad = True
+                    else:
+                        clean_steps.append(str(s_val).strip())
+            parts_raw = entry.get("parts")
+            clean_parts: dict[str, tuple[str, ...]] | None = None
+            if "parts" in entry:
+                if (
+                    not isinstance(parts_raw, dict)
+                    or not parts_raw
+                    or not all(is_single_line(part) for part in parts_raw)
+                    or not all(isinstance(names, list) and names for names in parts_raw.values())
+                    or not all(is_single_line(name) for names in parts_raw.values() for name in names)
+                ):
+                    problems.append(f"gate file: ci.{sys_name}.parts must name each part with its passed steps")
+                    row_bad = True
+                else:
+                    clean_parts = {part: tuple(name.strip() for name in names) for part, names in parts_raw.items()}
+            if not row_bad:
+                ci_runs[sys_name] = GateCiRun(
+                    system=str(entry_sys).strip(),
+                    commit=str(c),
+                    result=str(res).strip(),
+                    passed=int(passed),
+                    failed=int(failed),
+                    output_sha256=str(out_sha),
+                    steps=tuple(clean_steps),
+                    parts=clean_parts,
+                )
+
+    readings_raw = raw.get("readings")
+    readings: list[GateReading] = []
+    if not isinstance(readings_raw, list) or not readings_raw:
+        problems.append("gate file: 'readings' must be a non-empty list")
+    else:
+        for idx, entry in enumerate(readings_raw):
+            if not isinstance(entry, dict):
+                problems.append(f"gate file: readings[{idx}] must be an object")
+                continue
+            extra_keys = sorted(set(entry.keys()) - {"family", "commit", "verdict", "report_sha256"})
+            if extra_keys:
+                problems.append(f"gate file: readings[{idx}] has unknown key(s): {', '.join(extra_keys)}")
+            before = len(problems)
+            fam = _canonical_family(entry.get("family"), f"readings[{idx}].family", problems)
+            c = entry.get("commit")
+            verdict = entry.get("verdict")
+            rsha = entry.get("report_sha256")
+            row_bad = len(problems) > before
+            if not isinstance(c, str) or not COMMIT_RE.fullmatch(c):
+                problems.append(f"gate file: readings[{idx}].commit must be a 40-char commit hash")
+                row_bad = True
+            if not is_single_line(verdict):
+                problems.append(f"gate file: readings[{idx}].verdict is missing or invalid")
+                row_bad = True
+            if not isinstance(rsha, str) or not HEX64_RE.fullmatch(rsha):
+                problems.append(f"gate file: readings[{idx}].report_sha256 must be a 64-char SHA-256")
+                row_bad = True
+            if not row_bad:
+                readings.append(
+                    GateReading(
+                        family=fam,
+                        commit=str(c),
+                        verdict=str(verdict).strip(),
+                        report_sha256=str(rsha),
+                    )
+                )
+
+    if problems:
+        raise ReleaseError(problems)
+    return GateResults(ci=ci_runs, writer_family=writer_family_s, readings=tuple(readings))
+
+
+def _gate_commit_counts(repo: Path, tested_commit: str, candidate_commit: str) -> str:
+    """Return empty string when tested_commit equals candidate or has identical program & test files."""
+    if tested_commit == candidate_commit:
+        return ""
+    res = evidence.again(repo, tested_commit, candidate_commit)
+    if res.everything:
+        return res.everything
+    if res.tests:
+        names = ", ".join(sorted(res.tests)[:4])
+        return f"test(s) must run again ({names})"
+    return ""
+
+
+def validate_gate_results(
+    repo: Path,
+    commit: str,
+    gate: GateResults,
+    *,
+    protected_changed: bool,
+) -> None:
+    problems: list[str] = []
+    if gate.writer_family not in GATE_MODEL_FAMILIES:
+        allowed = ", ".join(GATE_MODEL_FAMILIES)
+        problems.append(f"gate: writer_family {gate.writer_family!r} must be one of: {allowed}")
+
+    plan_cache: dict[
+        str, tuple[list[tuple[str, bool]], dict[str, tuple[Counter[str], Counter[str]]] | None] | None
+    ] = {}
+    for sys_name in FAST_UBUNTU_SLOTS:
+        run = gate.ci.get(sys_name)
+        if run is None:
+            problems.append(f"gate: missing complete CI run for {sys_name}")
+            continue
+        if run.system != sys_name:
+            problems.append(f"gate: ci.{sys_name}.system is {run.system!r}, expected {sys_name!r}")
+        if run.result != "passed":
+            problems.append(f"gate: ci.{sys_name} result is {run.result!r}, not 'passed'")
+        if run.failed != 0:
+            problems.append(f"gate: ci.{sys_name} has {run.failed} failed test(s)")
+        if run.passed != len(run.steps):
+            problems.append(f"gate: ci.{sys_name} says {run.passed} passed and names {len(run.steps)} step(s)")
+        if why := _gate_commit_counts(repo, run.commit, commit):
+            problems.append(f"gate: ci.{sys_name} commit {run.commit[:12]} does not count for {commit[:12]}: {why}")
+        if run.commit not in plan_cache:
+            try:
+                wf_steps = _ci_workflow_steps(repo, run.commit)
+                p_plans = _ci_parts_step_counts(repo, run.commit, wf_steps)
+                plan_cache[run.commit] = (wf_steps, p_plans)
+            except ReleaseError as exc:
+                problems.extend(exc.problems)
+                plan_cache[run.commit] = None
+        cached = plan_cache[run.commit]
+        if cached is not None:
+            wf_steps, p_plans = cached
+            _validate_ci_step_list(sys_name, run, wf_steps, p_plans, problems)
+
+    if len(gate.ci) == 2:
+        r24, r26 = gate.ci.get("ubuntu-24.04"), gate.ci.get("ubuntu-26.04")
+        if r24 is not None and r26 is not None and r24.output_sha256 == r26.output_sha256:
+            problems.append(
+                f"gate: ci.ubuntu-24.04 and ci.ubuntu-26.04 share the same output_sha256 ({r24.output_sha256}); "
+                "each Ubuntu release must have its own CI run output"
+            )
+
+    writer_norm = gate.writer_family.lower()
+    independent_families: set[str] = set()
+    seen_reports: set[str] = set()
+    for idx, reading in enumerate(gate.readings):
+        fam_norm = reading.family.lower()
+        if fam_norm not in GATE_MODEL_FAMILIES:
+            allowed = ", ".join(GATE_MODEL_FAMILIES)
+            problems.append(f"gate: readings[{idx}].family {reading.family!r} must be one of: {allowed}")
+        if reading.verdict != "READY":
+            problems.append(f"gate: readings[{idx}] ({reading.family}) verdict is {reading.verdict!r}, not 'READY'")
+        if why := _gate_commit_counts(repo, reading.commit, commit):
+            problems.append(
+                f"gate: readings[{idx}] ({reading.family}) commit {reading.commit[:12]} "
+                f"does not count for {commit[:12]}: {why}"
+            )
+        if reading.report_sha256 in seen_reports:
+            problems.append(
+                f"gate: readings[{idx}] ({reading.family}) reuses report_sha256 {reading.report_sha256}; "
+                "every reading must have its own report"
+            )
+        seen_reports.add(reading.report_sha256)
+        if fam_norm in GATE_MODEL_FAMILIES and fam_norm != writer_norm and reading.verdict == "READY":
+            independent_families.add(fam_norm)
+
+    need_families = 2 if protected_changed else 1
+    if len(independent_families) < need_families:
+        kind = "protected part changed" if protected_changed else "fast release"
+        problems.append(
+            f"gate: {kind} requires READY readings from at least {need_families} model family/families "
+            f"other than writer family {gate.writer_family!r}; found {len(independent_families)}"
+        )
+
+    if problems:
+        raise ReleaseError(problems)
+
+
+def parse_measure_results(path: Path) -> MeasureResults:
+    if not path.is_file():
+        raise ReleaseError(f"Measurement results file not found: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ReleaseError(f"Could not read measurement file {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ReleaseError(f"Measurement file {path} must be a JSON object.")
+
+    wanted = raw.get("wanted")
+    results = raw.get("results")
+    if not isinstance(wanted, dict) or not isinstance(results, dict):
+        raise ReleaseError(f"Measurement file {path.name} must contain 'wanted' and 'results' objects.")
+
+    problems: list[str] = []
+    system = wanted.get("system")
+    arch = wanted.get("arch")
+    source_tree = wanted.get("source_tree")
+    wanted_problems_raw = wanted.get("problems")
+    if not is_single_line(system) or str(system).strip() not in MEASURE_SYSTEMS:
+        problems.append(f"measure ({path.name}): unknown or missing wanted.system {system!r}")
+    if not is_single_line(arch):
+        problems.append(f"measure ({path.name}): missing or invalid wanted.arch")
+    if not isinstance(source_tree, str) or not COMMIT_RE.fullmatch(source_tree):
+        problems.append(f"measure ({path.name}): missing or invalid wanted.source_tree")
+    if not isinstance(wanted_problems_raw, list) or not all(isinstance(p, str) for p in wanted_problems_raw):
+        problems.append(f"measure ({path.name}): wanted.problems must be a list of strings")
+
+    versions = wanted.get("versions")
+    new_v = versions.get("new") if isinstance(versions, dict) else None
+    old_v = versions.get("old") if isinstance(versions, dict) else None
+    if not isinstance(new_v, dict):
+        problems.append(f"measure ({path.name}): missing wanted.versions.new")
+        new_v = {}
+    for k in ("commit", "archive_sha256", "sandyard_sha256", "wall_sha256"):
+        if not is_single_line(new_v.get(k)):
+            problems.append(f"measure ({path.name}): missing wanted.versions.new.{k}")
+    old_commit = ""
+    old_archive_sha = ""
+    if old_v is not None:
+        if not isinstance(old_v, dict):
+            problems.append(f"measure ({path.name}): wanted.versions.old must be an object")
+        else:
+            oc = old_v.get("commit")
+            oa = old_v.get("archive_sha256")
+            if not is_single_line(oc) or not is_single_line(oa):
+                problems.append(f"measure ({path.name}): wanted.versions.old missing commit or archive_sha256")
+            else:
+                old_commit = str(oc).strip()
+                old_archive_sha = str(oa).strip()
+
+    def read_kind(kind: str) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        entry = results.get(kind)
+        if not isinstance(entry, dict):
+            problems.append(f"measure ({path.name}): missing results.{kind}")
+            return "", (), (), ()
+        verdict = entry.get("verdict")
+        if not is_single_line(verdict):
+            problems.append(f"measure ({path.name}): missing results.{kind}.verdict")
+            verdict_s = ""
+        else:
+            verdict_s = str(verdict).strip()
+        lists: dict[str, tuple[str, ...]] = {}
+        for field_name in ("numbers", "exceeded", "problems"):
+            val = entry.get(field_name)
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                problems.append(f"measure ({path.name}): results.{kind}.{field_name} must be a list of strings")
+                lists[field_name] = ()
+            else:
+                lists[field_name] = tuple(val)
+        return verdict_s, lists["numbers"], lists["exceeded"], lists["problems"]
+
+    s_verdict, s_nums, s_exc, s_prob = read_kind("start")
+    m_verdict, m_nums, m_exc, m_prob = read_kind("memory")
+    if problems:
+        raise ReleaseError(problems)
+
+    return MeasureResults(
+        system=str(system).strip(),
+        arch=str(arch).strip(),
+        source_tree=str(source_tree),
+        commit=str(new_v["commit"]).strip(),
+        archive_sha256=str(new_v["archive_sha256"]).strip(),
+        sandyard_sha256=str(new_v["sandyard_sha256"]).strip(),
+        wall_sha256=str(new_v["wall_sha256"]).strip(),
+        wanted_problems=tuple(wanted_problems_raw),
+        start_verdict=s_verdict,
+        memory_verdict=m_verdict,
+        start_numbers=s_nums,
+        memory_numbers=m_nums,
+        start_exceeded=s_exc,
+        memory_exceeded=m_exc,
+        start_problems=s_prob,
+        memory_problems=m_prob,
+        old_commit=old_commit,
+        old_archive_sha256=old_archive_sha,
+    )
+
+
+def validate_measure_results(
+    repo: Path,
+    commit: str,
+    built: BuiltArchive,
+    measures: Sequence[MeasureResults],
+) -> None:
+    problems: list[str] = []
+    seen_systems: set[str] = set()
+    expected_build = built.source or built.commit
+    expected_tree = run_git(repo, "rev-parse", f"{commit}^{{tree}}").strip()
+    for m in measures:
+        tag = f"measure ({m.system})"
+        if m.system in seen_systems:
+            problems.append(f"{tag}: duplicate measurement results")
+        seen_systems.add(m.system)
+        if m.arch != "x86_64":
+            problems.append(f"{tag}: architecture is {m.arch!r}, expected 'x86_64'")
+        if m.wanted_problems:
+            problems.append(f"{tag}: judge reported archive/source problems: {'; '.join(m.wanted_problems)}")
+        if m.commit != expected_build:
+            problems.append(f"{tag}: commit/source {m.commit!r} does not match expected {expected_build!r}")
+        if m.archive_sha256 != built.archive_sha256:
+            problems.append(f"{tag}: archive_sha256 mismatch ({m.archive_sha256} != {built.archive_sha256})")
+        if m.sandyard_sha256 != built.sandyard_sha256:
+            problems.append(f"{tag}: sandyard_sha256 mismatch ({m.sandyard_sha256} != {built.sandyard_sha256})")
+        if m.wall_sha256 != built.sandyard_wall_sha256:
+            problems.append(f"{tag}: wall_sha256 mismatch ({m.wall_sha256} != {built.sandyard_wall_sha256})")
+        if m.source_tree != expected_tree:
+            why = evidence.again(repo, m.source_tree, commit).why("start_time", "memory")
+            if why:
+                problems.append(f"{tag}: measurement source_tree {m.source_tree[:12]} is stale for {commit[:12]}: {why}")
+        for kind, verdict, nums, exc, probs in (
+            ("start", m.start_verdict, m.start_numbers, m.start_exceeded, m.start_problems),
+            ("memory", m.memory_verdict, m.memory_numbers, m.memory_exceeded, m.memory_problems),
+        ):
+            if verdict != "passed":
+                problems.append(f"{tag}: {kind} verdict is {verdict!r}, not 'passed'")
+            if exc:
+                problems.append(f"{tag}: {kind} exceeded limit: {'; '.join(exc)}")
+            if probs:
+                problems.append(f"{tag}: {kind} problems: {'; '.join(probs)}")
+            if not nums:
+                problems.append(f"{tag}: {kind} has no reported numbers")
+    if problems:
+        raise ReleaseError(problems)
 
 
 def pages_of(repo: Path, commit: str) -> dict[str, str]:
@@ -1161,9 +2544,22 @@ def check_pages(pages: dict[str, str], *, arm64: bool) -> None:
         raise ReleaseError(problems)
 
 
-def read_arm64_day(folder: Path, commit: str, *, rehearsal: bool) -> Arm64Day:
-    """The results of the test day, only when every step is there, green and from this commit."""
+def read_arm64_day(folder: Path, commit: str, *, rehearsal: bool, repo: Path | None = None) -> Arm64Day:
+    """The results of the test day, only when every step is there, green and from this commit.
+
+    With `repo` it can be an earlier commit, when only pages have changed since then. The steps are made from
+    more than the tests, so nothing says which of them another change is for.
+    """
     problems: list[str] = []
+    same = {commit}
+
+    def counts(named: object) -> bool:
+        if named not in same and repo is not None and isinstance(named, str) and COMMIT_RE.fullmatch(named):
+            since = evidence.again(repo, named, commit)
+            if not since.everything and all(evidence.is_page(name) for name in since.changed):
+                same.add(named)
+        return named in same
+
     words: list[str] = []
     for step in ARM64_STEPS:
         path = folder / step / "end.json"
@@ -1175,7 +2571,7 @@ def read_arm64_day(folder: Path, commit: str, *, rehearsal: bool) -> Arm64Day:
             continue
         if how["step"] != step:
             problems.append(f"Arm64 step {step} holds the result of {how['step']!r}")
-        if how["commit"] != commit:
+        if not counts(how["commit"]):
             problems.append(f"Arm64 step {step} was made with commit {how['commit']!r}, not {commit}")
         if (how["result"], how["code"]) != ("success", "0") and step != ARM64_ONLY_MEASURED:
             problems.append(f"Arm64 step {step} is not green ({how['result']!r}, {how['code']!r})")
@@ -1246,7 +2642,8 @@ def parse_session_results(path: Path) -> SessionResults:
         "kernel",
         "time",
         "version",
-        "commit",
+        "source",
+        "tests_tree",
         "sandyard_sha256",
         "sandyard_wall_sha256",
     )
@@ -1261,6 +2658,12 @@ def parse_session_results(path: Path) -> SessionResults:
         checks = [c.strip() for c in raw_checks]
     if problems:
         raise ReleaseError(problems)
+    opt_archive = raw.get("archive_sha256")
+    archive_sha = ""
+    if opt_archive is not None:
+        if not is_single_line(opt_archive):
+            raise ReleaseError(f"session results ({path.name}): invalid archive_sha256")
+        archive_sha = str(opt_archive).strip()
     return SessionResults(
         script=str(raw["script"]).strip(),
         result=str(raw["result"]).strip(),
@@ -1271,10 +2674,12 @@ def parse_session_results(path: Path) -> SessionResults:
         kernel=str(raw["kernel"]).strip(),
         time=str(raw["time"]).strip(),
         version=str(raw["version"]).strip(),
-        commit=str(raw["commit"]).strip(),
+        source=str(raw["source"]).strip(),
         sandyard_sha256=str(raw["sandyard_sha256"]).strip(),
         sandyard_wall_sha256=str(raw["sandyard_wall_sha256"]).strip(),
         checks=tuple(checks),
+        tests_tree=str(raw["tests_tree"]).strip(),
+        archive_sha256=archive_sha,
     )
 
 
@@ -1358,13 +2763,15 @@ def validate_results(
     requirements: list[Requirement],
     built: BuiltArchive,
     auto: AutoResults | Sequence[AutoResults],
-    person: PersonResults,
+    person: PersonResults | None,
     *,
     expected_version: str | None = None,
+    expected_arch: str = "x86_64",
     sessions: Sequence[SessionResults] = (),
     shown_elsewhere: Sequence[AutoResults] = (),
+    fast: bool = False,
 ) -> list[str]:
-    """Validate all requirements against built archive checksums, commit, and version.
+    """Validate all requirements against built archive checksums, source, and version.
 
     Returns the list of person requirements marked "not tested", or raises ReleaseError
     listing every problem found.
@@ -1372,19 +2779,25 @@ def validate_results(
     autos = [auto] if isinstance(auto, AutoResults) else list(auto)
     if not autos:
         raise ReleaseError("At least one automated results file is required.")
+    if person is None and not fast:
+        raise ReleaseError("Person results (--person) are required for an ordinary release.")
 
     problems: list[str] = []
     req_by_text = {r.text: r for r in requirements}
     release_run = load_release_run()
-    multi = len(autos) > 1 or bool(sessions)
+    multi = len(autos) > 1 or bool(sessions) or fast
     seen_system_kinds: set[tuple[str, str]] = set()
     seen_versions: set[str] = set()
     passed_any: dict[str, bool] = {r.text: False for r in requirements if not r.needs_person}
-    any_commit = any(bool(a.commit) for a in autos)
     any_version = any(bool(a.version) for a in autos)
 
     for run_auto in autos:
         tag = f" ({run_auto.system})" if multi else ""
+        if run_auto.arch and run_auto.arch != expected_arch:
+            problems.append(
+                f"automated results{tag} architecture mismatch: "
+                f"results have {run_auto.arch!r}, expected {expected_arch!r}"
+            )
         if run_auto.sandyard_sha256 != built.sandyard_sha256:
             problems.append(
                 f"automated results{tag} checksum mismatch for sandyard: "
@@ -1405,12 +2818,12 @@ def validate_results(
                 f"automated results{tag} checksum mismatch for the archive: "
                 f"results have {run_auto.archive_sha256}, built archive has {built.archive_sha256}"
             )
-        if (multi or any_commit) and not run_auto.commit:
-            problems.append(f"automated results{tag}: missing commit")
-        elif run_auto.commit and not commit_matches(run_auto.commit, built.commit):
+        if not run_auto.source:
+            problems.append(f"automated results{tag}: missing source")
+        elif not source_matches(run_auto.source, built.source):
             problems.append(
-                f"automated results{tag} commit mismatch: "
-                f"results have {run_auto.commit!r}, expected {built.commit}"
+                f"automated results{tag} source mismatch: "
+                f"results have {run_auto.source!r}, expected {built.source}"
             )
         if (multi or any_version) and not run_auto.version:
             problems.append(f"automated results{tag}: missing version")
@@ -1516,16 +2929,17 @@ def validate_results(
                 # A test counts only when somebody saw that it started the program of the archive, or no
                 # Sandyard at all. A test build in the place of the archive counts only where the row says so.
                 runs = entry.get("runs")
-                started_by: dict[str, list[object]] = {}
+                runs_by_test: dict[str, list[dict[str, object]]] = {}
                 for r in runs if isinstance(runs, list) else []:
                     if isinstance(r, dict) and isinstance(r.get("test"), str):
-                        started_by.setdefault(r["test"], []).append(r.get("started"))
+                        runs_by_test.setdefault(r["test"], []).append(r)
                 built_here = test_build if isinstance(test_build, list) else []
                 again = f"(run tests/release/run.py again on {run_auto.system}): {req.text}"
                 for t in tests if res == "passed" else []:
-                    said = started_by.get(t, [])
-                    started = said[0] if len(said) == 1 else None
-                    if len(said) > 1:
+                    matched_runs = runs_by_test.get(t, [])
+                    run_rec = matched_runs[0] if len(matched_runs) == 1 else None
+                    started = run_rec.get("started") if run_rec is not None else None
+                    if len(matched_runs) > 1:
                         problems.append(f"automated result{tag} names {t} more than once in its runs {again}")
                     elif started == "unknown":
                         problems.append(f"automated result{tag}: nobody saw which program {t} started {again}")
@@ -1535,6 +2949,19 @@ def validate_results(
                         problems.append(
                             f"automated result{tag}: {t} started {started!r}, which a release does not count {again}"
                         )
+                    if run_rec is not None and is_single_line(started):
+                        if run_rec.get("result") != "passed":
+                            problems.append(
+                                f"automated result{tag}: {t} run verdict is {run_rec.get('result')!r} inside a passed row {again}"
+                            )
+                        if "in_place_sha256" in run_rec:
+                            in_place = run_rec.get("in_place_sha256")
+                            if started == "archive" or t not in built_here:
+                                if not isinstance(in_place, str) or in_place != built.sandyard_sha256:
+                                    problems.append(
+                                        f"automated result{tag}: {t} in_place_sha256 {in_place!r} does not match "
+                                        f"built sandyard {built.sandyard_sha256} {again}"
+                                    )
             detail = entry.get("detail")
             if req.cases and res == "passed" and detail != f"kept safe: {req.cases} of {req.cases}":
                 problems.append(f"counted cases are not complete{tag} ({detail}): {req.text}")
@@ -1545,6 +2972,15 @@ def validate_results(
         problems.append(
             f"automated results version mismatch across files: {', '.join(sorted(seen_versions))}"
         )
+
+    if fast:
+        seen_sys = {sys_key for sys_key, _kind in seen_system_kinds}
+        missing_ubuntu = [s for s in FAST_UBUNTU_SLOTS if s not in seen_sys]
+        if missing_ubuntu:
+            problems.append(
+                f"fast release requires complete automated results on both Ubuntu 24.04 and Ubuntu 26.04 "
+                f"(missing: {', '.join(missing_ubuntu)})"
+            )
 
     for req in requirements:
         if not req.needs_person and not passed_any[req.text]:
@@ -1585,10 +3021,15 @@ def validate_results(
                 f"session results{stag} checksum mismatch for sandyard-wall: "
                 f"results have {sess.sandyard_wall_sha256}, built archive has {built.sandyard_wall_sha256}"
             )
-        if not commit_matches(sess.commit, built.commit):
+        if sess.archive_sha256 and sess.archive_sha256 != built.archive_sha256:
             problems.append(
-                f"session results{stag} commit mismatch: "
-                f"results have {sess.commit!r}, expected {built.commit}"
+                f"session results{stag} checksum mismatch for the archive: "
+                f"results have {sess.archive_sha256}, built archive has {built.archive_sha256}"
+            )
+        if not source_matches(sess.source, built.source):
+            problems.append(
+                f"session results{stag} source mismatch: "
+                f"results have {sess.source!r}, expected {built.source}"
             )
         if expected_version is not None and sess.version != expected_version:
             problems.append(
@@ -1601,62 +3042,63 @@ def validate_results(
                 f"session results{stag}: missing required checks {', '.join(missing_checks)}"
             )
 
-    for req_name in person.rows:
-        if req_name not in req_by_text:
-            problems.append(f"unknown requirement in person results: {req_name}")
-        elif not req_by_text[req_name].needs_person:
-            problems.append(f"automated requirement placed in person results: {req_name}")
-
     not_tested: list[str] = []
-    for req in requirements:
-        if not req.needs_person:
-            continue
-        row = person.rows.get(req.text)
-        if row is None:
-            problems.append(f"missing person result: {req.text}")
-            continue
-        if row.result == "skipped":
-            problems.append(f"skipped person requirement: {req.text}")
-        elif row.result == "failed":
-            suffix = f" ({row.seen})" if row.seen else ""
-            problems.append(f"failed person requirement{suffix}: {req.text}")
-        elif row.result == "not tested":
-            if not row.seen:
-                problems.append(f"person result marked 'not tested' without a reason: {req.text}")
-            if row.checksum and row.checksum != "-" and row.checksum != built.sandyard_sha256:
-                problems.append(
-                    f"person result checksum mismatch for '{req.text}': "
-                    f"has {row.checksum}, built archive has {built.sandyard_sha256}"
-                )
-            if (
-                row.wall_checksum
-                and row.wall_checksum != "-"
-                and row.wall_checksum != built.sandyard_wall_sha256
-            ):
-                problems.append(
-                    f"person result wall_checksum mismatch for '{req.text}': "
-                    f"has {row.wall_checksum}, built archive has {built.sandyard_wall_sha256}"
-                )
-            not_tested.append(req.text)
-        elif row.result == "passed":
-            if not row.date:
-                problems.append(f"person result missing date: {req.text}")
-            if not row.machine:
-                problems.append(f"person result missing machine: {req.text}")
-            if not row.seen:
-                problems.append(f"person result missing one-line observation: {req.text}")
-            if row.checksum != built.sandyard_sha256:
-                problems.append(
-                    f"person result checksum mismatch for '{req.text}': "
-                    f"has {row.checksum or '(empty)'}, built archive has {built.sandyard_sha256}"
-                )
-            if row.wall_checksum and row.wall_checksum != built.sandyard_wall_sha256:
-                problems.append(
-                    f"person result wall_checksum mismatch for '{req.text}': "
-                    f"has {row.wall_checksum}, built archive has {built.sandyard_wall_sha256}"
-                )
-        else:
-            problems.append(f"invalid person result {row.result!r}: {req.text}")
+    if person is not None:
+        for req_name in person.rows:
+            if req_name not in req_by_text:
+                problems.append(f"unknown requirement in person results: {req_name}")
+            elif not req_by_text[req_name].needs_person:
+                problems.append(f"automated requirement placed in person results: {req_name}")
+
+        for req in requirements:
+            if not req.needs_person:
+                continue
+            row = person.rows.get(req.text)
+            if row is None:
+                problems.append(f"missing person result: {req.text}")
+                continue
+            if row.result == "skipped":
+                problems.append(f"skipped person requirement: {req.text}")
+            elif row.result == "failed":
+                suffix = f" ({row.seen})" if row.seen else ""
+                problems.append(f"failed person requirement{suffix}: {req.text}")
+            elif row.result == "not tested":
+                if not row.seen:
+                    problems.append(f"person result marked 'not tested' without a reason: {req.text}")
+                if row.checksum and row.checksum != "-" and row.checksum != built.sandyard_sha256:
+                    problems.append(
+                        f"person result checksum mismatch for '{req.text}': "
+                        f"has {row.checksum}, built archive has {built.sandyard_sha256}"
+                    )
+                if (
+                    row.wall_checksum
+                    and row.wall_checksum != "-"
+                    and row.wall_checksum != built.sandyard_wall_sha256
+                ):
+                    problems.append(
+                        f"person result wall_checksum mismatch for '{req.text}': "
+                        f"has {row.wall_checksum}, built archive has {built.sandyard_wall_sha256}"
+                    )
+                not_tested.append(req.text)
+            elif row.result == "passed":
+                if not row.date:
+                    problems.append(f"person result missing date: {req.text}")
+                if not row.machine:
+                    problems.append(f"person result missing machine: {req.text}")
+                if not row.seen:
+                    problems.append(f"person result missing one-line observation: {req.text}")
+                if row.checksum != built.sandyard_sha256:
+                    problems.append(
+                        f"person result checksum mismatch for '{req.text}': "
+                        f"has {row.checksum or '(empty)'}, built archive has {built.sandyard_sha256}"
+                    )
+                if row.wall_checksum and row.wall_checksum != built.sandyard_wall_sha256:
+                    problems.append(
+                        f"person result wall_checksum mismatch for '{req.text}': "
+                        f"has {row.wall_checksum}, built archive has {built.sandyard_wall_sha256}"
+                    )
+            else:
+                problems.append(f"invalid person result {row.result!r}: {req.text}")
 
     if problems:
         raise ReleaseError(problems)
@@ -1732,6 +3174,8 @@ def arm64_section(arm64: Arm64Release, requirements: list[Requirement]) -> list[
         f"- **Start time and idle memory:** measured, and not judged, because nobody can watch the host of a rented server. {arm64.day.numbers}",
     ]
     for req in automated:
+        if repeated := repeated_after_red(req, [auto]):
+            lines.append(f"- **Ran again alone:** {req.text} ({repeated}).")
         if missed := auto.rows[req.text].get("not_shown"):
             assert isinstance(missed, list)
             lines.append(f"- **Not shown in full there:** {req.text} ({'; '.join(map(str, missed))}).")
@@ -1746,6 +3190,162 @@ def arm64_section(arm64: Arm64Release, requirements: list[Requirement]) -> list[
     return lines
 
 
+def _measure_kind_for_requirement(req: Requirement) -> str | None:
+    if not req.needs_person:
+        return None
+    if req.text == MEASURE_START_REQ or "start-time" in req.person_note.lower():
+        return "start"
+    if req.text == MEASURE_MEMORY_REQ or "memory runs" in req.person_note.lower():
+        return "memory"
+    return None
+
+
+def _measure_comparison_label(m: MeasureResults, *, prev_version: str = "", prev_sha: str = "") -> str:
+    if not m.old_commit:
+        return "fixed limits only, not compared with an earlier version"
+    if prev_version and prev_sha and m.old_archive_sha256 == prev_sha:
+        return f"compared with Sandyard `{prev_version}` (`{m.old_commit[:12]}`, archive `{m.old_archive_sha256[:12]}`)"
+    return f"compared with `{m.old_commit[:12]}` (archive `{m.old_archive_sha256[:12]}`)"
+
+
+def fast_release_section(
+    autos: Sequence[AutoResults],
+    first_try: dict[str, dict],
+    last_full_release: str,
+    requirements: list[Requirement],
+    *,
+    person: PersonResults | None = None,
+    gate: GateResults | None = None,
+    measures: Sequence[MeasureResults] = (),
+) -> list[str]:
+    """Render the Fast release section describing only what the supplied evidence shows."""
+    missing = [sys_name for sys_name, _label in FAST_FIRST_TRY_ORDER if sys_name not in first_try]
+    if missing:
+        raise ReleaseError(f"fast release page requires all five first-try systems (missing: {', '.join(missing)}).")
+    if not VERSION_RE.fullmatch(last_full_release):
+        raise ReleaseError(f"Invalid last full release version: {last_full_release!r}.")
+
+    ubuntu_autos = [
+        a for a in autos if system_key_for(a.os_id, a.os_version_id) in FAST_UBUNTU_SLOTS
+    ]
+    ubuntu_keys = {system_key_for(a.os_id, a.os_version_id) for a in ubuntu_autos}
+    missing_ubuntu = [s for s in FAST_UBUNTU_SLOTS if s not in ubuntu_keys]
+    if missing_ubuntu:
+        raise ReleaseError(
+            f"fast release page requires automated checks on both Ubuntu 24.04 and Ubuntu 26.04 "
+            f"(missing: {', '.join(missing_ubuntu)})."
+        )
+
+    sample = first_try["ubuntu-24.04"]
+    prev_version = str(sample.get("previous_version", "")).strip()
+    prev_sha = str(sample.get("previous_archive_sha256", "")).strip()
+    auto_reqs = [r for r in requirements if not r.needs_person]
+    omarchy_tested = any(a.os_id == "omarchy" or "omarchy" in a.system.lower() for a in autos)
+
+    lines = [
+        "",
+        "## Fast release",
+        "",
+        "This is a **fast release**, not a full milestone release.",
+        "",
+        f"- **Last full release:** Sandyard `{last_full_release}` was the last release with the full round of checks.",
+    ]
+
+    if person is None:
+        omitted_bits = ["eight-hour unattended agent night", "real-account sign-in trial", "week of real use"]
+        if measures:
+            omitted_bits.append("person sign-off on the measured requirements below")
+        else:
+            omitted_bits.append("judged quiet-machine start-time and idle-memory comparison (`tests/release/measure.py`)")
+        lines.append(f"- **Not run for this fast release:** {', '.join(omitted_bits)}.")
+    else:
+        not_tested_rows = [r.text for r in requirements if r.needs_person and person.rows[r.text].result != "passed"]
+        passed_rows = [r.text for r in requirements if r.needs_person and person.rows[r.text].result == "passed"]
+        lines.append(
+            f"- **Person checks supplied:** {len(passed_rows)} passed, {len(not_tested_rows)} not tested "
+            "(see the requirement table below)."
+        )
+
+    lines.append("- **Automated release suites on Ubuntu 24.04 and Ubuntu 26.04:**")
+    for slot_sys, label in (("ubuntu-24.04", "Ubuntu 24.04"), ("ubuntu-26.04", "Ubuntu 26.04")):
+        match = next(a for a in ubuntu_autos if system_key_for(a.os_id, a.os_version_id) == slot_sys)
+        passed_n = sum(1 for r in auto_reqs if match.rows.get(r.text, {}).get("result") == "passed")
+        applicable_n = sum(1 for r in auto_reqs if match.rows.get(r.text, {}).get("result") != "not_on_system")
+        not_shown_n = sum(1 for r in auto_reqs if match.rows.get(r.text, {}).get("not_shown"))
+        extra = f", {not_shown_n} with partial coverage covered elsewhere" if not_shown_n else ""
+        lines.append(
+            f"  - **{label}:** {match.system}, kernel `{match.kernel}`, at `{match.time}` "
+            f"({passed_n} of {applicable_n} applicable automated requirements passed{extra})."
+        )
+
+    if gate is not None:
+        lines.append("- **Complete CI runs (`ci.yml`) on Ubuntu 24.04 and Ubuntu 26.04:**")
+        for slot_sys, label in (("ubuntu-24.04", "Ubuntu 24.04"), ("ubuntu-26.04", "Ubuntu 26.04")):
+            ci_run = gate.ci[slot_sys]
+            lines.append(
+                f"  - **{label}:** commit `{ci_run.commit[:12]}`, `{ci_run.result}` "
+                f"({ci_run.passed} passed, {ci_run.failed} failed, {len(ci_run.steps)} CI steps), "
+                f"output SHA-256 `{ci_run.output_sha256}`."
+            )
+        lines.append(f"- **Independent code readings (writer family: `{gate.writer_family}`):**")
+        for rd in gate.readings:
+            lines.append(
+                f"  - **Reader family `{rd.family}`:** commit `{rd.commit[:12]}`, `{rd.verdict}`, "
+                f"report SHA-256 `{rd.report_sha256}`."
+            )
+
+    if measures:
+        lines.append("- **Judged start-time and idle-memory measurements (`tests/release/measure.py`):**")
+        for m in sorted(measures, key=lambda x: x.system):
+            s_summary = "; ".join(m.start_numbers[:2])
+            m_summary = "; ".join(m.memory_numbers[:2])
+            cmp_note = _measure_comparison_label(m, prev_version=prev_version, prev_sha=prev_sha)
+            lines.append(
+                f"  - **{m.system}:** start `{m.start_verdict}` ({s_summary}); "
+                f"memory `{m.memory_verdict}` ({m_summary}); {cmp_note}."
+            )
+
+    update_note = (
+        f"update from Sandyard `{prev_version}` (`{prev_sha}`) with a kept yard and going back"
+        if prev_version and prev_sha
+        else "update from the previous release with a kept yard and going back"
+    )
+    lines.extend(
+        [
+            f"- **First try on fresh official images (all five systems):** each machine started from the maker's untouched official image with an ordinary user account and ran prerequisite package installation, install with SHA-256 verification, `sandyard setup` (on Ubuntu) and `sandyard check`, a first yard with a plain command (no agent, no sign-in, no key), `sandyard diff` and `sandyard land`, {update_note}, and removal.",
+            (
+                "- **Omarchy:** Omarchy was tested in the automated suite listed above; the official-image first try used the official Arch Linux cloud image."
+                if omarchy_tested
+                else "- **Omarchy:** Omarchy itself was not tried for this release; only the official Arch Linux cloud image was tested."
+            ),
+            "- **Debian 13 (desktop):** started from Debian's untouched official server image (`debian-13-generic-amd64.qcow2`) and installed `task-gnome-desktop` from Debian's own repositories inside the machine before Sandyard; it is not a separate maker desktop image.",
+            "",
+            "| System | Kernel | Official image | Verified image checksum | Result |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+    )
+    for sys_name, label in FAST_FIRST_TRY_ORDER:
+        rec = first_try[sys_name]
+        image = rec.get("image") or {}
+        img_name = str(image.get("name", "")).strip()
+        algo = str(image.get("checksum_algorithm", "")).strip().lower()
+        checksum = str(image.get("checksum", "")).strip()
+        kernel = str(rec.get("kernel", "")).strip()
+        ended = str(rec.get("ended", "")).strip()
+        seconds = rec.get("seconds")
+        dur = f"{float(seconds):.0f}s" if isinstance(seconds, (int, float)) else "?"
+        ck_cell = f"{algo}: `{checksum}`" if algo and checksum else f"`{checksum}`"
+        row_label = (
+            "Arch (Omarchy not tried)"
+            if sys_name == "arch" and not omarchy_tested
+            else label
+        )
+        lines.append(
+            f"| {md_cell(row_label)} | `{md_cell(kernel)}` | `{md_cell(img_name)}` | {md_cell(ck_cell)} | passed ({dur}, `{md_cell(ended)}`) |"
+        )
+    return lines
+
+
 def render_page(
     *,
     version: str,
@@ -1754,22 +3354,36 @@ def render_page(
     built: BuiltArchive,
     requirements: list[Requirement],
     auto: AutoResults | Sequence[AutoResults],
-    person: PersonResults,
+    person: PersonResults | None,
     not_tested: list[str],
     install_sha256: str | None = None,
     sessions: Sequence[SessionResults] = (),
     arm64: Arm64Release | None = None,
+    fast: bool = False,
+    first_try: dict[str, dict] | None = None,
+    last_full_release: str | None = None,
+    gate: GateResults | None = None,
+    measures: Sequence[MeasureResults] = (),
 ) -> str:
+    if not fast and person is None:
+        raise ReleaseError("Person results are required to render an ordinary release page.")
+    if fast:
+        if first_try is None:
+            raise ReleaseError("first_try results are required to render a fast release page.")
+        if not last_full_release:
+            raise ReleaseError("last_full_release is required to render a fast release page.")
+
     autos = [auto] if isinstance(auto, AutoResults) else list(auto)
-    multi = len(autos) > 1 or bool(sessions)
+    multi = len(autos) > 1 or bool(sessions) or fast
     passed_count = len(requirements) - len(not_tested)
     person_total = sum(1 for r in requirements if r.needs_person)
     person_machines: list[str] = []
-    for req in requirements:
-        if req.needs_person:
-            row = person.rows[req.text]
-            if row.result == "passed" and row.machine and row.machine not in person_machines:
-                person_machines.append(row.machine)
+    if person is not None:
+        for req in requirements:
+            if req.needs_person:
+                row = person.rows[req.text]
+                if row.result == "passed" and row.machine and row.machine not in person_machines:
+                    person_machines.append(row.machine)
 
     lines: list[str] = []
     if rehearsal:
@@ -1849,7 +3463,12 @@ def render_page(
             ]
             matches.sort(key=lambda a: 0 if kind_for(a.desktop_check) == "desktop" else 1)
             if not matches:
-                lines.append(f"  - **{label}:** not checked automatically for this release.")
+                if fast:
+                    lines.append(
+                        f"  - **{label}:** first-try official-image check only (fast release; see [Fast release](#fast-release))."
+                    )
+                else:
+                    lines.append(f"  - **{label}:** not checked automatically for this release.")
                 continue
             for a in matches:
                 kind = kind_for(a.desktop_check) or "server"
@@ -1876,9 +3495,14 @@ def render_page(
         for kind, label in (("desktop", "Debian 13 (desktop)"), ("server", "Debian 13 (server)")):
             sess = sess_by_kind.get(kind)
             if sess is None:
-                lines.append(
-                    f"  - **{label}:** not checked by `{SESSION_SCRIPT_PATH}` for this release."
-                )
+                if fast:
+                    lines.append(
+                        f"  - **{label}:** not run for this fast release (last full round: Sandyard `{last_full_release}`)."
+                    )
+                else:
+                    lines.append(
+                        f"  - **{label}:** not checked by `{SESSION_SCRIPT_PATH}` for this release."
+                    )
             else:
                 lines.append(
                     f"  - **{label}:** passed on {sess.system}, kernel `{sess.kernel}`, at `{sess.time}`."
@@ -1888,9 +3512,43 @@ def render_page(
         lines.append(f"- **Person checks run on{' PCs' if arm64 else ''}:** {', '.join(person_machines)}.")
     if arm64:
         lines.extend(arm64_section(arm64, requirements))
+    if fast:
+        assert first_try is not None and last_full_release is not None
+        lines.extend(
+            fast_release_section(
+                autos,
+                first_try,
+                last_full_release,
+                requirements,
+                person=person,
+                gate=gate,
+                measures=measures,
+            )
+        )
 
     lines.extend(["", "## Verification results", ""])
-    if not multi:
+    if fast and person is None:
+        tested_labels = ", ".join(label for label, _kind, _a in ordered_autos(autos))
+        measured_person_n = (
+            sum(1 for r in requirements if _measure_kind_for_requirement(r) is not None) if measures else 0
+        )
+        unrun_person_n = person_total - measured_person_n
+        if measured_person_n:
+            person_part = (
+                f"the {measured_person_n} measurement requirement(s) were judged by `tests/release/measure.py` "
+                f"(person sign-off not run), and the remaining {unrun_person_n} person check(s) were not run "
+                f"for this fast release (last full round: Sandyard `{last_full_release}`)."
+            )
+        else:
+            person_part = (
+                f"the {person_total} person check(s) were not run for this fast release "
+                f"(last full round: Sandyard `{last_full_release}`)."
+            )
+        summary = (
+            f"Every applicable automated requirement passed in the release suite(s) on {tested_labels}; "
+            f"systems marked first-try only ran the official-image smoke check above, and {person_part}"
+        )
+    elif not multi:
         if not_tested:
             summary = (
                 f"{passed_count} of {len(requirements)} requirements passed; "
@@ -1918,9 +3576,15 @@ def render_page(
         "servers or the walls, with a test program built from Sandyard's source code."
     )
 
-    renewals = [("on PCs: ", person), ("on Arm64: ", arm64.person)] if arm64 else [("", person)]
-    said = [f"{where}{'not tested' if sign_in_renewal_not_tested(who) else 'tested'}" for where, who in renewals]
-    lines += ["", f"**Sign-in:** renewal of the sign-in: {'; '.join(said)}."]
+    if person is None:
+        lines += [
+            "",
+            f"**Sign-in:** renewal of the sign-in: not tested (fast release; last full round: Sandyard `{last_full_release}`).",
+        ]
+    else:
+        renewals = [("on PCs: ", person), ("on Arm64: ", arm64.person)] if arm64 else [("", person)]
+        said = [f"{where}{'not tested' if sign_in_renewal_not_tested(who) else 'tested'}" for where, who in renewals]
+        lines += ["", f"**Sign-in:** renewal of the sign-in: {'; '.join(said)}."]
 
     if any(
         a.rows[req.text].get("test_build")
@@ -2014,6 +3678,9 @@ def render_page(
                     )
                 if any_test_build:
                     result += ", with a test build"
+            if repeated := repeated_after_red(req, autos):
+                result += ", repeated after a failure"
+                shown += f". Ran again alone: {repeated}"
             missed = [
                 f"{label} ({'; '.join(a.rows[req.text]['not_shown'])})"
                 for label, _kind, a in (canonical if multi else [(autos[0].system, "", autos[0])])
@@ -2023,12 +3690,32 @@ def render_page(
                 result += ", not in full on every system"
                 shown += f". Not shown on: {', '.join(missed)}"
         else:
-            row = person.rows[req.text]
-            if row.result == "passed":
-                shown = f"Person check ({row.date}, {row.machine}): {row.seen}"
+            if person is None:
+                mkind = _measure_kind_for_requirement(req) if measures else None
+                if mkind is not None:
+                    sample_ft = first_try["ubuntu-24.04"] if first_try else {}
+                    pv = str(sample_ft.get("previous_version", "")).strip()
+                    ps = str(sample_ft.get("previous_archive_sha256", "")).strip()
+                    bits: list[str] = []
+                    for m in sorted(measures, key=lambda x: x.system):
+                        nums = m.start_numbers if mkind == "start" else m.memory_numbers
+                        cmp_note = _measure_comparison_label(m, prev_version=pv, prev_sha=ps)
+                        bits.append(f"{m.system}: {'; '.join(nums[:2])} ({cmp_note})")
+                    shown = (
+                        f"Measured by `tests/release/measure.py` (person sign-off not run): "
+                        f"{'; '.join(bits)}."
+                    )
+                    result = "measured (person sign-off not run)"
+                else:
+                    shown = f"Not run in this fast release; last full round: Sandyard {last_full_release}."
+                    result = "not run (fast release)"
             else:
-                shown = f"Not tested: {row.seen}"
-            result = "passed, checked by a person" if row.result == "passed" else row.result
+                row = person.rows[req.text]
+                if row.result == "passed":
+                    shown = f"Person check ({row.date}, {row.machine}): {row.seen}"
+                else:
+                    shown = f"Not tested: {row.seen}"
+                result = "passed, checked by a person" if row.result == "passed" else row.result
         lines.append(f"| {number} | {md_cell(req.text)} | {md_cell(result)} |")
         evidence.append(f"{number}. {md_cell(shown)}")
 
@@ -2051,10 +3738,14 @@ def render_page(
             "",
             "## Checksums (SHA-256)",
             "",
-            f"Built from commit `{built.commit}`.",
+            f"Built from the source with the checksum `{built.source}`. `sandyard --version` prints its first 12 digits.",
             "",
-            "That commit is in the development history, which is not published. The public commit of this release "
-            "names it in its `Sandyard-source` line, and `sandyard --version` prints its first 12 characters.",
+            f"The source is the public commit with the tag `v{version}`. In a clone of the repository, "
+            f"`sh packaging/archive.sh --source v{version}` prints the same checksum. It covers every file that the program "
+            "is built from, and no test and no other page.",
+            "",
+            f"The release was made at commit `{built.commit}` of the development history, which is not published. "
+            "The public commit names it in its `Sandyard-source` line.",
             "",
             "| File | SHA-256 |",
             "| --- | --- |",
@@ -2213,11 +3904,11 @@ def fsync_dir(path: Path) -> None:
 def run_release(
     *,
     repo: Path,
-    table_path: Path,
+    table_path: Path | None = None,
     auto_path: Path | None = None,
     auto_paths: Sequence[Path] | None = None,
     session_paths: Sequence[Path] = (),
-    person_path: Path,
+    person_path: Path | None = None,
     out_dir: Path,
     rehearsal: bool,
     expected_commit: str,
@@ -2225,6 +3916,11 @@ def run_release(
     os_release: Path = Path("/etc/os-release"),
     arm64_day: Path | None = None,
     arm64_person: Path | None = None,
+    fast: bool = False,
+    first_try_dir: Path | None = None,
+    previous_sha256: str | None = None,
+    gate_path: Path | None = None,
+    measure_paths: Sequence[Path] = (),
 ) -> int:
     if auto_path is not None and auto_paths is not None:
         raise ReleaseError("Pass either auto_path or auto_paths, not both.")
@@ -2233,6 +3929,20 @@ def run_release(
         raise ReleaseError("At least one automated results file is required.")
     if (arm64_day is None) != (arm64_person is None):
         raise ReleaseError("--arm64 and --arm64-person belong together.")
+    if not fast and person_path is None:
+        raise ReleaseError("--person is required for an ordinary release.")
+    if fast and table_path is not None:
+        raise ReleaseError("--fast always uses the committed tests/release/requirements.tsv and refuses --table.")
+    if not fast and table_path is None:
+        table_path = repo / "tests" / "release" / "requirements.tsv"
+    if fast and arm64_day is not None:
+        raise ReleaseError("--fast cannot be combined with --arm64.")
+    if fast and first_try_dir is None:
+        raise ReleaseError("--fast requires --first-try DIR.")
+    if fast and gate_path is None:
+        raise ReleaseError("--fast requires --gate FILE.")
+    if (fast or first_try_dir is not None) and not previous_sha256:
+        raise ReleaseError("--first-try requires --previous-sha256.")
 
     refuse_arm64_switch_env()
     build_os = detect_os(os_release)
@@ -2245,19 +3955,60 @@ def run_release(
 
     commit = require_expected_commit(repo, expected_commit)
     version = release_version(repo, commit)
+    if fast:
+        major, minor, _patch = _semver_tuple(version)
+        if (major, minor) not in FAST_ALLOWED_MINORS:
+            allowed = ", ".join(f"{a}.{b}.x" for a, b in FAST_ALLOWED_MINORS)
+            raise ReleaseError(f"--fast is allowed only for {allowed} releases, not {version}.")
     check_no_trial_build_config(repo, commit)
     check_pages(pages_of(repo, commit), arm64=arm64_day is not None)
     tree = run_git(repo, "rev-parse", f"{commit}^{{tree}}").strip()
     require_empty_out_dir(out_dir)
-    requirements = load_requirements(table_path)
-    autos = [parse_auto_results(p) for p in resolved_autos]
+    requirements = load_commit_requirements(repo, commit) if fast else load_requirements(table_path)  # type: ignore[arg-type]
+    given = [parse_auto_results(p) for p in resolved_autos]
+    # The whole table of the Arm64 server is in the folder of the day, and only its repeated rows come with --auto.
+    again_there = [auto for auto in given if arm64_day is not None and auto.some_rows and auto.arch == "aarch64"]
+    autos = with_repeated_rows(repo, [auto for auto in given if auto not in again_there])
     sessions = [parse_session_results(p) for p in session_paths]
-    person = parse_person_results(person_path)
+    measures = [parse_measure_results(p) for p in measure_paths]
+    check_still_counts(repo, commit, requirements, autos, sessions)
+
+    last_full_release: str | None = None
+    last_full_sha256: str | None = None
+    last_full_commit: str | None = None
+    previous_version: str | None = None
+    gate: GateResults | None = None
+    protected_files: list[str] = []
+    if fast:
+        last_full_release, last_full_sha256, last_full_commit = read_last_full_release(repo, commit, version)
+        previous_version, _ = find_previous_release(
+            repo,
+            commit,
+            version,
+            last_full_version=last_full_release,
+            last_full_sha256=last_full_sha256,
+            previous_sha256=previous_sha256,
+        )
+        protected_files, _measure_files = check_fast_protected_changes(
+            repo, last_full_commit, commit, autos, sessions, measures
+        )
+        assert gate_path is not None
+        gate = parse_gate_results(gate_path)
+        validate_gate_results(repo, commit, gate, protected_changed=bool(protected_files))
+    elif first_try_dir is not None:
+        previous_version, _ = find_previous_release(repo, commit, version, previous_sha256=previous_sha256)
+
+    person = parse_person_results(person_path) if person_path is not None else None
     install_bytes = read_commit_installer(repo, commit)
     refuse_arm64_switch_installer(install_bytes)
     day = None
     if arm64_day is not None and arm64_person is not None:
-        day = read_arm64_day(arm64_day, commit, rehearsal=rehearsal)
+        day = read_arm64_day(arm64_day, commit, rehearsal=rehearsal, repo=repo)
+        try:
+            day = replace(day, auto=with_repeated_rows(repo, [day.auto, *again_there])[0])
+            check_still_counts(repo, commit, requirements, [day.auto])
+        except ReleaseError as exc:
+            raise ReleaseError([f"Arm64: {problem}" for problem in exc.problems]) from exc
         there = parse_person_results(arm64_person)
         install_bytes = installer_for_both(install_bytes)
         check_installer_for_both(install_bytes)
@@ -2266,20 +4017,43 @@ def run_release(
     install_sha256 = sha256_bytes(install_bytes)
 
     built = build_archive_twice(repo, commit)
+    if measures:
+        validate_measure_results(repo, commit, built, measures)
+    first_try_records: dict[str, dict] | None = None
+    if first_try_dir is not None:
+        assert previous_version is not None and previous_sha256 is not None
+        first_try_records = validate_first_try_results(
+            repo,
+            commit,
+            built,
+            install_sha256,
+            first_try_dir,
+            previous_version,
+            previous_sha256,
+            expected_version=version,
+        )
     not_tested = validate_results(
         requirements,
         built,
         autos,
         person,
         expected_version=version,
+        expected_arch="x86_64",
         sessions=sessions,
+        fast=fast,
     )
     arm64 = None
     if day is not None:
         arm64_built = build_archive_twice(repo, commit, arm64_installer=install_bytes)
         try:
             open_there = validate_results(
-                requirements, arm64_built, day.auto, there, expected_version=version, shown_elsewhere=autos
+                requirements,
+                arm64_built,
+                day.auto,
+                there,
+                expected_version=version,
+                expected_arch="aarch64",
+                shown_elsewhere=autos,
             )
         except ReleaseError as exc:
             raise ReleaseError([f"Arm64: {problem}" for problem in exc.problems]) from exc
@@ -2296,6 +4070,11 @@ def run_release(
         install_sha256=install_sha256,
         sessions=sessions,
         arm64=arm64,
+        fast=fast,
+        first_try=first_try_records,
+        last_full_release=last_full_release,
+        gate=gate,
+        measures=measures,
     )
     check_page_version(page_text, version, rehearsal)
     privacy_problems = check_no_private_words(page_text, forbidden=forbidden)
@@ -2308,6 +4087,9 @@ def run_release(
         print(f"Wrote {out_dir / name}")
     if arm64 and arm64.day.repeated:
         print(f"Arm64 steps that ran more than once: {', '.join(arm64.day.repeated)}.", file=sys.stderr)
+    if fast and rehearsal:
+        print("Rehearsal only: fast-release rehearsal cannot be published (exit 4).", file=sys.stderr)
+        return EXIT_REHEARSAL
     if not_tested or (arm64 and arm64.not_tested):
         print(
             f"Incomplete: {len(not_tested)} person requirement(s) marked 'not tested'"
@@ -2364,8 +4146,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="append",
         default=None,
         help=(
-            "JSON results written by tests/release/run.py; repeat once per system "
-            "(default: <repo>/target/release-results.json)."
+            "JSON results written by tests/release/run.py; repeat once per system, and once more for each "
+            "run with --rows (default: <repo>/target/release-results.json)."
         ),
     )
     ap.add_argument(
@@ -2381,8 +4163,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--person",
         type=Path,
-        required=True,
-        help="TOML file with results for requirements that need a person.",
+        default=None,
+        help="TOML file with results for requirements that need a person (required unless --fast is set).",
     )
     ap.add_argument(
         "--arm64",
@@ -2400,6 +4182,52 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="As --person, for the checks that a person made on the Arm64 server.",
+    )
+    ap.add_argument(
+        "--fast",
+        action="store_true",
+        help=(
+            "Fast release gate (0.7.x and 0.8.x only): reads the last full release from "
+            "packaging/last-full-release.txt and Git tags, requires Ubuntu 24.04 and 26.04 --auto "
+            "results, --first-try DIR, --previous-sha256, and --gate FILE; omits --person and "
+            "--session unless a protected part changed."
+        ),
+    )
+    ap.add_argument(
+        "--first-try",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help=(
+            "Directory holding exactly the five official-image first-try JSON files written by "
+            "packaging/first_try.py. Required with --fast."
+        ),
+    )
+    ap.add_argument(
+        "--previous-sha256",
+        default=None,
+        help="SHA-256 of the previous public release archive verified in --first-try.",
+    )
+    ap.add_argument(
+        "--gate",
+        metavar="FILE",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file recording the complete ci.yml runs (Ubuntu 24.04 and 26.04), writer family, "
+            "and independent READY readings. Required with --fast."
+        ),
+    )
+    ap.add_argument(
+        "--measure",
+        metavar="FILE",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "JSON results written by tests/release/measure.py judge --out FILE; required for all "
+            "five systems under --fast when a resource-limit or measurement-sensitive file changed."
+        ),
     )
     ap.add_argument(
         "--rehearsal",
@@ -2423,7 +4251,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--table",
         type=Path,
         default=None,
-        help="Path to requirements.tsv (default: <repo>/tests/release/requirements.tsv).",
+        help="Path to requirements.tsv (default: <repo>/tests/release/requirements.tsv; refused with --fast).",
     )
     ap.add_argument(
         "--repo",
@@ -2431,16 +4259,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Clean checkout to build from (default: current directory).",
     )
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if not args.fast and args.person is None:
+        ap.error("the following arguments are required: --person")
+    if args.fast and args.table is not None:
+        ap.error("--table cannot be used with --fast")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo = (args.repo or Path.cwd()).resolve()
-    table_path = (args.table or repo / "tests" / "release" / "requirements.tsv").resolve()
+    table_path = None if args.fast else (args.table or repo / "tests" / "release" / "requirements.tsv").resolve()
     auto_paths = tuple(p.resolve() for p in (args.auto or [repo / "target" / "release-results.json"]))
     session_paths = tuple(p.resolve() for p in args.session)
-    person_path = args.person.resolve()
+    measure_paths = tuple(p.resolve() for p in args.measure)
+    person_path = args.person.resolve() if args.person else None
     out_dir = (args.out or repo / "target" / "release").resolve()
 
     try:
@@ -2456,6 +4290,11 @@ def main(argv: list[str] | None = None) -> int:
             forbidden=tuple(word for word in args.forbid if word),
             arm64_day=args.arm64.resolve() if args.arm64 else None,
             arm64_person=args.arm64_person.resolve() if args.arm64_person else None,
+            fast=args.fast,
+            first_try_dir=args.first_try.resolve() if args.first_try else None,
+            previous_sha256=args.previous_sha256,
+            gate_path=args.gate.resolve() if args.gate else None,
+            measure_paths=measure_paths,
         )
     except ReleaseError as exc:
         print("release.py refused:", file=sys.stderr)

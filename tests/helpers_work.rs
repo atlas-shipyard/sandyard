@@ -369,7 +369,7 @@ fn search_alias() {
 fn one_shot_listener() {
     let dir = scratch();
     let bin = probe(dir.path());
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = servers::bind_non_ephemeral_loopback_excluding(&[]);
     let addr = socket.local_addr().unwrap();
     let attempt = [bin.into(), "tcp".into(), addr.to_string().into()];
     // Consume the one-shot listener between the first and second controls.
@@ -377,20 +377,17 @@ fn one_shot_listener() {
     let prefix = [
         "sh".into(),
         "-c".into(),
-        format!(
-            "touch {}; sleep 0.2; bin=$1; shift 2; exec \"$bin\" \"$@\"",
-            f.display()
-        )
-        .into(),
-        "launch".into(),
+        r#"set -e; touch "$0"; while test -e "$0"; do sleep 0.01; done
+           bin=$1; shift 2; exec "$bin" "$@""#
+            .into(),
+        f.clone().into_os_string(),
     ];
     let waiter = thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(2);
-        while !f.exists() {
-            assert!(Instant::now() < end);
-            thread::sleep(Duration::from_millis(5))
-        }
-        drop(socket)
+        failpoints::until("first control completed", 2 * quick().timeout, || {
+            f.exists()
+        });
+        drop(socket);
+        fs::remove_file(f).unwrap();
     });
     fails("outside control failed", || {
         quick().refused(&attempt, &prefix, libc::ECONNREFUSED)

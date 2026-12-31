@@ -58,6 +58,12 @@ impl YardLock {
         self.lock_fd
     }
 
+    /// The same lock once more. The yard is free only when every one of them is closed, here and in the
+    /// programs that got one.
+    pub(crate) fn again(&self) -> SandyardResult<OwnedFd> {
+        self.lock_fd.try_clone().map_err(error)
+    }
+
     /// Wraps a lock file descriptor received by the supervisor over `SCM_RIGHTS` after
     /// verifying it refers to a valid regular lock file.
     pub fn from_received_fd(fd: OwnedFd, lock_path: PathBuf) -> SandyardResult<Self> {
@@ -937,7 +943,9 @@ fn in_use_by_another(layout: &YardLayout, unchanged: &str) -> Refusal {
     // `sandyard stop` finds a run in the same way, so it is named only when it can help.
     let (who, hint) = match crate::supervisor::running(&layout.yard_dir) {
         Ok(None) => (
-            format!("Another command of Sandyard uses the yard {yard}, such as `sandyard diff`."),
+            format!(
+                "Another command of Sandyard uses the yard {yard}, such as `sandyard diff` or `sandyard test`."
+            ),
             "Try again when that command has ended. Ctrl-C in its terminal ends it.".into(),
         ),
         Ok(Some(run)) => (
@@ -1080,15 +1088,22 @@ fn take(dir: &File, path: &Path, allow_create: bool, unchanged: &str) -> Sandyar
     let read = read.map_err(error)?.unwrap_or(0);
     let run = std::str::from_utf8(&text[..read]).ok();
     let run = run.and_then(|name| RunId::new(name).ok());
-    if let Some(run) = run
-        && let group = crate::service::group_of_run(&run)?
-        && crate::service::has_programs(&group)
+    if let Some(run) = run {
+        no_program_of(&run, unchanged)?;
+    }
+    Ok(lock)
+}
+
+/// Refuses while a program of this run is still there.
+fn no_program_of(run: &RunId, unchanged: &str) -> SandyardResult<()> {
+    let group = crate::service::group_of_run(run)?;
+    if crate::service::has_programs(&group)
         // The cleanup of that run is in its group itself.
         && !own_group().is_some_and(|own| own.starts_with(&group))
     {
-        return Err(held_yard(&run, unchanged));
+        return Err(held_yard(run, unchanged));
     }
-    Ok(lock)
+    Ok(())
 }
 
 fn own_group() -> Option<PathBuf> {
@@ -1233,9 +1248,9 @@ struct Identity {
     needs: Option<u32>,
 }
 
-/// This Sandyard can work with every yard that needs no more than this version: 6 is 0.6, and 1002
+/// This Sandyard can work with every yard that needs no more than this version: 7 is 0.7, and 1002
 /// would be 1.2.
-const KNOWN: u32 = 6;
+const KNOWN: u32 = 7;
 /// The code of the refusal of every other yard.
 pub(crate) const NEEDS_NEWER: &str = "newer-version-needed";
 
@@ -1296,6 +1311,11 @@ fn remember_grant(dir: &File, info: &Identity, project: &ProjectIdentity) -> San
 /// The agent that the yard was made for.
 pub(crate) fn preset_of(layout: &YardLayout) -> SandyardResult<Option<PresetKind>> {
     Ok(identity(&anchor(&layout.yard_dir)?)?.preset)
+}
+
+/// The same for the folder of a yard whose lock the caller holds.
+pub(crate) fn agent_of(yard: &Path) -> SandyardResult<Option<PresetKind>> {
+    Ok(identity(&anchor(yard)?)?.preset)
 }
 
 fn identity(dir: &File) -> SandyardResult<Identity> {
@@ -2247,6 +2267,18 @@ pub fn lock_existing_yard(
     })
 }
 
+/// The same, but a busy yard is refused at once, also while Git only reads it.
+pub(crate) fn try_lock_existing_yard(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    yard: &YardId,
+) -> SandyardResult<(YardLayout, YardLock)> {
+    find(paths, project, None, Some(yard))
+        .and_then(Candidate::unless_newer)
+        .and_then(Candidate::lock)
+        .map_err(at(&paths.yards_dir))
+}
+
 /// Check the instance under the lock, before even finishing an interrupted exchange. With
 /// `--force` a yard that needs a later version is taken as it is, and a failed exchange does
 /// not keep the yard: all its copies go.
@@ -2475,10 +2507,14 @@ fn missing_yard_refusal_with(
     if list_names && let Some(moved) = yards_at_an_old_place(paths, project, None) {
         return refusal.with_hint(moved);
     }
+    let example = |command| match explicit {
+        Some(yard) => here_for(command, yard),
+        None => in_project(command),
+    };
     refusal.with_hint(format!(
         "A first `sandyard run` in that folder makes a yard, for example `{}` or `{} -- COMMAND`. For another project, go to its folder or use `--project`.",
-        in_project("sandyard run claude"),
-        in_project("sandyard run")
+        example("sandyard run claude"),
+        example("sandyard run")
     ))
 }
 
@@ -3150,6 +3186,75 @@ pub fn cleanup_abandoned_temp_dirs(paths: &SandyardPaths) -> SandyardResult<usiz
         }
     };
     cleanup().map_err(at(&paths.yards_dir))
+}
+
+/// Makes the folder for one test, private and empty but for its lock. Whoever holds the lock has the
+/// test. When nobody does any more, the next cleanup takes the folder away with everything in it.
+///
+/// It lies beside the folder of all yards, so nothing that looks at yards finds it.
+pub fn make_test_folder(paths: &SandyardPaths, run: &RunId) -> SandyardResult<(PathBuf, YardLock)> {
+    let paths = resolved(paths)?;
+    let (all, path) = (paths.tests_dir(), paths.test_dir(run));
+    let make = || {
+        ensure_private_dir(&all)?;
+        let all = anchor(&all)?;
+        // No cleanup can come between the folder and its lock.
+        let _catalog = catalog(all.try_clone().map_err(error)?)?;
+        mkdir(&all, Path::new(run.as_str())).map_err(error)?;
+        try_lock_yard(&path)
+    };
+    let lock = make().map_err(at(&path))?;
+    Ok((path, lock))
+}
+
+/// Deletes the folder of one test, unless somebody holds it. `first` comes just before. Returns
+/// whether the folder was there. The paths are [`resolved`].
+///
+/// The folder has two locks, as a yard has. The one on `.lock` is of whoever has the test, and the one
+/// on the folder of whoever works in it: the job that makes the duplicate, or another cleanup.
+pub(crate) fn collect_test_folder(
+    paths: &SandyardPaths,
+    run: &RunId,
+    first: impl FnOnce() -> SandyardResult<()>,
+) -> SandyardResult<bool> {
+    let Some(all) = optional_anchor(&paths.tests_dir())? else {
+        return Ok(false);
+    };
+    let not_in_use = |_: &File| no_program_of(run, UNCHANGED);
+    collect_checked(&all, &paths.test_dir(run), not_in_use, |all, name| {
+        first()?;
+        remove_child(all, name)
+    })
+}
+
+/// Takes away what tests have left that ended without their cleanup, also when a restart of the
+/// computer has taken the record of their run. Returns how many folders that were.
+pub fn cleanup_test_folders(paths: &SandyardPaths) -> SandyardResult<usize> {
+    let paths = resolved(paths)?;
+    let cleanup = || {
+        let Some(all) = optional_anchor(&paths.tests_dir())? else {
+            return Ok(0);
+        };
+        private(&all)?;
+        let (mut count, mut errors) = (0, Vec::new());
+        // Sandyard gives no other names here.
+        for run in names(&all)?.into_iter().flat_map(RunId::new) {
+            match collect_test_folder(&paths, &run, || Ok(())) {
+                Ok(removed) => count += usize::from(removed),
+                Err(e) if e.kind == RefusalKind::YardBusy => (),
+                Err(e) => errors.push(format!(
+                    "The folder of an earlier test is still there. {:?}: {}",
+                    paths.test_dir(&run),
+                    e.message
+                )),
+            }
+        }
+        match errors.is_empty() {
+            true => Ok(count),
+            false => Err(refuse(errors.join("\n"))),
+        }
+    };
+    cleanup().map_err(at(&paths.tests_dir()))
 }
 
 fn metadata_location(path: &Path) -> SandyardResult<(File, &Path)> {
@@ -3939,6 +4044,25 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn missing_yard_examples_create_the_requested_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(folder.path());
+        let project = record_project(folder.path());
+        let name = YardId::new("-requested").unwrap();
+        let hint = missing_yard_refusal(&paths, &project, Some(&name))
+            .hint
+            .unwrap();
+        assert!(
+            hint.contains("sandyard run claude --yard=-requested"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("sandyard run --yard=-requested -- COMMAND"),
+            "{hint}"
+        );
+    }
+
     /// `/proc/locks` can leave out a held lock in one reading, so one reading without it is not
     /// taken for a free lock.
     #[test]
@@ -4299,6 +4423,140 @@ pub(crate) mod tests {
         assert!(!is_in_use(&yard.join("gone")).unwrap());
     }
 
+    /// A folder of a test as it is in the middle of its life: a duplicate, a home with a package folder in
+    /// which nobody may write, and links to a file and a folder of the owner outside.
+    pub(crate) fn full_test_folder(paths: &SandyardPaths, outside: &Path, run: &RunId) -> YardLock {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (path, lock) = make_test_folder(paths, run).unwrap();
+        let package = path.join("home/go/pkg/mod/one");
+        fs::create_dir_all(&package).unwrap();
+        fs::create_dir_all(path.join("copy/.git")).unwrap();
+        fs::write(path.join("copy/work"), "agent").unwrap();
+        fs::write(package.join("file"), "package").unwrap();
+        symlink(outside, package.join("folder")).unwrap();
+        symlink(outside.join("marker"), package.join("link")).unwrap();
+        fs::set_permissions(&package, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(package.parent().unwrap(), fs::Permissions::from_mode(0o555)).unwrap();
+        lock
+    }
+
+    pub(crate) fn outside(root: &Path) -> PathBuf {
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("marker"), "the owner's").unwrap();
+        outside
+    }
+
+    #[test]
+    fn the_folder_of_a_test_goes_when_nobody_holds_it_and_takes_nothing_else_along() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let _guard = FORK_GUARD.write().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&root);
+        let outside = outside(&root);
+        let run = |name: &str| RunId::new(name).unwrap();
+        let sweep = || {
+            let swept = cleanup_test_folders(&paths);
+            let marker = fs::read(outside.join("marker"));
+            assert_eq!(marker.unwrap(), b"the owner's", "{swept:?}");
+            swept
+        };
+        assert_eq!(sweep().unwrap(), 0, "without any test");
+
+        let lock = full_test_folder(&paths, &outside, &run("one"));
+        let one = paths.test_dir(&run("one"));
+        assert!(
+            make_test_folder(&paths, &run("one")).is_err(),
+            "never twice"
+        );
+        // Whoever has the test.
+        assert_eq!(sweep().unwrap(), 0);
+        assert!(one.join("home/go/pkg/mod/one/file").exists());
+        // Only the job that makes the duplicate, after its launcher has died.
+        let job = File::open(&one).unwrap();
+        // A program that a neighbour starts can still have the handle of the look before.
+        soon("the look has let go", || job.try_lock().is_ok());
+        release(lock);
+        assert_eq!(sweep().unwrap(), 0);
+        assert!(one.join("home/go/pkg/mod/one/file").exists());
+        job.unlock().unwrap();
+        soon("nobody holds it", || sweep().unwrap() == 1);
+        assert!(!one.exists());
+
+        // A kill between the folder and its lock, and a folder that is no folder of a test.
+        ensure_private_dir(&paths.test_dir(&run("two"))).unwrap();
+        ensure_private_dir(&paths.tests_dir().join(".other")).unwrap();
+        // A link in the place of one stays, is named, and does not keep the others.
+        symlink(&outside, paths.test_dir(&run("a-link"))).unwrap();
+        release(full_test_folder(&paths, &outside, &run("three")));
+        let refusal = sweep().unwrap_err();
+        assert!(refusal.message.contains("a-link"), "{refusal:?}");
+        assert!(!refusal.message.contains("three"), "{refusal:?}");
+        let left = names(&anchor(&paths.tests_dir()).unwrap()).unwrap();
+        assert_eq!(
+            BTreeSet::from_iter(left),
+            [".other", "a-link"].map(Into::into).into()
+        );
+
+        // The same in the place of the folder of all tests.
+        fs::remove_dir_all(paths.tests_dir()).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_private_dir(&outside.join("four")).unwrap();
+        symlink(&outside, paths.tests_dir()).unwrap();
+        assert!(sweep().is_err());
+        assert!(make_test_folder(&paths, &run("five")).is_err());
+        assert!(outside.join("four").exists() && !outside.join("five").exists());
+        assert_eq!(fs::read(outside.join("marker")).unwrap(), b"the owner's");
+    }
+
+    /// This program runs itself again under strace, which kills it at one call after the other.
+    #[test]
+    fn a_cleanup_that_is_killed_anywhere_is_finished_by_the_next_one() {
+        const PLACE: &str = "SANDYARD_TEST_FOLDERS";
+        if let Some(root) = std::env::var_os(PLACE) {
+            let paths = SandyardPaths::with_base(Path::new(&root));
+            assert_eq!(cleanup_test_folders(&paths).unwrap(), 1);
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&root);
+        let outside = outside(&root);
+        let mut kills = Vec::new();
+        for call in ["unlink", "rmdir", "chmod"] {
+            for when in 1.. {
+                assert!(when < 50, "{call} never ends");
+                let run = RunId::new(format!("{call}-{when}")).unwrap();
+                release(full_test_folder(&paths, &outside, &run));
+                let mut again = std::process::Command::new("/usr/bin/strace");
+                again.args(["-f", "-qq", "-e", "signal=none", "-o", "/dev/null", "-e"]);
+                again.arg(format!("inject={call}:signal=SIGKILL:when={when}"));
+                again.arg(std::env::current_exe().unwrap());
+                let name =
+                    "yards::tests::a_cleanup_that_is_killed_anywhere_is_finished_by_the_next_one";
+                again.args([name, "--exact"]).env(PLACE, &root);
+                let guard = FORK_GUARD.read().unwrap();
+                let child = again.stdout(std::process::Stdio::piped()).spawn().unwrap();
+                drop(guard);
+                let output = child.wait_with_output().unwrap();
+                let is_there = paths.test_dir(&run).exists();
+                if output.status.success() {
+                    assert!(!is_there, "{run}");
+                    break;
+                }
+                kills.push(run.to_string());
+                soon("the next one finishes it", || {
+                    cleanup_test_folders(&paths).unwrap();
+                    !paths.test_dir(&run).exists()
+                });
+                assert_eq!(fs::read(outside.join("marker")).unwrap(), b"the owner's");
+            }
+        }
+        // Five files and links, eight folders, and two folders without the right to write.
+        assert!(kills.len() >= 15, "{kills:?}");
+    }
+
     #[test]
     fn a_first_copy_that_the_command_has_entered_gets_its_name_instead() {
         let _guard = FORK_GUARD.write().unwrap();
@@ -4463,7 +4721,7 @@ pub(crate) mod tests {
         assert_eq!(fresh.yard_id.as_str(), "claude-3");
     }
 
-    fn record_project(root: &Path) -> ProjectIdentity {
+    pub(crate) fn record_project(root: &Path) -> ProjectIdentity {
         ProjectIdentity {
             project_id: "project".into(),
             grant_id: String::new(),

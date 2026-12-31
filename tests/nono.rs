@@ -1730,10 +1730,10 @@ fn the_real_nono_says_which_refusal_is_the_one_of_the_filter() {
     // The answer to a name that the filter does not take. Only nono can say which one it was.
     let unclear = answering("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
     let closing = answering("");
-    // Nobody listens there any more.
-    let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Keep the port bound without listening so nobody else can answer there.
+    let gone = tokio::net::TcpSocket::new_v4().unwrap();
+    gone.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let none = gone.local_addr().unwrap().port();
-    drop(gone);
     let blocked = |name: &str, port| (name.to_owned(), port, false);
     let unlisted = blocked("x.test", 443);
     let both = [

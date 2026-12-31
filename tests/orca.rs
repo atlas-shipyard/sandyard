@@ -967,6 +967,7 @@ fn diff_json_fails_closed_on_broken_output_and_dev_null() {
         has_git_lfs: false,
         neutral_author: false,
         last_run: None,
+        last_landing: None,
     };
     write_copy_metadata(&meta_path, &meta).unwrap();
     let yard = YardId::new("yard-1").unwrap();
@@ -1471,6 +1472,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         },
     )
     .unwrap();
@@ -1506,6 +1508,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 memory_bytes: 3 << 30,
                 ..YardLimits::default()
             },
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: "abc123".to_owned(),
         },
@@ -1898,6 +1901,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
                 memory_bytes: 3 << 30,
                 ..YardLimits::default()
             },
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: "abc123".to_owned(),
         })
@@ -1908,6 +1912,35 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         if line.trim_end_matches('\n') != expected {
             log_golden_mismatches.push(format!(
                 "LogEvent::Start({preset:?}):\n  actual:   {}\n  expected: {expected}",
+                line.trim_end_matches('\n')
+            ));
+        }
+        validate_wire_line(&line, &log_schema);
+    }
+    {
+        let wt = "0123456789abcdef".repeat(4);
+        let line = to_line(&LogEvent::Start {
+            time: ts(22),
+            run_id: run_id.clone(),
+            yard: yard_id.clone(),
+            worktree_id: Some(sandyard::types::WorktreeId::new(&wt).unwrap()),
+            preset: None,
+            version: "0.7.0".to_owned(),
+            allowed_servers: vec![],
+            limits: YardLimits {
+                memory_bytes: 3 << 30,
+                ..YardLimits::default()
+            },
+            shared_cpu_quota_percent: None,
+            rules_checksum: "abc123".to_owned(),
+        })
+        .unwrap();
+        let expected = format!(
+            r#"{{"schema_version":1,"allowed_servers":[],"event":"start","limits":{{"cpu_quota_percent":150,"max_processes":256,"memory_bytes":3221225472,"runtime_limit_secs":43200,"tmpfs_size_bytes":134217728}},"preset":null,"rules_checksum":"abc123","run_id":"run-f90-all","time":"2025-12-15T01:00:22.000Z","version":"0.7.0","worktree_id":"{wt}","yard":"yard-1"}}"#
+        );
+        if line.trim_end_matches('\n') != expected {
+            log_golden_mismatches.push(format!(
+                "LogEvent::Start(with worktree_id):\n  actual:   {}\n  expected: {expected}",
                 line.trim_end_matches('\n')
             ));
         }

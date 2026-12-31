@@ -52,6 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+EVIDENCE = Path(__file__).resolve().parents[2] / "packaging" / "evidence.py"
 CGROUPS = Path("/sys/fs/cgroup")
 PREFIX = "sandyard-measurement"
 
@@ -553,7 +554,12 @@ def compared_with_itself(**both: list[str]) -> list[str]:
 
 def git(*words: str) -> bytes:
     return subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "--git-dir=.git", *words],
-                          cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout
+                          cwd=ROOT, env=load_evidence().git_env(), check=True, stdout=subprocess.PIPE).stdout
+
+
+def clean_tree() -> str:
+    """The Git tree of the files here, or nothing when they are not exactly those of a commit."""
+    return load_evidence().clean_tree(ROOT)
 
 
 def elf_machine(data: bytes) -> int | None:
@@ -563,18 +569,52 @@ def elf_machine(data: bytes) -> int | None:
     return struct.unpack_from("<H", data, 18)[0]
 
 
-def archive_problems(archive: Path, commit: str, arch: str | None = None) -> list[str]:
-    """packaging/archive.sh gives the files the time of the commit and packs its README.md.
+def load_evidence():
+    """packaging/evidence.py, which says for which commit a measurement counts."""
+    spec = importlib.util.spec_from_file_location("sandyard_evidence", EVIDENCE)
+    mod = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
-    That finds a mixed-up archive. Only building it again proves that it comes from the commit.
+
+def build_name(commit: str) -> str:
+    """What the program of this commit is built from. Up to 0.6.0 no file said it, and only the commit names it."""
+    evidence = load_evidence()
+    has_list = evidence.git(ROOT, "ls-tree", "--full-tree", commit, "--", evidence.LIST)
+    return evidence.source_digest(ROOT, commit) if has_list else commit
+
+
+def identities_of(versions: dict[str, tuple[str, Path]]) -> dict[str, dict]:
+    """What the lines of a run say about each version. The key is from the time when a build had the name of its commit."""
+    archives = {name: archive_identity(archive) for name, (_, archive) in versions.items()}
+    return {name: {"commit": build_name(commit), **archives[name]} for name, (commit, _) in versions.items()}
+
+
+def other_programs_since(tree: str, commit: str) -> str:
+    """Why a measurement with the programs of this tree does not count for the commit, or nothing."""
+    since = load_evidence().again(ROOT, tree, commit)
+    return since.why("start_time", "memory")
+
+
+def archive_problems(archive: Path, commit: str, arch: str | None = None) -> list[str]:
+    """The program names what it is built from. That finds a mixed-up archive. Only building it again proves that it
+    comes from the commit.
+
+    0.6.0, with which the next version is compared, names its commit there. Its files have the time of that commit, and
+    the archive has its README.md.
     """
-    when = int(git("log", "-1", "--format=%ct", commit))
-    readme = git("show", f"{commit}:README.md")
+    name = build_name(commit)
+    when = int(git("log", "-1", "--format=%ct", commit)) if name == commit else None
+    readme = None if when is None else git("show", f"{commit}:README.md")
     problems: list[str] = []
     with tarfile.open(archive, "r:gz") as tar:
         times = {member.mtime for member in tar.getmembers()}
-        same = tar.extractfile("README.md").read() == readme
-        if times != {when} or not same:
+        same = readme is None or tar.extractfile("README.md").read() == readme
+        program, number = tar.extractfile("sandyard").read(), name[:12].encode()
+        named = number in program
+        # archive.sh puts this word behind the same number when somebody has changed a file.
+        changed = number + b", changed" in program
+        if (when is not None and times != {when}) or not same or not named or changed:
             problems.append(f"the archive was not built from commit {commit}")
         if arch is not None:
             expected_machine = ELF_MACHINES.get(arch)
@@ -744,7 +784,7 @@ def not_wanted(record: dict, wanted: dict) -> list[str]:
         reasons.append(f"the processor is of the kind {record['arch']}, not {expected_arch}")
     if record["kvm"] and wanted["system"].startswith("debian"):
         reasons.append("the machine had KVM")
-    if record["source_tree"] != wanted["source_tree"]:
+    if record["source_tree"] != wanted["source_tree"] and record["source_tree"] not in wanted.get("same_programs", ()):
         reasons.append("the measuring programs come from other files than the candidate's")
     versions = wanted["versions"]
     if [s["version"] for s in record["series"]] != order(record["block"], "old" in versions):
@@ -963,7 +1003,7 @@ def run_judge(args: argparse.Namespace) -> int:
 
 def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]]) -> int:
     trees = {name: git("rev-parse", f"{c}^{{tree}}").decode().strip() for name, (c, _) in versions.items()}
-    identities = {name: {"commit": c, **archive_identity(a)} for name, (c, a) in versions.items()}
+    identities = identities_of(versions)
     arch = getattr(args, "arch", ARCH)
     wanted = {
         "system": args.system,
@@ -978,6 +1018,9 @@ def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]])
         found, bad = from_log(log.read_text(encoding="utf-8", errors="replace"))
         records += found
         damaged += [f"{log.name}: {problem}" for problem in bad]
+    # The programs that measured can be those of another commit, as long as they are the same ones.
+    others = {record.get("source_tree") for record in records} - {trees["new"], None}
+    wanted["same_programs"] = sorted(tree for tree in others if not other_programs_since(tree, args.commit))
     for file in args.watch:
         looks, bad = read_watch(file.read_text(encoding="utf-8", errors="replace"))
         watches.append(looks)
@@ -986,7 +1029,7 @@ def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]])
 
     print(f"System: {args.system} ({arch})")
     for name, identity in wanted["versions"].items():
-        print(f"The {name} version: commit {identity['commit']}, archive {identity['archive_sha256']}")
+        print(f"The {name} version: built from {identity['commit']}, archive {identity['archive_sha256']}")
     for record in records:
         if record["kind"] not in SAMPLES:
             continue
@@ -1094,7 +1137,9 @@ class Bench:
     def __init__(self, run, os_id: str, versions: dict[str, tuple[str, Path]], plant: bool = False):
         self.run, self.os_id, self.versions = run, os_id, versions
         self.plant, self.count = plant, 0
-        self.identities = {n: {"commit": c, **archive_identity(a)} for n, (c, a) in versions.items()}
+        self.identities = identities_of(versions)
+        if problems := [problem for commit, archive in versions.values() for problem in archive_problems(archive, commit)]:
+            raise SystemExit("Refusing to measure: " + "; ".join(problems))
         self.installed: str | None = None
         self.programs: dict[str, Path] = {}
         built = run.run(["cargo", "test", "--locked", "--release", "--no-run", "--message-format=json",
@@ -1211,7 +1256,8 @@ def run_measure(args: argparse.Namespace) -> int:
     run._install_signal_handlers()
     pretty, os_id, os_version, kernel, arch = run.detect_system()
     system = system_name(os_id, os_version, run.has_active_graphical_session(os.getuid()), arch)
-    if git("status", "--porcelain").strip():
+    tree = clean_tree()
+    if not tree:
         print("The files here are not exactly those of a commit.", file=sys.stderr)
         return 2
     plan = args.part or ([f"{kind}:1" for kind in SAMPLES] if args.trial else EVERY_BLOCK)
@@ -1222,13 +1268,16 @@ def run_measure(args: argparse.Namespace) -> int:
     common = {
         "system": system, "pretty": pretty, "kernel": kernel, "arch": arch, "virtual": virtual, "kvm": Path("/dev/kvm").exists(),
         "memory_bytes": os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"),
-        "source_tree": git("rev-parse", "HEAD^{tree}").decode().strip(),
+        "source_tree": tree,
     }
     if args.trial:
         print("THIS IS A TRIAL. It shows that the tool works and proves nothing about Sandyard.", flush=True)
     if not both:
         print(NOT_COMPARED, flush=True)
     bench = Bench(run, os_id, versions, args.plant)
+    if clean_tree() != tree:
+        print("The files here became others while the measuring programs were built.", file=sys.stderr)
+        return 2
     emit = Lines(args.trial)
     emit({"kind": "begin", "time_ns": time.time_ns(), "plan": plan, "tries": args.tries})
     quiet = True
@@ -1300,6 +1349,10 @@ def main(argv: list[str] | None = None) -> int:
     watching.add_argument("--out", type=Path, required=True)
     watching.add_argument("--seconds", type=float, default=6 * 3600)
     args = ap.parse_args(argv)
+    if getattr(args, "out", None) and (why := load_evidence().bad_place(ROOT, args.out)):
+        ap.error(f"--out: {why}")
+    if getattr(args, "out", None):
+        args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.command == "watch":
         return watch(args.machine, args.out, args.seconds)
     if (args.old_commit is None) != (args.old_archive is None):

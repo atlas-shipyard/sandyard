@@ -19,6 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{PoisonError, RwLock},
     time::{Duration, Instant},
 };
 
@@ -128,6 +129,37 @@ pub fn outside() -> bool {
     there
 }
 
+/// Held for writing while this program has closed its own memory, see [`with_closed_memory`].
+static OWN_MEMORY: RwLock<()> = RwLock::new(());
+
+/// Runs `work`, which closes the memory of the process that it runs in (`PR_SET_DUMPABLE = 0`),
+/// and opens it again. For `sandyard push on` that process ends soon. Here it is this test
+/// program, with all its tests: a run cannot read `/proc/PID/ns/user` of a closed process, so it
+/// drops each control request that another test sends from here. [`with_open_memory`] waits for the end.
+pub fn with_closed_memory<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(libc::c_int);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                // SAFETY: `PR_SET_DUMPABLE` takes a plain integer and dereferences no pointer.
+                unsafe {
+                    libc::prctl(libc::PR_SET_DUMPABLE, self.0);
+                }
+            }
+        }
+    }
+    let _alone = OWN_MEMORY.write().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `PR_GET_DUMPABLE` reads a flag of this process and takes no pointer.
+    let _restore = Restore(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) });
+    work()
+}
+
+/// A question to a run from this test program, never while its memory is closed.
+pub fn with_open_memory<T>(ask: impl FnOnce() -> T) -> T {
+    let _open = OWN_MEMORY.read().unwrap_or_else(PoisonError::into_inner);
+    ask()
+}
+
 pub fn until(what: &str, patience: Duration, mut question: impl FnMut() -> bool) {
     let end = Instant::now() + patience;
     while !question() {
@@ -190,6 +222,19 @@ fn supervisor() -> i32 {
         spec_path: value("--spec=").into(),
     };
     let fail = fs::read_to_string(home().join("fail")).unwrap_or_default();
+    #[cfg(debug_assertions)]
+    if fail.contains("no systemd") {
+        sandyard::supervisor::closed::DEAF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if fail.contains("stubborn") {
+        // A program of the service, outside the walls, that only the last order of systemd ends.
+        let script = "trap '' TERM HUP INT; echo $$ > stubborn; while :; do sleep 600; done";
+        let mut stubborn = Command::new("/bin/sh");
+        stubborn.args(["-c", script]).current_dir(home());
+        // Nobody waits for it here: this process is killed first.
+        #[allow(clippy::zombie_processes)]
+        stubborn.spawn().unwrap();
+    }
     let yard_home = fs::read(&args.spec_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<SupervisorStartSpec>(&bytes).ok())
@@ -494,7 +539,10 @@ fn launch(plan: &Plan) -> SandyardResult<RunOutcome> {
 
 /// What the launcher does after each end, also after a refused start: it asks systemd for the
 /// reason that a killed supervisor could not give, and then lets the service go.
-fn settle(run_id: &RunId, mut outcome: SandyardResult<RunOutcome>) -> SandyardResult<RunOutcome> {
+pub(super) fn settle(
+    run_id: &RunId,
+    mut outcome: SandyardResult<RunOutcome>,
+) -> SandyardResult<RunOutcome> {
     // The supervisor sends the end shortly before its own.
     let end = Instant::now() + GONE;
     let result = loop {
@@ -782,7 +830,12 @@ impl Run {
 
     /// Waits for the launcher, and returns its exit code and what it heard.
     pub fn end(&mut self) -> (Option<i32>, SandyardResult<RunOutcome>) {
-        until("the launcher ends", PATIENCE, || {
+        self.end_within(PATIENCE)
+    }
+
+    /// Waits for the launcher up to `patience`, and returns its exit code and what it heard.
+    pub fn end_within(&mut self, patience: Duration) -> (Option<i32>, SandyardResult<RunOutcome>) {
+        until("the launcher ends", patience, || {
             self.launcher.try_wait().unwrap().is_some()
         });
         let status = self.launcher.wait().unwrap();
@@ -800,7 +853,12 @@ impl Run {
 
     /// The end of a run whose command had started.
     pub fn finished(&mut self) -> RunEnd {
-        match self.end().1 {
+        self.finished_within(PATIENCE)
+    }
+
+    /// The end of a run whose command had started, waiting up to `patience`.
+    pub fn finished_within(&mut self, patience: Duration) -> RunEnd {
+        match self.end_within(patience).1 {
             Ok(RunOutcome::Finished(end)) => end,
             other => panic!("{other:?}\n{}", self.err()),
         }
@@ -970,7 +1028,7 @@ fn exists(unit: &str) -> bool {
     property(unit, "LoadState") != "not-found"
 }
 
-fn property(unit: &str, name: &str) -> String {
+pub fn property(unit: &str, name: &str) -> String {
     let mut show = Command::new("/usr/bin/systemctl");
     show.args(["--user", "show", "-p", name, "--value", unit]);
     let out = show.output().unwrap();

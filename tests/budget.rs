@@ -2,7 +2,7 @@
 mod helpers;
 use helpers::{
     failpoints::*,
-    memory::{everything_is_written, outside_leaves},
+    memory::{everything_is_written, free_mib, outside_leaves, wait_for_memory},
     owner::{Owner, end, shared_cpu_max, unit},
     terminal::Guard,
 };
@@ -711,21 +711,10 @@ while not os.path.exists(home + \"/done\"):
 fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     let Some(_alone) = turn() else { return };
     let Some(owner) = Owner::new() else { return };
-    let available = || {
-        let text = fs::read_to_string("/proc/meminfo").unwrap();
-        let line = text.lines().find(|l| l.starts_with("MemAvailable:"));
-        let kib: u64 = line
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        kib / 1024
-    };
     owner.rules("[limits]\ndisk_reserve = \"1GiB\"\n[shared]\nmemory = \"100GiB\"\n");
     // One yard asks for all but a part of the free memory, so a small program is enough.
-    let size = format!("{}M", available() - 512);
+    let (available, usable_before) = free_mib();
+    let size = format!("{}M", available - 512);
     let start = || {
         let words = [
             "--memory",
@@ -751,12 +740,11 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
         "{err}"
     );
     // The control: the same amount as file cache, which the kernel can take back.
-    let before = available();
+    wait_for_memory(usable_before);
+    let (before, _) = free_mib();
     let cache = Filled::new(owner.base.join("cache"), 1024);
-    println!(
-        "available: {before} MiB, with the cache {} MiB",
-        available()
-    );
+    let (with_cache, _) = free_mib();
+    println!("available: {before} MiB, with the cache {with_cache} MiB");
     let (code, out, err) = start();
     drop(cache);
     assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
@@ -783,6 +771,7 @@ fn a_yard_does_not_start_where_the_watch_would_soon_end_one() {
         .clamp(512, 1024);
     let start = || end(&mut yard(&owner, "late", &[], "echo > ~/started; echo in"));
     everything_is_written();
+    let (_, usable_before) = free_mib();
     let outside = outside_leaves(line - 64);
     let refused = start();
     drop(outside);
@@ -795,6 +784,7 @@ fn a_yard_does_not_start_where_the_watch_would_soon_end_one() {
     assert!(err.contains("Close programs that use much memory"), "{err}");
     assert!(!owner.home("late").join("started").exists());
     // The control: with that memory back, the same yard starts.
+    wait_for_memory(usable_before);
     let (code, out, err) = start();
     assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
     owner.nothing_is_left();

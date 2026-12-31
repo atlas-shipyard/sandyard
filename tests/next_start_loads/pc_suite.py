@@ -59,6 +59,7 @@ import strace_parser
 
 ANSI_ESCAPE_RE = re.compile(rb"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[ -/]*[0-~])")
 SCREEN_SPACE_RE = re.compile(r"[\s─]")
+TRACE_DRAIN_SECONDS = 5.0
 
 
 def sha256_file(path: Path) -> str:
@@ -255,6 +256,15 @@ def _check_completion_endpoint(
     raise ValueError(f"unsupported completion_endpoint kind: {kind!r}")
 
 
+def startup_trace(path: Path, status: dict[str, Any]) -> str:
+    """Use the exact bytes observed before Ctrl-C, excluding shutdown activity."""
+    with path.open("rb") as f:
+        data = f.read(status.get("startup_trace_bytes", -1))
+    if "startup_trace_sha256" in status and hashlib.sha256(data).hexdigest() != status["startup_trace_sha256"]:
+        raise RuntimeError("startup trace changed after the endpoint")
+    return data.decode("utf-8", errors="replace")
+
+
 def run_in_pty(
     cmd: list[str],
     *,
@@ -304,6 +314,7 @@ def run_in_pty(
     stop_proc: subprocess.Popen[bytes] | None = None
     timed_out = False
     last_trace_size = -1
+    trace_boundary: dict[str, Any] = {}
     try:
         while True:
             now = time.monotonic()
@@ -360,6 +371,28 @@ def run_in_pty(
                 elif (now - yard_ready_at) >= settle_seconds:
                     stop_reason = "settle_elapsed"
                     should_stop = True
+
+            if should_stop and endpoint_seen_at is not None and trace_log_path is not None:
+                # Keep the entire startup recording through the settle period.
+                # If a file read is still in flight, wait for its result before
+                # freezing the trace. Ctrl-C itself can start new SQLite reads.
+                try:
+                    data = trace_log_path.read_bytes()
+                except FileNotFoundError:
+                    data = b""
+                if data and not strace_parser.parse_strace_log(
+                    data.decode("utf-8", errors="replace"),
+                    initial_cwd=trace_initial_cwd,
+                    ignore_paths=trace_ignore_paths,
+                )["unfinished_file_syscalls"]:
+                    trace_boundary = {
+                        "startup_trace_bytes": len(data),
+                        "startup_trace_sha256": hashlib.sha256(data).hexdigest(),
+                    }
+                elif now - endpoint_seen_at >= post_marker_settle_seconds + TRACE_DRAIN_SECONDS:
+                    stop_reason = "unfinished_trace"
+                else:
+                    should_stop = False
 
             if should_stop and stop_initiated_at is None:
                 stop_initiated_at = now
@@ -449,6 +482,7 @@ def run_in_pty(
         "stopped_after_settle": stop_initiated_at is not None,
         "stop_reason": stop_reason,
         "timed_out": timed_out,
+        **trace_boundary,
         "extra_args": list(extra_args) if extra_args is not None else [],
     }
     if completion_endpoint is not None:
@@ -744,7 +778,7 @@ def run_pc_suite(
         if not trace1_host.is_file():
             raise RuntimeError(f"{preset_name}: Run 1 produced no strace log (rc={rc1}): {out1[-1500:]}")
         run1_strace = strace_parser.parse_strace_log(
-            trace1_host.read_text(encoding="utf-8", errors="replace"),
+            startup_trace(trace1_host, status1),
             initial_cwd=initial_cwd,
             ignore_paths=trace_ignore,
         )
@@ -826,7 +860,7 @@ def run_pc_suite(
         if not trace1_host.is_file():
             raise RuntimeError(f"{preset_name}: Run 2 produced no strace log (rc={rc2}): {out2[-1500:]}")
         run2_strace = strace_parser.parse_strace_log(
-            trace1_host.read_text(encoding="utf-8", errors="replace"),
+            startup_trace(trace1_host, status2),
             initial_cwd=initial_cwd,
             ignore_paths=trace_ignore,
             canaries=["A3_PLANTED", "A3_RESET_CANARY", "A3_TMP_CANARY"],
@@ -1130,7 +1164,7 @@ def run_pc_suite(
         red_trace: dict[str, Any] = {}
     else:
         red_trace = strace_parser.parse_strace_log(
-            red_trace_path.read_text(encoding="utf-8", errors="replace"),
+            startup_trace(red_trace_path, status_red),
             initial_cwd="/",
             ignore_paths={"/home/yard/.a3_strace.log"},
             canaries=["A3_PLANTED", "A3_RESET_CANARY", "A3_TMP_CANARY", judge.LIVE_RED_FIXTURE_MARKER],

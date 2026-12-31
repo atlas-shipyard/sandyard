@@ -158,6 +158,7 @@ fn make_yard_fixture(
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         };
         write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
     }
@@ -253,6 +254,7 @@ fn ls_never_runs_git_in_yard_copy_and_counts_only_in_receiving_repo() {
         has_git_lfs: false,
         neutral_author: false,
         last_run: None,
+        last_landing: None,
     };
     write_copy_metadata(&meta_path, &meta).unwrap();
 
@@ -1587,6 +1589,7 @@ fn ls_json_of_a_worktree_with_a_break_escape_and_mark_is_unchanged() {
         has_git_lfs: false,
         neutral_author: false,
         last_run: None,
+        last_landing: None,
     };
     write_copy_metadata(&yard_dir.join("copy-main.json"), &meta).unwrap();
 

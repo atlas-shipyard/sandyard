@@ -691,9 +691,18 @@ fn look_with_scratch(
             .as_ref()
             .is_some_and(|meta| meta.offers.len() > crate::handover::MAX_OFFERS);
         let gone = note.as_ref().and_then(land::landed_gone);
+        // Undo clears the review, but retains the landing. Only exclude its history
+        // if a branch or tag still holds it. The checkpoint can predate that tip,
+        // so keep its own base and let Git skip an absent extra commit.
+        let retained = note
+            .as_ref()
+            .and_then(|meta| meta.landed.as_ref())
+            .filter(|landing| gone.is_none() && !land::is_nothing(landing));
         // Without a wait for the disk: that comes once, right before something goes.
-        let landed = note.filter(|meta| land::is_landed(meta).unwrap_or(false));
-        let landed = landed.and_then(|meta| meta.reviewed_commit);
+        let landed = note
+            .as_ref()
+            .filter(|meta| land::is_landed(meta).unwrap_or(false))
+            .and_then(|meta| meta.reviewed_commit.as_deref());
         let eye = Eye {
             layout: &layout,
             limits,
@@ -701,8 +710,8 @@ fn look_with_scratch(
             scratch,
             // As long as the whole service.
             time_limit: Duration::from_secs(limits.runtime_limit_secs),
-            also: None,
-            landed: landed.as_deref(),
+            also: retained.map(|landing| landing.to.as_str()),
+            landed,
         };
         let mut head = None;
         let search = if also_lost {
@@ -1484,6 +1493,7 @@ mod tests {
                     has_git_lfs: false,
                     neutral_author: false,
                     last_run: None,
+                    last_landing: None,
                 }),
                 gone: Default::default(),
                 landing: (n == 0).then(|| refuse("the folder\x1b is gone")),

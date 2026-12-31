@@ -170,6 +170,7 @@ fn written(events: &[LogEvent]) -> (tempfile::TempDir, RunLog, String) {
         version: "0.1.0".to_owned(),
         allowed_servers: Vec::new(),
         limits: YardLimits::default(),
+        worktree_id: None,
         shared_cpu_quota_percent: None,
         rules_checksum: "c0ffee".to_owned(),
     };
@@ -212,6 +213,7 @@ fn the_log_shows_the_memory_that_was_set() {
                 version: "0.1.0".to_owned(),
                 allowed_servers: Vec::new(),
                 limits,
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: "c0ffee".to_owned(),
             },

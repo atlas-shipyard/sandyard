@@ -9,7 +9,7 @@ use std::{
     fs,
     net::{TcpListener, TcpStream},
     os::fd::{AsRawFd, OwnedFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -290,6 +290,55 @@ pub fn property(unit: &str, name: &str) -> String {
         .unwrap()
         .trim()
         .to_owned()
+}
+
+/// Kills this `land` with its Git, once `now` says so for the note of the copy. Returns whether `land` had
+/// ended by itself before that.
+pub fn kill_landing(mut land: Command, note: &Path, now: impl Fn(&CopyMetadata) -> bool) -> bool {
+    // A real wait for the disk makes the time between the merge and the note longer.
+    land.env("SANDYARD_TEST_DISK", "real");
+    let mut land = land
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    // `land` puts a new note in the place of the old one, and this reads without its lock. An old one that goes
+    // away meanwhile is refused, so that is no answer yet. The caller reads the note again when `land` has ended.
+    let is_so_far = || yards::read_copy_metadata(note).is_ok_and(|note| now(&note));
+    loop {
+        // From here on its number can belong to another program, so nobody may get a signal.
+        if let Some(status) = land.try_wait().unwrap() {
+            return status.code().is_some();
+        }
+        if is_so_far() {
+            break;
+        }
+        assert!(Instant::now() < end, "`land` neither ends nor comes so far");
+        std::thread::yield_now();
+    }
+    // Each Git has a group of its own, with the number of the only child of `land`. Without `land`, nobody
+    // starts another one.
+    failpoints::signal(land.id().cast_signed(), libc::SIGSTOP);
+    let children = format!("/proc/{0}/task/{0}/children", land.id());
+    let children = fs::read_to_string(children).unwrap_or_default();
+    let children: Vec<i32> = children
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    let _ = land.kill();
+    for child in &children {
+        assert!(*child > 1);
+        // SAFETY: the call takes two numbers. The group was started a moment ago by `land`, which this
+        // function started. An error means that it has ended.
+        unsafe { libc::kill(-child, libc::SIGKILL) };
+    }
+    let has_ended = land.wait().unwrap().code().is_some();
+    failpoints::until("its Git has ended", Duration::from_secs(60), || {
+        children.iter().all(|child| failpoints::has_ended(*child))
+    });
+    has_ended
 }
 
 /// The exit code, the output and the error output. A run that waits for an answer fails here.

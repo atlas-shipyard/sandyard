@@ -161,6 +161,32 @@ fn only_exact_system_ids_and_versions_pass() {
 }
 
 #[test]
+fn full_output_is_reported_even_for_help_and_version() {
+    let _guard = host_install_lock();
+    let dir = scratch();
+    for args in [&["--version"][..], &["--help"], &["key", "ls"], &["check"]] {
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", "/usr/bin")
+            .env("TMPDIR", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .args(args)
+            .stdout(full)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(REFUSAL_EXIT_CODE),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("refused: output-failed"), "{args:?}: {err}");
+    }
+}
+
+#[test]
 fn check_shows_all_nine_lines_outside_a_git_project() {
     let _guard = host_install_lock();
     let dir = scratch();

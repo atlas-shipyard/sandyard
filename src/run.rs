@@ -5,6 +5,7 @@
 //! meanwhile, and gives it to the service. From then on the service alone decides, and the
 //! launcher shows what it says.
 
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -52,15 +53,16 @@ use crate::types::{
 use crate::unattended::{detect_run_mode, logout_warning, logout_warning_for_detached};
 use crate::wall::read_only_places;
 use crate::yards::{
-    YardLock, acquire_fresh_yard, acquire_yard, cleanup_abandoned_temp_dirs, identify_project,
-    name_in_commands, read_copy_metadata, refuse_home_as_project, refuse_own_place, yards_in_use,
-    yards_not_ready,
+    YardLock, acquire_fresh_yard, acquire_yard, cleanup_abandoned_temp_dirs, cleanup_test_folders,
+    identify_project, name_in_commands, read_copy_metadata, refuse_home_as_project,
+    refuse_own_place, yards_in_use, yards_not_ready,
 };
 
 pub(crate) mod preview;
 pub(crate) mod texts;
 pub(crate) mod throwaway;
-use throwaway::{Service, Throwaway};
+pub(crate) use throwaway::Service;
+use throwaway::Throwaway;
 
 /// systemd gives a yard 15 seconds to end, and then 15 more to its cleanup.
 /// A static, so that a test can wait for a shorter time. Nothing else changes it.
@@ -86,9 +88,30 @@ fn failed(what: &str) -> impl Fn(io::Error) -> Refusal {
 /// the yard and its servers, and none of that may reach such a program.
 static NOBODY_READS: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn set_nobody_reads(silent: bool) -> bool {
+    NOBODY_READS.swap(silent, Ordering::Relaxed)
+}
+
+thread_local! {
+    /// What this thread would have said to the owner, while [`keep_words`] runs.
+    static KEPT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Does the work without a word, and returns what it would have said. Nobody may read the error output, and
+/// work that lets a yard go must not wait for that.
+pub(crate) fn keep_words<T>(work: impl FnOnce() -> T) -> (T, String) {
+    KEPT.set(Some(String::new()));
+    let done = work();
+    (done, KEPT.take().unwrap_or_default())
+}
+
 /// Says something to the owner, who may be gone.
 fn tell(text: &str) {
     if NOBODY_READS.load(Ordering::Relaxed) {
+        return;
+    }
+    let is_kept = KEPT.with_borrow_mut(|kept| kept.as_mut().map(|kept| kept.push_str(text)));
+    if is_kept.is_some() {
         return;
     }
     let _ = io::stderr().write_all(text.as_bytes());
@@ -742,10 +765,19 @@ pub(crate) fn clean_up_quietly(paths: &SandyardPaths) {
         Err(e) => warn(&e.message),
     }
     delete_unfinished_yards(paths);
+    delete_test_folders(paths);
 }
 
 fn delete_unfinished_yards(paths: &SandyardPaths) {
     if let Err(e) = cleanup_abandoned_temp_dirs(paths) {
+        warn(&e.message);
+    }
+}
+
+/// Most of them go with the record of their run. A restart of the computer takes that away, and an
+/// older Sandyard cleans it up without the folder.
+fn delete_test_folders(paths: &SandyardPaths) {
+    if let Err(e) = cleanup_test_folders(paths) {
         warn(&e.message);
     }
 }
@@ -785,6 +817,20 @@ impl Asked {
         let project = identify_project(&request.project_dir)?;
         refuse_own_place(paths, &project)?;
         refuse_home_as_project(paths, &project)?;
+        // Git's objects/info/alternates must name this folder on one line at handover.
+        if project
+            .git_common_dir
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, b'\r' | b'\n'))
+        {
+            return Err(Refusal::new(
+                RefusalKind::UnsupportedProject,
+                "Git cannot lend objects for diff and land from this project path.",
+            )
+            .with_hint("Use a project path without line breaks."));
+        }
         // The one look at the settings of the project. What it finds holds for the whole run.
         let approved = project_settings::capture(paths, &project)?;
         let (request, settings) = with_settings(request, approved.as_ref())?;
@@ -1756,7 +1802,7 @@ fn read_only_folders(
 
 /// The time, so that the names sort, and a random part for two starts at once. The logs stay, so
 /// a name that has one is never used again.
-fn new_run_id(paths: &SandyardPaths) -> SandyardResult<RunId> {
+pub(crate) fn new_run_id(paths: &SandyardPaths) -> SandyardResult<RunId> {
     let mut random = File::open("/dev/urandom").map_err(failed("make a name for the run"))?;
     loop {
         let mut bytes = [0; 4];
@@ -2124,7 +2170,10 @@ fn was_cut_off(start: &SupervisorStartSpec, outcome: &SandyardResult<RunOutcome>
 /// The end in the log, when the supervisor could not tell it and systemd gives another reason, or
 /// another cause for the lack of memory. The last line that was written first counts, as for `log`
 /// and `result`.
-fn end_that_was_not_told(log: &Path, outcome: &SandyardResult<RunOutcome>) -> Option<RunEnd> {
+pub(crate) fn end_that_was_not_told(
+    log: &Path,
+    outcome: &SandyardResult<RunOutcome>,
+) -> Option<RunEnd> {
     let Ok(RunOutcome::Finished(known)) = outcome else {
         return None;
     };
@@ -2288,12 +2337,17 @@ pub(crate) fn search_end(paths: &SandyardPaths, run: &RunId, viewer: Viewer) -> 
     found
 }
 
+/// A test gives its own warning with the result, including when the yard may still be busy.
+fn wait_warning(mode: RunMode, run: &RunId, why: &str) -> Option<String> {
+    (mode != RunMode::Test).then(|| texts::not_ended(run, why))
+}
+
 /// Waits for the end of the service, because until then it holds the yard. Then this asks systemd
 /// for the reason that a killed supervisor could not give, and lets the service go.
 ///
 /// A problem here is a warning. The outcome stays (including an error before confirmation, where
 /// the command may already have run).
-fn settle(
+pub(crate) fn settle(
     start: &SupervisorStartSpec,
     mut outcome: SandyardResult<RunOutcome>,
 ) -> (SandyardResult<RunOutcome>, Service) {
@@ -2324,7 +2378,9 @@ fn settle(
             return (outcome, Service::NotKnown);
         }
         Err(e) => {
-            warn(&texts::not_ended(run, &e.message));
+            if let Some(warning) = wait_warning(start.mode, run, &e.message) {
+                warn(&warning);
+            }
             return (outcome, Service::GoesOn);
         }
     };
@@ -2413,6 +2469,20 @@ mod tests {
     use super::*;
     use crate::log::{open_run_log, record_event};
     use crate::types::{NonoAuditStatus, YardId};
+
+    #[test]
+    fn giving_up_the_wait_warns_once_in_a_test_and_in_an_ordinary_run() {
+        let run = RunId::new("run-42").unwrap();
+        let warning = |mode| wait_warning(mode, &run, "Still active.");
+        assert_eq!(
+            warning(RunMode::Interactive),
+            Some(texts::not_ended(&run, "Still active."))
+        );
+        let report = crate::test::format_unit_wait_warning(Service::GoesOn, false, Some(&run));
+        let warnings: Vec<_> = warning(RunMode::Test).into_iter().chain(report).collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("yard may stay busy"));
+    }
 
     #[test]
     fn resolution_keeps_the_captured_settings_when_the_file_changes() {
@@ -3116,6 +3186,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: Vec::new(),
             limits: Default::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: "0".into(),
         };
@@ -3162,6 +3233,7 @@ mod tests {
                 version: "1".into(),
                 allowed_servers: Vec::new(),
                 limits: Default::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: "0".into(),
             };
@@ -3245,6 +3317,7 @@ mod tests {
                 version: "1".into(),
                 allowed_servers: Vec::new(),
                 limits: Default::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: "0".into(),
             };

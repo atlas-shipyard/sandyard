@@ -32,9 +32,10 @@ use crate::handover::MAX_GIVEN;
 use crate::printed::{CHOOSE_AGAIN, git_here, here, in_that_folder};
 use crate::report::{EMPTY_FILE, review_is_of, review_matches};
 use crate::safe_git::{Input, READ_FILE_MODE, REPAIR, SafeGit, failed, moved_before};
+use crate::test::record::{self, Last, LastTest};
 use crate::types::{
-    CopyMetadata, LandResult, Landed, ProjectIdentity, RecordedPlace, Refusal, RefusalKind,
-    SandyardPaths, SandyardResult, YardId, YardLayout,
+    CopyMetadata, LandResult, Landed, LandingFacts, LastLanding, ProjectIdentity, RecordedPlace,
+    Refusal, RefusalKind, SandyardPaths, SandyardResult, WorktreeId, YardId, YardLayout,
 };
 use crate::update::LONG;
 use crate::yards::{self, YardLock};
@@ -96,11 +97,13 @@ pub fn run_land_command(
     let prepare = || {
         let project = yards::identify_project_to_use(paths, project.unwrap_or(Path::new(".")))?;
         let (layout, lock) = lock(paths, &project, yard)?;
-        if let Some(there) = make_sure(&layout, &mut { late })? {
+        // A landing changes what this reads, so it comes first. It decides nothing.
+        let before = Before::of(&layout);
+        if let Some(there) = make_sure(&layout, &before.text, &mut { late })? {
             return Ok((there, None));
         }
         if let Some(there) = finish_locked(&layout, &lock)? {
-            say(&already_landed(&there));
+            say(&(already_landed(&there) + &before.text));
             return Ok((there, None));
         }
         let meta = yards::read_copy_metadata(&layout.copy_meta_file)?;
@@ -138,25 +141,84 @@ pub fn run_land_command(
         // After a loss of power a branch could otherwise name objects that are empty files.
         disks.wait(&mut { late })?;
         landing.note(Some(landing.tip.clone()))?;
+        let known = before.known(&project, &landing);
         Ok((
             result,
-            Some((landing, files, disks, lock, sibling_warning, land_snapshot)),
+            Some((
+                landing,
+                files,
+                disks,
+                lock,
+                sibling_warning,
+                before.text,
+                known,
+                land_snapshot,
+            )),
         ))
     };
     let (result, todo) = prepare().map_err(nothing_changed)?;
-    if let Some((landing, files, disks, _lock, sibling_warning, land_snapshot)) = todo {
+    if let Some((landing, files, disks, _lock, sibling_warning, last_test, known, land_snapshot)) =
+        todo
+    {
         landing.merge(&files)?;
         // From here on the commits are on the branch, whatever happens.
         disks.wait(&mut { late }).map_err(not_on_the_disk)?;
-        write_note(&landing.layout, &landing.meta, &landing.tip)?;
+        write_note(&landing.layout, &landing.meta, &landing.tip, Some(known))?;
         crate::siblings::renew_after_land(&landing.layout, land_snapshot, &landing.tip);
         say(&format!(
-            "Landed {}{sibling_warning}{}",
+            "Landed {}{sibling_warning}{}{last_test}",
             describe(&result),
             startup_notice(&files)
         ));
     }
     Ok(result)
+}
+
+/// What `land` finds before it changes anything. Only in memory: a landing that is cut off has no facts.
+struct Before {
+    /// The last test of the commits that `diff` has shown, for the owner. The copy can have newer ones, and a
+    /// test of those says nothing about these. Without a review or a record there is no text.
+    text: String,
+    /// The same test for the record of this landing.
+    last_test: Option<Option<LastTest>>,
+    /// An earlier landing has left a mark, or nobody can tell.
+    is_open: bool,
+}
+
+impl Before {
+    fn of(layout: &YardLayout) -> Self {
+        let Ok(meta) = yards::read_copy_metadata(&layout.copy_meta_file) else {
+            return Self {
+                text: String::new(),
+                last_test: None,
+                is_open: true,
+            };
+        };
+        let now = crate::siblings::Facts::of(layout).ok();
+        let last = meta
+            .reviewed_commit
+            .and_then(|tip| record::last(layout, now.as_ref(), &tip, &meta.base_commit));
+        Self {
+            text: last.as_ref().map_or_else(String::new, Last::text),
+            last_test: last.as_ref().map(|last| last.facts(false)),
+            is_open: meta.landing_started.is_some() || meta.landing_unsure.is_some(),
+        }
+    }
+
+    /// What this landing knew. Only one that was done in one go has facts.
+    fn known(&self, project: &ProjectIdentity, landing: &Landing) -> LastLanding {
+        match WorktreeId::new(&project.worktree_id) {
+            Ok(worktree_id) if !self.is_open => LastLanding::Recorded(Box::new(LandingFacts {
+                yard: landing.layout.yard_id.clone(),
+                worktree_id,
+                base_commit: landing.meta.base_commit.clone(),
+                head_commit: landing.tip.clone(),
+                shown_by_diff: true,
+                last_test: self.last_test.clone(),
+            })),
+            _ => LastLanding::NotKnown(()),
+        }
+    }
 }
 
 fn startup_notice(files: &[Changed]) -> String {
@@ -191,7 +253,11 @@ fn reviewed_files_from_changes(files: &[Changed]) -> crate::siblings::Looked {
 /// An earlier `land` has put these commits on the branch, and nobody knows whether the disk has them. So
 /// their objects are written again, and only then the note says that they have landed. Returns what
 /// had landed when nothing else is left to do.
-fn make_sure(layout: &YardLayout, late: &mut dyn FnMut()) -> SandyardResult<Option<LandResult>> {
+fn make_sure(
+    layout: &YardLayout,
+    last_test: &str,
+    late: &mut dyn FnMut(),
+) -> SandyardResult<Option<LandResult>> {
     let mut meta = read_note(&layout.copy_meta_file)?;
     let Some(unsure) = meta.landing_unsure.clone() else {
         return Ok(None);
@@ -296,8 +362,8 @@ fn make_sure(layout: &YardLayout, late: &mut dyn FnMut()) -> SandyardResult<Opti
                 Err(_) => text += "Sandyard could not check the startup files of this landing.\n",
             }
         }
-        write_note(layout, &meta, &tip)?;
-        say(&text);
+        write_note(layout, &meta, &tip, None)?;
+        say(&(text + last_test));
         return Ok(Some(there));
     }
     yards::write_copy_metadata(&layout.copy_meta_file, &meta)?;
@@ -433,7 +499,7 @@ pub fn finish_locked(layout: &YardLayout, _: &YardLock) -> SandyardResult<Option
     yards::write_copy_metadata(&layout.copy_meta_file, &meta).map_err(not_noted)?;
     let late = &mut || slow(LAND_GOES_ON);
     disks.wait(late).map_err(not_on_the_disk)?;
-    write_note(layout, &meta, &tip)?;
+    write_note(layout, &meta, &tip, None)?;
     Ok(Some(there))
 }
 
@@ -1009,9 +1075,17 @@ pub(crate) fn taken_away(meta: &CopyMetadata, now: &str) -> SandyardResult<Optio
     }))
 }
 
-/// The landed commit is the new base of the copy, so the next `diff` shows only what is new.
-fn write_note(layout: &YardLayout, meta: &CopyMetadata, tip: &str) -> SandyardResult<()> {
+/// The landed commit is the new base of the copy, so the next `diff` shows only what is new. `known` is there
+/// only for a landing that this `land` has done. Commits that somebody has merged by hand make no record.
+fn write_note(
+    layout: &YardLayout,
+    meta: &CopyMetadata,
+    tip: &str,
+    known: Option<LastLanding>,
+) -> SandyardResult<()> {
     let mut meta = meta.clone();
+    meta.last_landing = known.or(meta.last_landing.take());
+    end_started(&mut meta);
     let (from, first) = match meta.landed.take() {
         Some(last) if last.to == meta.base_commit => (last.from, last.first),
         last => (meta.base_commit.clone(), last.is_none()),
@@ -1032,9 +1106,16 @@ fn write_note(layout: &YardLayout, meta: &CopyMetadata, tip: &str) -> SandyardRe
     });
     meta.told = meta.given.clone();
     meta.invalidate_review();
-    meta.landing_started = None;
     meta.landing_unsure = None;
     yards::write_copy_metadata(&layout.copy_meta_file, &meta).map_err(not_noted)
+}
+
+/// Takes the mark away that an earlier command left. Nobody has seen what became of that landing, so neither
+/// its facts nor older ones are those of the last one.
+fn end_started(meta: &mut CopyMetadata) {
+    if meta.landing_started.take().is_some() {
+        meta.last_landing = Some(LastLanding::NotKnown(()));
+    }
 }
 
 fn not_noted(mut e: Refusal) -> Refusal {
@@ -1239,6 +1320,22 @@ struct Landing {
     tip: String,
 }
 
+/// Whether `diff` has shown exactly the commits from the base of this copy to `tip`, and no later handover
+/// brought something else: the review of this copy, with the same two commits in the receiving repository.
+pub(crate) fn is_shown(
+    layout: &YardLayout,
+    meta: &CopyMetadata,
+    tip: &str,
+) -> SandyardResult<bool> {
+    let review = ["rev-parse", "refs/heads/base", "refs/heads/review"];
+    let last = SafeGit::own(&layout.review_repo_dir).args(review).run()?;
+    let expected = format!("{}\n{tip}\n", meta.base_commit);
+    Ok(last.status_code == 0
+        && last.stdout == expected.as_bytes()
+        && review_matches(meta, tip)
+        && review_is_of(meta, &layout.yard_id))
+}
+
 impl Landing {
     fn owner(&self) -> SafeGit<'_> {
         SafeGit::owner(&self.meta.place)
@@ -1262,7 +1359,7 @@ impl Landing {
     /// No landing is open, and the disk has what Git has fetched.
     fn note_nothing(&self) -> SandyardResult<()> {
         let mut meta = self.meta.clone();
-        meta.landing_started = None;
+        end_started(&mut meta);
         meta.landing_unsure = None;
         yards::write_copy_metadata(&self.layout.copy_meta_file, &meta)
     }
@@ -1349,17 +1446,9 @@ impl Landing {
         )
     }
 
-    /// Only what `diff` has shown, and only if no later handover brought something else: the review
-    /// of this copy, from this base to exactly the commit in the receiving repository.
+    /// Only what `diff` has shown.
     fn was_shown(&self) -> SandyardResult<()> {
-        let review = ["rev-parse", "refs/heads/base", "refs/heads/review"];
-        let last = self.receiving().args(review).run()?;
-        let expected = format!("{}\n{}\n", self.meta.base_commit, self.tip);
-        if last.status_code == 0
-            && last.stdout == expected.as_bytes()
-            && review_matches(&self.meta, &self.tip)
-            && review_is_of(&self.meta, &self.layout.yard_id)
-        {
+        if is_shown(&self.layout, &self.meta, &self.tip)? {
             return Ok(());
         }
         // A `diff` without commits records no review, and `land` drops the one that it has landed.
@@ -2493,6 +2582,7 @@ mod tests {
             has_git_lfs: false,
             neutral_author: false,
             last_run: None,
+            last_landing: None,
         }
     }
 
@@ -2609,6 +2699,34 @@ mod tests {
         let nothing = meta_of(&dir, &head, &head);
         let note = crate::checkpoint::restored_note(landing.clone(), nothing);
         assert_eq!(note.landed, landing.landed);
+    }
+
+    /// The checkpoint is older than the last landing, or than an older Sandyard that has dropped the record.
+    #[test]
+    fn undo_keeps_the_record_of_the_last_landing_and_brings_no_older_one_back() {
+        let (_folder, dir) = repo();
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        let record = |commit: &str| {
+            Some(LastLanding::Recorded(Box::new(LandingFacts {
+                yard: YardId::new("yard-1").unwrap(),
+                worktree_id: WorktreeId::new("2".repeat(64)).unwrap(),
+                base_commit: commit.into(),
+                head_commit: head.clone(),
+                shown_by_diff: true,
+                last_test: None,
+            })))
+        };
+        let of = |last_landing: &Option<LastLanding>| CopyMetadata {
+            last_landing: last_landing.clone(),
+            ..meta_of(&dir, &head, &head)
+        };
+        let old = record(&"1".repeat(40));
+        for current in [record(&head), None, Some(LastLanding::NotKnown(()))] {
+            for saved in [&old, &None] {
+                let note = crate::checkpoint::restored_note(of(saved), of(&current));
+                assert_eq!(note.last_landing, current);
+            }
+        }
     }
 
     /// A later commit of the owner can stand in `meta.offers`. After `git reset --hard` to

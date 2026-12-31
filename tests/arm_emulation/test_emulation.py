@@ -25,9 +25,19 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
+import guest_suite
 import judge
 import machine
 import run as arm_run
+
+
+class GuestCleanup(unittest.TestCase):
+    def test_a_failed_pgrep_is_not_nothing_left(self) -> None:
+        for code, out, err, said in [(1, "", "", ""), (0, "7 bwrap\n", "", "7 bwrap"), (0, "", "", "pgrep ended with 0: "),
+                                     (2, "", "bad pattern", "pgrep ended with 2: bad pattern"), (-9, "", "", "pgrep ended with -9: ")]:
+            done = subprocess.CompletedProcess([], code, out, err)
+            with mock.patch.object(guest_suite.subprocess, "run", return_value=done):
+                self.assertEqual(guest_suite.leftover_processes(), said)
 
 
 def make_passing_results() -> dict:

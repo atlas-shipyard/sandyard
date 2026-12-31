@@ -72,6 +72,7 @@ All parts of Sandyard compile into a single Rust binary (`src/main.rs` + library
 - `src/check.rs`, `src/setup.rs` — System allowlist (`arch`, `omarchy`, `debian` 13, `ubuntu` 24.04 or 26.04), protection probes, and Ubuntu AppArmor setup.
 - `src/log.rs`, `src/hints.rs`, `src/escape.rs` — JSONL audit log with flood deduplication, owner/agent block hints, and terminal control-code escaping.
 - `src/safe_git.rs`, `src/copy.rs`, `src/update.rs`, `src/offline.rs`, `src/handover.rs`, `src/report.rs`, `src/land.rs`, `src/admit.rs`, `src/tools.rs`, `src/delete.rs`, `src/work.rs`, `src/siblings.rs` — Safe Git execution, isolated copy management, offline-yard bundle handover, security-first diff report, safe fast-forward landing, single-file admission, read-only tool directories, yard deletion, the search for work that is only in a copy, and the note of the files that each yard has changed, with the comparison of all yards of a project.
+- `src/test.rs`, `src/test/` — The clean duplicate of the agent's last commit and the copies of its package folders, in which a test runs, its report, and the record of the last test that `diff`, `land` and `result` show. Each test has a folder of its own beside the folder of all yards, `SandyardPaths::test_dir`; `src/yards.rs` makes it and takes it away.
 - `src/presets.rs`, `src/presets/claude.rs`, `src/presets/codex.rs`, `src/logins.rs` — Agent presets and pre-start GitHub login detection.
 - `tests/` — Integration and escape tests.
 - `packaging/` — Install/release scripts and AppArmor rule templates.

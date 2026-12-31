@@ -66,8 +66,11 @@ use crate::{
         remove_dir_no_follow,
     },
     memory::SliceLook,
+    test::copy::{COPY, HOME},
     types::{EndReason, MemoryCause, RefusalKind, SandyardPaths, YardId, escape_control_chars},
-    yards::{busy, collect, in_use, names, optional, regular, resolved, wait_lock},
+    yards::{
+        busy, collect, collect_test_folder, in_use, names, optional, regular, resolved, wait_lock,
+    },
 };
 use std::{
     ffi::CString,
@@ -177,6 +180,10 @@ struct Record {
     yards_dir: PathBuf,
     yard_id: YardId,
     staging: bool,
+    /// The run is a test. It has a folder of its own, [`SandyardPaths::test_dir`], and only holds the
+    /// yard. An older Sandyard passes over this field and leaves the folder there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    test: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oom: Option<GroupKill>,
 }
@@ -205,9 +212,15 @@ fn validate(
     paths: &SandyardPaths,
 ) -> SandyardResult<Record> {
     let layout = &spec.layout;
+    // Only the folder of this very run, and only its own parts of it.
+    let own = paths.test_dir(&spec.run_id);
+    let test = layout.yard_dir == own
+        && layout.staging_dir.is_none()
+        && layout.copy_dir == own.join(COPY)
+        && layout.yard_home == own.join(HOME);
     if path != paths.run_spec_path(&spec.run_id)
         || spec.socket_path != paths.run_socket_path(&spec.run_id)
-        || layout.yard_dir != paths.yard_dir(&layout.yard_id)
+        || !(test || layout.yard_dir == paths.yard_dir(&layout.yard_id))
         || layout
             .staging_dir
             .as_ref()
@@ -219,6 +232,7 @@ fn validate(
         yards_dir: paths.yards_dir.clone(),
         yard_id: layout.yard_id.clone(),
         staging: layout.staging_dir.is_some(),
+        test,
         oom: None,
     })
 }
@@ -307,6 +321,7 @@ fn cleanup_of(
     let record = optional(&dir, &format!("{id}.spec.stage"))?;
     let mut recovery_record = None;
     let mut stage = None;
+    let mut test = None;
     let mut guard = None;
     if let Some(entry) = record {
         if !entry.metadata().map_err(error)?.is_file() {
@@ -320,14 +335,23 @@ fn cleanup_of(
         regular(&f)?;
         let r: Record = serde_json::from_reader(&f).map_err(refuse)?;
         guard = Some(f);
-        let data = resolved(paths)?.yards_dir;
+        let real = resolved(paths)?;
+        let data = real.yards_dir.clone();
         if data != r.yards_dir {
             return Err(refuse(format!(
                 "Run {id} expects {:?}, found {data:?}.",
                 r.yards_dir
             )));
         }
-        if let Some(yards) = optional_anchor(&data)? {
+        if r.test {
+            // Another run can have the yard by now. The folder has a lock of its own.
+            if let Some(all) = optional_anchor(&real.tests_dir())?
+                && in_use(&all, id.as_str())?
+            {
+                return Err(busy());
+            }
+            test = Some(real);
+        } else if let Some(yards) = optional_anchor(&data)? {
             private(&yards)?;
             let first = format!(".tmp-{}", r.yard_id);
             // In this order, because a first copy is renamed to its yard.
@@ -376,6 +400,10 @@ fn cleanup_of(
             mark()?;
             remove_child(dir, name)
         })? {
+            mark()?;
+        }
+    } else if let Some(real) = test {
+        if !collect_test_folder(&real, id, mark)? {
             mark()?;
         }
     } else {
@@ -692,7 +720,14 @@ fn exec_property(args: &mut Vec<String>, key: &str, argv: &[&str]) -> SandyardRe
 
 #[cfg(test)]
 fn launch(spec: &ServiceSpec, argv: &[&str], post: &[&str]) -> SandyardResult<ServiceHandle> {
-    launch_yard(spec, argv, post, &crate::types::Rules::default(), || ())
+    launch_yard(
+        spec,
+        argv,
+        post,
+        &crate::types::Rules::default(),
+        false,
+        || (),
+    )
 }
 
 fn launch_yard(
@@ -700,6 +735,7 @@ fn launch_yard(
     argv: &[&str],
     post: &[&str],
     rules: &crate::types::Rules,
+    keeps_lock: bool,
     before_request: impl FnOnce(),
 ) -> SandyardResult<ServiceHandle> {
     let unit_name = unit_name_for_run(&spec.run_id);
@@ -710,6 +746,7 @@ fn launch_yard(
         argv,
         post,
         rules,
+        keeps_lock,
         before_request,
     )?;
     Ok(ServiceHandle {
@@ -718,8 +755,11 @@ fn launch_yard(
     })
 }
 
-/// `place` is the memory that this service needs below the shared limit. `before_request` runs when every
-/// check has passed, right before systemd is asked. After an error without it, nothing can have started.
+/// `place` is the memory that this service needs below the shared limit. With `keeps_lock`, systemd
+/// takes one open file from the main process and keeps it until the whole unit has ended, see
+/// [`crate::supervisor::closed`]. `before_request` runs when every check has passed, right before
+/// systemd is asked. After an error without it, nothing can have started.
+#[allow(clippy::too_many_arguments)]
 fn launch_unit(
     unit: &str,
     l: &YardLimits,
@@ -727,6 +767,7 @@ fn launch_unit(
     argv: &[&str],
     post: &[&str],
     rules: &crate::types::Rules,
+    keeps_lock: bool,
     before_request: impl FnOnce(),
 ) -> SandyardResult<()> {
     if l.runtime_limit_secs == 0
@@ -738,7 +779,7 @@ fn launch_unit(
     }
     let runtime =
         safety_net_usec(l.runtime_limit_secs).ok_or_else(|| limits("Invalid runtime."))?;
-    let props = [
+    let mut props = vec![
         ("Slice", "s", crate::budget::SLICE.into()),
         ("Type", "s", "exec".into()),
         ("CollectMode", "s", "inactive".into()),
@@ -764,6 +805,11 @@ fn launch_unit(
         ("StandardOutput", "s", "null".into()),
         ("StandardError", "s", "null".into()),
     ];
+    if keeps_lock {
+        // Only the supervisor itself is heard. An ordinary run has no such line to systemd at all.
+        props.push(("NotifyAccess", "s", "main".into()));
+        props.push(("FileDescriptorStoreMax", "u", "1".into()));
+    }
     let mut args = [
         "call",
         "org.freedesktop.systemd1",
@@ -829,7 +875,7 @@ pub(crate) fn start_yard_service_with(
     if spec.slice_name != crate::budget::SLICE {
         return Err(limits("A yard must run in sandyard.slice."));
     }
-    let rules = {
+    let (rules, is_test) = {
         let (_dir, file) = run_file(&spec.supervisor_spec_path)?;
         let (start, frozen) = checked_start(&file, &spec.supervisor_spec_path)?;
         if frozen != resolved(&paths)? || start.effective_rules.rules.limits != spec.limits {
@@ -837,7 +883,8 @@ pub(crate) fn start_yard_service_with(
                 "Service request does not match the private start file.",
             ));
         }
-        start.effective_rules.rules
+        let is_test = start.mode == crate::types::RunMode::Test;
+        (start.effective_rules.rules, is_test)
     };
     let exe = std::env::current_exe().map_err(error)?;
     let program = executable(&exe)?;
@@ -852,6 +899,7 @@ pub(crate) fn start_yard_service_with(
         ],
         &[program, "internal-cleanup", "--", id],
         &rules,
+        is_test,
         before_request,
     )
     .map_err(|mut e| {
@@ -1672,6 +1720,7 @@ pub(crate) fn probe_service(
         &["/usr/bin/sleep", "14"],
         &["/usr/bin/true"],
         rules,
+        false,
         || (),
     )?;
     let result = (|| {
@@ -1978,6 +2027,229 @@ mod tests {
         assert_eq!(reason(&state), None);
     }
 
+    /// The start message of a test of `yard-1`, as whoever starts one writes it.
+    fn start_of_a_test(paths: &SandyardPaths, id: &RunId) -> SupervisorStartSpec {
+        use crate::types::{EffectiveRules, Rules, RunMode};
+        let own = paths.test_dir(id);
+        let yard_id = YardId::new("yard-1").unwrap();
+        SupervisorStartSpec {
+            access: Default::default(),
+            read_only: Vec::new(),
+            env: Vec::new(),
+            run_id: id.clone(),
+            paths: paths.clone(),
+            project: crate::yards::tests::record_project(&paths.yards_dir),
+            layout: crate::types::YardLayout {
+                yard_dir: own.clone(),
+                staging_dir: None,
+                yard_home: own.join(HOME),
+                yard_rules_file: own.join("rules.toml"),
+                copy_dir: own.join(COPY),
+                copy_meta_file: own.join("copy.json"),
+                review_repo_dir: paths.review_repo_dir(&yard_id),
+                is_first_start: false,
+                yard_id,
+            },
+            effective_rules: EffectiveRules {
+                rules: Rules::default(),
+                preset: None,
+                checksum_sha256: String::new(),
+            },
+            preset: None,
+            command: vec!["true".into()],
+            mode: RunMode::Unattended,
+            has_tty: false,
+            resolve: false,
+            resolve_command: String::new(),
+            place: Default::default(),
+            live: false,
+            socket_path: paths.run_socket_path(id),
+        }
+    }
+
+    fn ended() -> UnitState {
+        UnitState {
+            invocation: "one".into(),
+            active: "failed".into(),
+            post: false,
+            result: "signal".into(),
+            code: libc::CLD_KILLED,
+            status: libc::SIGKILL,
+            ran: 0,
+            exit_monotonic_ms: 0,
+            managed_oom_kills: 0,
+        }
+    }
+
+    #[test]
+    fn a_start_message_names_the_yard_or_the_folder_of_its_own_test() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(&folder.path().canonicalize().unwrap());
+        crate::folders::ensure_private_dir(&paths.runtime_dir).unwrap();
+        let id = RunId::new("one").unwrap();
+        let message = paths.run_spec_path(&id);
+        let start = start_of_a_test(&paths, &id);
+        write_start_spec(&start, &message).unwrap();
+        let record = fs::read_to_string(message.with_extension("stage")).unwrap();
+        assert!(
+            record.contains(r#""staging":false,"test":true"#),
+            "{record}"
+        );
+        // What 0.5 and 0.6 read of it: an ordinary later start.
+        #[derive(serde::Deserialize)]
+        struct Older {
+            yard_id: YardId,
+            staging: bool,
+        }
+        let older: Older = serde_json::from_str(&record).unwrap();
+        assert!(older.yard_id.as_str() == "yard-1" && !older.staging);
+        assert_eq!(read_start_spec(&message).unwrap(), start);
+        fs::remove_file(message.with_extension("stage")).unwrap();
+
+        // An ordinary start says nothing about a test, so its record is the one of before.
+        let mut ordinary = start.clone();
+        ordinary.layout.yard_dir = paths.yard_dir(&start.layout.yard_id);
+        write_start_spec(&ordinary, &message).unwrap();
+        let record = fs::read_to_string(message.with_extension("stage")).unwrap();
+        assert!(!record.contains("test"), "{record}");
+        for end in ["json", "stage"] {
+            fs::remove_file(message.with_extension(end)).unwrap();
+        }
+
+        let two = RunId::new("two").unwrap();
+        let other = paths.test_dir(&two);
+        type Change<'a> = &'a dyn Fn(&mut SupervisorStartSpec);
+        let changes: [Change; 7] = [
+            // The whole folder of another test.
+            &|s| s.layout = start_of_a_test(&paths, &two).layout,
+            &|s| s.layout.yard_dir = other.clone(),
+            &|s| s.layout.copy_dir = other.join(COPY),
+            &|s| s.layout.yard_home = other.join(HOME),
+            // The agent's own ones.
+            &|s| s.layout.copy_dir = paths.yard_dir(&s.layout.yard_id).join("copy-1"),
+            &|s| s.layout.yard_home = paths.yard_dir(&s.layout.yard_id).join("home"),
+            &|s| s.layout.staging_dir = Some(paths.yards_dir.join(".tmp-yard-1")),
+        ];
+        for (number, change) in changes.iter().enumerate() {
+            let mut wrong = start.clone();
+            change(&mut wrong);
+            let refusal = write_start_spec(&wrong, &message).unwrap_err();
+            assert!(refusal.message.contains("does not match"), "{number}");
+            assert_eq!(fs::read_dir(&paths.runtime_dir).unwrap().count(), 0);
+        }
+    }
+
+    /// This program runs itself again under strace, which kills the cleanup at one call after the other.
+    #[test]
+    fn the_cleanup_of_a_run_takes_the_folder_of_its_test_and_never_a_held_one() {
+        const PLACE: &str = "SANDYARD_TEST_RUN_FOLDER";
+        let clean = |paths: &SandyardPaths, id: &RunId| {
+            cleanup_of(paths, id, &paths.runtime_dir.join("orders"), || Ok(ended()))
+        };
+        if let Some(place) = std::env::var_os(PLACE) {
+            let (root, id) = (
+                Path::new(&place),
+                std::env::var("SANDYARD_TEST_ID").unwrap(),
+            );
+            let paths = SandyardPaths::with_base(root);
+            assert!(clean(&paths, &RunId::new(id).unwrap()).unwrap().is_some());
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&root);
+        let outside = crate::yards::tests::outside(&root);
+        crate::folders::ensure_private_dir(&paths.runtime_dir).unwrap();
+        // Somebody has the agent's yard all the time. It has nothing to do with the folder.
+        let yard = paths.yard_dir(&YardId::new("yard-1").unwrap());
+        crate::folders::ensure_private_dir(&yard).unwrap();
+        let _yard = crate::yards::try_lock_yard(&yard).unwrap();
+        let files = || fs::read_dir(&paths.runtime_dir).unwrap().count();
+        let ready = |id: &RunId| {
+            let lock = crate::yards::tests::full_test_folder(&paths, &outside, id);
+            write_start_spec(&start_of_a_test(&paths, id), &paths.run_spec_path(id)).unwrap();
+            fs::write(paths.run_socket_path(id), "").unwrap();
+            lock
+        };
+        let soon = |id: &RunId| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while let Err(e) = clean(&paths, id) {
+                assert!(outside.join("marker").exists(), "{e:?}");
+                assert!(
+                    e.kind == RefusalKind::YardBusy && Instant::now() < end,
+                    "{e:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!paths.test_dir(id).exists() && files() == 0, "{id}");
+            assert_eq!(fs::read(outside.join("marker")).unwrap(), b"the owner's");
+        };
+
+        let id = RunId::new("held").unwrap();
+        let lock = ready(&id);
+        assert_eq!(clean(&paths, &id).unwrap_err().kind, RefusalKind::YardBusy);
+        // The job still makes the duplicate.
+        let job = File::open(paths.test_dir(&id)).unwrap();
+        job.try_lock().unwrap();
+        crate::yards::tests::release(lock);
+        assert_eq!(clean(&paths, &id).unwrap_err().kind, RefusalKind::YardBusy);
+        assert!(
+            paths
+                .test_dir(&id)
+                .join("home/go/pkg/mod/one/file")
+                .exists()
+        );
+        assert_eq!(files(), 3);
+        job.unlock().unwrap();
+        // The service still runs. A neighbour that is being started can have the lock for a moment.
+        let orders = paths.runtime_dir.join("orders");
+        let end = Instant::now() + Duration::from_secs(5);
+        let kind = loop {
+            let mut state = ended();
+            state.active = "active".into();
+            let refusal = cleanup_of(&paths, &id, &orders, || Ok(state)).unwrap_err();
+            if refusal.kind != RefusalKind::YardBusy || Instant::now() > end {
+                break refusal.kind;
+            }
+        };
+        assert_eq!(kind, RefusalKind::YardRunning);
+        assert!(paths.test_dir(&id).join("copy/work").exists());
+        soon(&id);
+
+        let mut kills = Vec::new();
+        for call in ["unlink", "rmdir", "chmod"] {
+            for when in 1.. {
+                assert!(when < 50, "{call} never ends");
+                let id = RunId::new(format!("{call}-{when}")).unwrap();
+                crate::yards::tests::release(ready(&id));
+                let mut again = Command::new("/usr/bin/strace");
+                again.args(["-f", "-qq", "-e", "signal=none", "-o", "/dev/null", "-e"]);
+                again.arg(format!("inject={call}:signal=SIGKILL:when={when}"));
+                again.arg(std::env::current_exe().unwrap());
+                let name = "service::tests::\
+                            the_cleanup_of_a_run_takes_the_folder_of_its_test_and_never_a_held_one";
+                again.args([name, "--exact"]).env(PLACE, &root);
+                again.env("SANDYARD_TEST_ID", id.as_str());
+                let guard = crate::yards::FORK_GUARD.read().unwrap();
+                let child = again.stdout(std::process::Stdio::piped()).spawn().unwrap();
+                drop(guard);
+                let output = child.wait_with_output().unwrap();
+                if output.status.success() {
+                    assert!(!paths.test_dir(&id).exists() && files() == 0, "{id}");
+                    break;
+                }
+                assert!(
+                    output.stdout.windows(6).all(|w| w != b"FAILED"),
+                    "{output:?}"
+                );
+                kills.push(id.to_string());
+                soon(&id);
+            }
+        }
+        // The folder as in `yards`, the note that it has begun, the files of the run and its record.
+        assert!(kills.len() >= 18, "{kills:?}");
+    }
+
     /// The cleanup of systemd was cut off, so only `RUN.look` leads to the order.
     #[test]
     fn whoever_comes_first_the_launcher_hears_why_the_yard_was_killed() {
@@ -1994,6 +2266,7 @@ mod tests {
             yards_dir: resolved(&paths).unwrap().yards_dir,
             yard_id: YardId::new("yard-1").unwrap(),
             staging: false,
+            test: false,
             oom: None,
         };
         let stage = paths.run_spec_path(&id).with_extension("stage");
@@ -2006,6 +2279,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         };

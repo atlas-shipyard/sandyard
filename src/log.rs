@@ -68,6 +68,36 @@ pub struct LogWriter {
     pub bytes_written: u64,
     /// The newest line of each decision. There are never more than lines in the file.
     lines: HashMap<String, Line>,
+    /// The first line says that the run is a test.
+    is_test: bool,
+}
+
+/// An event with the mark of a test. An older Sandyard reads the event and passes over the mark.
+#[derive(serde::Serialize)]
+struct OfTest<'a> {
+    #[serde(flatten)]
+    event: &'a LogEvent,
+    test: bool,
+}
+
+/// Whether this first line of a log is of a test. Such a run is never the newest one of its yard: the
+/// agent's yard does not know it.
+pub(crate) fn is_of_a_test(line: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Mark {
+        #[serde(default)]
+        test: bool,
+    }
+    serde_json::from_slice::<Mark>(line).is_ok_and(|mark| mark.test)
+}
+
+/// A test has a folder of its own from before its start until after its end.
+fn has_a_test_folder(paths: &SandyardPaths, run_id: &RunId) -> SandyardResult<bool> {
+    match paths.test_dir(run_id).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed("look for the folder of a test")(e)),
+    }
 }
 
 /// The numbers of one line, and where they stand in the file.
@@ -93,6 +123,7 @@ fn tail([sent, received, count]: Numbers) -> String {
 
 /// Creates and opens the `0600` JSONL log file for `run_id`. A log that exists is never changed.
 pub fn open_run_log(paths: &SandyardPaths, run_id: &RunId) -> SandyardResult<LogWriter> {
+    let is_test = has_a_test_folder(paths, run_id)?;
     let dir = ensure_private_dir(&paths.logs_dir)?;
     let path = paths.run_log_path(run_id);
     let name = path.file_name().unwrap_or_default();
@@ -111,6 +142,7 @@ pub fn open_run_log(paths: &SandyardPaths, run_id: &RunId) -> SandyardResult<Log
         path,
         bytes_written: 0,
         lines: HashMap::new(),
+        is_test,
     })
 }
 
@@ -321,6 +353,7 @@ fn open_again(paths: &SandyardPaths, run_id: &RunId) -> SandyardResult<(LogWrite
         path,
         bytes_written,
         lines: HashMap::new(),
+        is_test: false,
     };
     Ok((writer, bytes))
 }
@@ -349,7 +382,7 @@ pub(crate) fn end_with_cause_of(events: &[LogEvent]) -> Option<(EndReason, Optio
     })
 }
 
-fn json_line(event: &LogEvent) -> SandyardResult<String> {
+fn json_line(event: &impl serde::Serialize) -> SandyardResult<String> {
     let line = serde_json::to_string(event);
     let line = line.map_err(|_| internal("An event cannot be written into the log."))?;
     Ok(line + "\n")
@@ -358,7 +391,10 @@ fn json_line(event: &LogEvent) -> SandyardResult<String> {
 impl LogWriter {
     /// Returns the place of the numbers in the new line.
     fn append(&mut self, event: &LogEvent) -> SandyardResult<u64> {
-        let mut line = json_line(event)?;
+        let mut line = match event {
+            LogEvent::Start { .. } if self.is_test => json_line(&OfTest { event, test: true })?,
+            _ => json_line(event)?,
+        };
         let mut limit = DEFAULT_LOG_MAX_BYTES - ROOM_FOR_THE_END;
         let mut at = 0;
         match event {
@@ -689,11 +725,11 @@ pub fn run_log_command(
     if strange > 0 {
         text += &unbelieved_files(strange);
     }
-    match io::stdout().lock().write_all(text.as_bytes()) {
-        // The reader has seen enough, for example `head`.
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        shown => shown.map_err(failed("show the log")),
-    }
+    let mut out = io::stdout().lock();
+    crate::printed::output(
+        out.write_all(text.as_bytes()).and_then(|()| out.flush()),
+        "the log",
+    )
 }
 
 /// The log again, when it has no last line and its run has ended. No answer means that the run may go
@@ -1066,6 +1102,7 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
         let first = read_start(&path, 1 << 20).unwrap_or_default();
         let end = first.iter().position(|b| *b == b'\n').unwrap_or(0);
         match believed(&first[..end]) {
+            Some(_) if is_of_a_test(&first[..end]) => (),
             Some(LogEvent::Start {
                 time,
                 run_id,
@@ -1340,6 +1377,7 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>, moment: Moment) ->
             time,
             run_id,
             yard,
+            worktree_id: _,
             preset,
             version,
             allowed_servers,
@@ -1712,6 +1750,7 @@ pub(crate) fn runs_across_a_clock_step(
             version: "1".into(),
             allowed_servers: Vec::new(),
             limits: crate::types::YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         };
@@ -1862,6 +1901,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits,
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         };
@@ -1877,6 +1917,7 @@ mod tests {
                 version: "1".into(),
                 allowed_servers: vec![],
                 limits: YardLimits::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: String::new(),
             },
@@ -1897,6 +1938,7 @@ mod tests {
                     runtime_limit_secs: 1,
                     ..YardLimits::default()
                 },
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: String::new(),
             },
@@ -1918,6 +1960,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         })
@@ -1948,6 +1991,7 @@ mod tests {
 
     #[test]
     fn the_log_says_the_cpu_the_yard_really_gets() {
+        let wt = "0123456789abcdef".repeat(4);
         let event = LogEvent::Start {
             time: Timestamp::from_unix_ms(0),
             run_id: RunId::new("run-1").unwrap(),
@@ -1956,6 +2000,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits: YardLimits::default(),
+            worktree_id: Some(crate::types::WorktreeId::new(&wt).unwrap()),
             shared_cpu_quota_percent: Some(50),
             rules_checksum: String::new(),
         };
@@ -1963,24 +2008,53 @@ mod tests {
         let line = json_line(&event).unwrap();
         assert!(line.contains("\"cpu_quota_percent\":150"), "{line}");
         assert!(line.contains("\"shared_cpu_quota_percent\":50"), "{line}");
+        assert!(
+            line.contains(&format!("\"worktree_id\":\"{wt}\"")),
+            "{line}"
+        );
+        assert!(believed(line.as_bytes()).is_some(), "{line}");
         let text = words(&event, None, Moment::NextStart);
         assert!(text.contains("50% of a processor"), "{text}");
         assert!(!text.contains("150% of a processor"), "{text}");
 
         // On an older Linux all yards together have no limit, and then the one of the yard counts.
+        // Older logs also omit `worktree_id`, which stays optional and readable.
         let LogEvent::Start { limits, .. } = event.clone() else {
             unreachable!()
         };
         let mut without = event;
         if let LogEvent::Start {
+            worktree_id,
             shared_cpu_quota_percent,
             ..
         } = &mut without
         {
+            *worktree_id = None;
             *shared_cpu_quota_percent = None;
         }
         let line = json_line(&without).unwrap();
         assert!(!line.contains("shared_cpu_quota_percent"), "{line}");
+        assert!(!line.contains("worktree_id"), "{line}");
+        assert!(matches!(
+            believed(line.as_bytes()),
+            Some(LogEvent::Start {
+                worktree_id: None,
+                ..
+            })
+        ));
+        // An invalid, shortened, or null `worktree_id` is rejected as damaged.
+        for bad_wt in [
+            r#""bad/id""#.to_owned(),
+            format!("\"{}\"", &wt[..63]),
+            format!("\"{}\"", "a".repeat(129)),
+            "null".to_owned(),
+        ] {
+            let bad = line.replace(
+                "\"event\":\"start\"",
+                &format!("\"event\":\"start\",\"worktree_id\":{bad_wt}"),
+            );
+            assert!(believed(bad.as_bytes()).is_none(), "{bad}");
+        }
         let text = words(&without, None, Moment::NextStart);
         let said = format!("{}% of a processor", limits.cpu_quota_percent);
         assert!(text.contains(&said), "{text}");
@@ -2021,6 +2095,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         };
@@ -2148,6 +2223,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: vec![],
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         })
@@ -2189,6 +2265,7 @@ mod tests {
                 version: "0.2.0".to_owned(),
                 allowed_servers: vec![shop],
                 limits: YardLimits::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: "0".repeat(64),
             },
@@ -2326,6 +2403,7 @@ mod tests {
                     version: "0.2.0".to_owned(),
                     allowed_servers: vec![],
                     limits: YardLimits::default(),
+                    worktree_id: None,
                     shared_cpu_quota_percent: None,
                     rules_checksum: "0".repeat(64),
                 },
@@ -2505,6 +2583,7 @@ mod tests {
             version: "1".into(),
             allowed_servers: servers,
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: String::new(),
         }
@@ -2932,12 +3011,70 @@ mod tests {
                 version: "0.6.0".into(),
                 allowed_servers: vec![],
                 limits: crate::types::YardLimits::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: String::new(),
             },
         )
         .unwrap();
         writer
+    }
+
+    #[test]
+    fn the_log_of_a_test_is_marked_and_never_the_newest_of_its_yard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(&tmp.path().canonicalize().unwrap());
+        let yard = YardId::new("yard-1").unwrap();
+        let start = |run: &RunId, ms: u64| {
+            let mut writer = open_run_log(&paths, run).unwrap();
+            let LogEvent::Start { limits, .. } = start_event(vec![]) else {
+                unreachable!()
+            };
+            let start = LogEvent::Start {
+                time: Timestamp::from_unix_ms(ms),
+                run_id: run.clone(),
+                yard: yard.clone(),
+                worktree_id: None,
+                preset: None,
+                version: "0.7.0".into(),
+                allowed_servers: vec![],
+                limits,
+                shared_cpu_quota_percent: None,
+                rules_checksum: String::new(),
+            };
+            record_event(&mut writer, start.clone()).unwrap();
+            drop(writer);
+            (start, fs::read_to_string(paths.run_log_path(run)).unwrap())
+        };
+        let (run, test) = (gen_run_id(1), gen_run_id(2));
+        let (_, line) = start(&run, 1_000);
+        assert!(!line.contains("\"test\""), "{line}");
+        crate::folders::ensure_private_dir(&paths.test_dir(&test)).unwrap();
+        let (event, line) = start(&test, 2_000);
+        assert!(line.ends_with(",\"test\":true}\n"), "{line}");
+        // 0.5 and 0.6 read it so, and a command that is asked for this run.
+        assert_eq!(serde_json::from_str::<LogEvent>(&line).unwrap(), event);
+        let log = read_run_log(&paths.run_log_path(&test)).unwrap();
+        assert_eq!((log.events, log.problems), (vec![event], vec![]));
+
+        let newest = [newest_log, crate::follow::newest_log].map(|newest| newest(&paths, &yard));
+        for newest in newest {
+            assert_eq!(newest.unwrap(), (paths.run_log_path(&run), 0));
+        }
+        // The mark alone makes the difference.
+        let file = paths.run_log_path(&test);
+        fs::write(&file, line.replace(",\"test\":true", "")).unwrap();
+        for newest in [newest_log, crate::follow::newest_log] {
+            assert_eq!(newest(&paths, &yard).unwrap(), (file.clone(), 0));
+        }
+        // The last line comes later, perhaps from a cleanup, and does not change the first one.
+        fs::write(&file, &line).unwrap();
+        assert!(finish_run_log(&paths, &test, EndReason::SupervisorError, None).unwrap());
+        assert!(fs::read_to_string(&file).unwrap().starts_with(&line));
+        assert_eq!(
+            newest_log(&paths, &yard).unwrap().0,
+            paths.run_log_path(&run)
+        );
     }
 
     #[test]

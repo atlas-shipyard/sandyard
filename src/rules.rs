@@ -1223,11 +1223,25 @@ fn canonicalize(rules: &mut Rules) {
     rules.tool_dirs.retain(|dir| seen.insert(dir.clone()));
 }
 
+// Linux PID_MAX_LIMIT on the supported 64-bit machines. RuntimeMaxUSec
+// also needs room for the service's grace period after the run limit.
+const MAX_PROCESSES: u32 = 4 * 1024 * 1024;
+const MAX_SECONDS: u64 = u64::MAX / 1_000_000 - crate::service::END_ROOM_SECS;
+
+pub(crate) fn largest_limits() -> String {
+    format!(
+        "The largest process limit is {MAX_PROCESSES} and the longest time limit is {MAX_SECONDS}s."
+    )
+}
+
 pub fn check_limits(rules: &Rules) -> SandyardResult<()> {
     let l = &rules.limits;
     let shared_memory = rules.shared_memory_limit_bytes.unwrap_or(MIN_MEMORY_BYTES);
     if l.memory_bytes.min(shared_memory) < MIN_MEMORY_BYTES {
         bad!("Memory limits must be at least 256 MiB.");
+    }
+    if l.max_processes > MAX_PROCESSES || l.runtime_limit_secs > MAX_SECONDS {
+        return Err(Refusal::new(RefusalKind::InvalidRules, largest_limits()));
     }
     if l.max_processes < MIN_MAX_PROCESSES {
         bad!("Process limit must be at least {MIN_MAX_PROCESSES}.");
@@ -1481,16 +1495,22 @@ fn remove_server(
                 tail.is_empty() || tail.starts_with('#')
             });
 
-        if dedicated_line {
-            let nl = line_nl.expect("checked Some");
-            out.replace_range(line_start..=nl, "");
-            continue;
-        }
-
         let after_bound = entries
             .get(idx + 1)
             .map_or(list.end - 1, |(span, _)| span.start);
-        if let Some(comma) = find_comma_outside_comments(&out, e..after_bound) {
+        let following = find_comma_outside_comments(&out, e..after_bound);
+        // A leading comma on the next line belongs to the removed entry.
+        if dedicated_line && following.is_none_or(|comma| Some(comma) < line_nl) {
+            let nl = line_nl.expect("checked Some");
+            if let Some(comment) = out[e..nl].find('#') {
+                out.replace_range(s..e + comment, "");
+            } else {
+                out.replace_range(line_start..=nl, "");
+            }
+            continue;
+        }
+
+        if let Some(comma) = following {
             let mut end_remove = comma + 1;
             while end_remove < after_bound && is_hspace(out.as_bytes()[end_remove]) {
                 end_remove += 1;
@@ -4433,6 +4453,29 @@ mod unit_tests {
     }
 
     #[test]
+    fn remove_server_with_a_comma_on_the_following_line() {
+        let a = validate_server_target("a.example").unwrap();
+        for between in ["\n", " # both\n", "\r\n  # both,\r\n"] {
+            let doc = format!("allowed_servers = [\n  'a.example'{between}  , 'b.example'\n]\n");
+            let (edited, changed, _) = remove_server(&doc, &a, None).unwrap();
+            assert!(changed);
+            assert_eq!(
+                parse_rules_toml(&edited).unwrap().allowed_servers,
+                [validate_server_target("b.example").unwrap()]
+            );
+            assert_eq!(edited.contains("# both"), between.contains("# both"));
+        }
+        let (edited, _, _) =
+            remove_server("allowed_servers = [\n'a.example'\n,\n]\n", &a, None).unwrap();
+        assert!(
+            parse_rules_toml(&edited)
+                .unwrap()
+                .allowed_servers
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn remove_server_preserves_comments_other_settings_and_narrows_inherited_lists() {
         let a = validate_server_target("a.example").unwrap();
         let b = validate_server_target("b.example").unwrap();
@@ -4486,6 +4529,9 @@ memory = \"3GB\"
         assert!(without_c.contains("# Global comment"));
         assert!(without_c.contains("# Keep comment"));
         assert!(without_c.contains("# note b"));
+        assert!(without_c.contains("\n  # no trailing comma\n]"));
+        let (without_a, _, _) = remove_server(doc, &a, None).unwrap();
+        assert!(without_a.contains("\n  # note a\n  \"b.example\""));
         assert!(!without_c.contains("c.example"));
         assert!(without_c.contains("memory = \"3GB\""));
 

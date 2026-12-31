@@ -1892,6 +1892,38 @@ fn land_file(owner: &Owner, name: &str) -> String {
 }
 
 #[test]
+fn delete_counts_a_restored_commit_only_while_the_landing_is_missing() {
+    let _disk = shared_disk();
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    run_in_yard(&owner, "echo agent > f; git add f; git commit -qm one");
+    for word in ["checkpoint", "diff", "land", "undo"] {
+        let (code, out, err) = end(owner.sandyard().arg(word));
+        assert_eq!(code, Some(0), "{word}: {out}{err}");
+    }
+    let tip = git(&project, &["rev-parse", "HEAD"]);
+    let preview = || end(owner.sandyard().args(["delete", "--dry-run"]));
+    let (code, out, err) = preview();
+    assert!(
+        !format!("{out}{err}").contains("1 commit not landed"),
+        "{out}{err}"
+    );
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    assert!(
+        err.contains("refused: uncommitted-work") && err.contains("1 checkpoint"),
+        "{out}{err}"
+    );
+    git(&project, &["reset", "-q", "--hard", "HEAD^"]);
+    let (code, out, err) = preview();
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+    assert!(
+        err.contains("refused: unlanded-commits") && err.contains(tip.trim()),
+        "{out}{err}"
+    );
+    owner.nothing_is_left();
+}
+
+#[test]
 fn undo_after_an_owner_commit_retains_the_new_landing() {
     let _disk = shared_disk();
     let Some(owner) = Owner::new() else { return };
@@ -2747,7 +2779,7 @@ fn every_test_starts_git_through_the_shared_helper() {
         "git -c maintenance.auto=false status",
         "FOO=1 git gc",
         "env /usr/bin/git status",
-        // The real archive.sh line with its `-c` flags taken away: Git hides inside `$( )`.
+        // A line that archive.sh had, with its `-c` flags taken away: Git hides inside `$( )`.
         r#"time=${SOURCE_DATE_EPOCH:-$(git -C "$source" log -1 --format=%ct)}"#,
         "cd x && git status",
         "out=$(git rev-parse HEAD)",
@@ -2770,7 +2802,7 @@ fn every_test_starts_git_through_the_shared_helper() {
         "echo started",
         "FOO=bar ./build.sh",
         "time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 -C . log -1)}",
-        // The real archive.sh line, which carries both flags, so the Git inside `$( )` is protected.
+        // The same line as archive.sh had it, with both flags, so the Git inside `$( )` is protected.
         r#"time=${SOURCE_DATE_EPOCH:-$(git -c maintenance.auto=false -c gc.auto=0 -C "$source" log -1 --format=%ct)}"#,
         "echo \"see github.com\"",
         "rm -rf .git/hooks",

@@ -708,12 +708,15 @@ fn no_process_of_a_yard_has_the_terminal_of_the_owner() {
 fn a_command_sees_no_socket() {
     let Some(lab) = Lab::new() else { return };
     let mut plan = lab.plan("");
+    // Walking every visible folder (including `/usr` on a busy CI runner) can take over 60 s.
+    plan.seconds = 180;
     let script = include_str!("helpers/sockets.py");
     plan.command = ["/usr/bin/python3", "-I", "-c", script]
         .map(str::to_owned)
         .into();
     let mut run = lab.start(&plan);
-    assert_eq!(run.finished().exit_code, Some(0), "{}", run.err());
+    let end = run.finished_within(Duration::from_secs(210));
+    assert_eq!(end.exit_code, Some(0), "{}", run.err());
     println!("{}", run.out());
     let found = "sockets: /tmp/nono-url-sock-X/supervisor.sock /tmp/planted\nconnected:\n\
                  a socket of its own: make: ";

@@ -3361,12 +3361,30 @@ fn an_empty_or_missing_key_file_is_no_stored_key() {
     // The control: one byte after the header is enough here, since nothing is decrypted.
     fs::write(&file, format!("{encrypted}x")).unwrap();
     listed("ready", true, "  Key:         stored\n");
+    // The reader limits the whole file, including the Sandyard header.
+    let key = fs::File::options().write(true).open(&file).unwrap();
+    key.set_len(192 * 1024).unwrap();
+    listed("ready", true, "  Key:         stored\n");
+    key.set_len(192 * 1024 + 1).unwrap();
+    listed("damaged", false, "secret file exceeds size limit");
+    let err = read_scoped(&paths, SecretScope::ModelServer, &slot)
+        .expect_err("an oversized key must not be read");
+    assert!(
+        err.message.contains("secret file exceeds size limit"),
+        "{err:?}"
+    );
     // Beside an encrypted secret of any other use, a plain one is not lost but has to be saved again.
     let beside = file.with_file_name("another");
     fs::write(&beside, format!("{encrypted}x")).unwrap();
     fs::set_permissions(&beside, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&file, format!("{plain}x")).unwrap();
     listed("not-encrypted", true, "  Key:         not encrypted\n");
+    // A plain file has a separate limit on the bytes after the header.
+    key.set_len(plain.len() as u64 + 64 * 1024).unwrap();
+    listed("not-encrypted", true, "  Key:         not encrypted\n");
+    key.set_len(plain.len() as u64 + 64 * 1024 + 1).unwrap();
+    listed("damaged", false, "secret file exceeds size limit");
+    drop(key);
     no_key();
     fs::remove_file(&beside).unwrap();
     fs::write(&file, &kept).unwrap();

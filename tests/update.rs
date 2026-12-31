@@ -3737,7 +3737,7 @@ fn text_from_a_copy_cannot_imitate_a_message() {
 
 /// How long a start takes with and without a new commit. `SANDYARD_TEST_TIME` names a project.
 #[test]
-#[ignore = "only to measure"]
+#[ignore = "not in ci.yml: only by hand, only to measure"]
 fn the_time_of_a_start() {
     let Some(owner) = Owner::new() else { return };
     if let Some(from) = std::env::var_os("SANDYARD_TEST_TIME") {

@@ -7,6 +7,9 @@ The machine needs the packages of that job too. On Debian 13 all of them have th
 
 For each test the results say which `sandyard` it really started (see KINDS), because a test can also pass with
 Cargo's test build, or by calling the source code. `starts.py` beside this file watches that.
+
+The results name the Git tree of the files here. It is read before the build, after it and at the end. So a file that
+is changed and put back while the programs are built is not noticed: nothing else may work in this checkout then.
 """
 
 from __future__ import annotations
@@ -36,6 +39,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "packaging"))
+import evidence  # noqa: E402
+
 TABLE = Path(__file__).resolve().with_name("requirements.tsv")
 AGENTS_JSON = ROOT / "tests" / "next_start_loads" / "agents.json"
 DEFAULT_RESULTS = ROOT / "target" / "release-results.json"
@@ -56,7 +62,8 @@ NOT_SHOWN_RE = re.compile(
     r")"
 )
 NOT_SHOWN = "not shown on this system: "
-VERSION_LINE_RE = re.compile(r"^sandyard\s+([0-9]+\.[0-9]+\.[0-9]+(?:-dev)?)\s+\(([0-9a-f]{12})\)$")
+VERSION_LINE_RE = re.compile(r"^sandyard\s+([0-9]+\.[0-9]+\.[0-9]+(?:-dev)?)\s+\(source ([0-9a-f]{12})\)$")
+WORKFLOW_RE = re.compile(r"[a-z0-9][a-z0-9-]*\.yml")
 # This test makes and mounts an NTFS disk with mkntfs and lowntfs-3g.
 NTFS_TEST = "yards::a_copy_in_other_letters_is_no_project"
 MEMORY_SURVIVAL_TEST = "four_yards::neighbour_continues_when_one_yard_runs_out_of_memory"
@@ -444,11 +451,24 @@ def cargo_build_env(
 
 def build_tests(arch: str | None = None) -> tuple[dict[str, Path], Path]:
     target_arch = arch or detect_system()[4]
-    proc = run(
-        ["cargo", "test", "--all-targets", "--no-run", "--message-format=json"],
-        env=cargo_build_env(target_arch),
-        capture=True,
-    )
+    try:
+        proc = run(
+            ["cargo", "test", "--all-targets", "--no-run", "--message-format=json"],
+            env=cargo_build_env(target_arch),
+            capture=True,
+        )
+    except subprocess.CalledProcessError as error:
+        # Cargo mixes plain build errors and JSON diagnostics with the artifacts.
+        for line in (error.stdout or "").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                print(line, file=sys.stderr)
+                continue
+            if isinstance(event, dict) and event.get("reason") == "compiler-message":
+                message = event["message"]
+                print(message.get("rendered") or message.get("message"), file=sys.stderr)
+        raise
     bins: dict[str, Path] = {}
     debug_dir: Path | None = None
     for line in proc.stdout.splitlines():
@@ -605,13 +625,11 @@ def build_archive(arch: str | None = None) -> Path:
     archive_dir = ROOT / "target" / "release-archive"
     if archive_dir.exists():
         shutil.rmtree(archive_dir)
-    # The time of the commit, as release.py and publish.py take it, so that this archive can be released.
-    env = {key: value for key, value in os.environ.items() if key != "SOURCE_DATE_EPOCH"}
     cmd = ["sh", "packaging/archive.sh"]
     if (arch or os.uname().machine) == "aarch64":
         cmd.append("--arm64-trial")
     cmd.append(str(archive_dir))
-    proc = run(cmd, env=env, capture=True)
+    proc = run(cmd, capture=True)
     return Path(proc.stdout.strip().splitlines()[-1])
 
 
@@ -849,7 +867,7 @@ def archive_sums(archive: Path) -> dict[str, str]:
 BUILD_INFO_KEYS = frozenset({
     "archive",
     "archive_sha256",
-    "commit",
+    "source",
     "target",
     "build",
     "rustc",
@@ -861,14 +879,14 @@ BUILD_INFO_KEYS = frozenset({
 })
 BUILD_INFO_MODES = frozenset({"native-aarch64", "cross-x86_64-to-aarch64"})
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-COMMIT_FULL_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
-COMMIT_SHORT_HEX_RE = re.compile(r"^[0-9a-f]{12}$")
+SOURCE_FULL_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+SOURCE_SHORT_HEX_RE = re.compile(r"^[0-9a-f]{12}$")
 ELF_EM_X86_64 = 62
 ELF_EM_AARCH64 = 183
 ARM64_SWITCH_PREFIX = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED="
 ARM64_SWITCH_ON_MARK = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=1\0"
 ARM64_SWITCH_OFF_MARK = b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\0"
-BUILD_COMMIT_PREFIX = b"SANDYARD_BUILD_COMMIT:"
+BUILD_SOURCE_PREFIX = b"SANDYARD_BUILD_SOURCE:"
 
 
 def read_elf_arch(data: bytes, *, label: str) -> str:
@@ -896,18 +914,18 @@ def read_arm64_switch_mark(data: bytes, *, label: str) -> bool:
     return on == 1
 
 
-def read_build_commit_mark(data: bytes, *, label: str) -> str:
-    """Return the single 40-digit commit embedded in `data`, or raise ValueError."""
-    total = data.count(BUILD_COMMIT_PREFIX)
+def read_build_source_mark(data: bytes, *, label: str) -> str:
+    """Return the single 40-digit checksum of the source embedded in `data`, or raise ValueError."""
+    total = data.count(BUILD_SOURCE_PREFIX)
     if total != 1:
-        raise ValueError(f"{label} must carry exactly one build-commit mark (found {total})")
-    start = data.index(BUILD_COMMIT_PREFIX) + len(BUILD_COMMIT_PREFIX)
+        raise ValueError(f"{label} must carry exactly one build-source mark (found {total})")
+    start = data.index(BUILD_SOURCE_PREFIX) + len(BUILD_SOURCE_PREFIX)
     end = data.find(b"\0", start)
     if end == -1:
-        raise ValueError(f"{label} has an unterminated build-commit mark")
+        raise ValueError(f"{label} has an unterminated build-source mark")
     value = data[start:end].decode("ascii", errors="replace")
-    if not COMMIT_FULL_HEX_RE.fullmatch(value):
-        raise ValueError(f"{label} carries invalid build commit {value!r}")
+    if not SOURCE_FULL_HEX_RE.fullmatch(value):
+        raise ValueError(f"{label} carries invalid build source {value!r}")
     return value
 
 
@@ -951,7 +969,7 @@ def verify_test_launcher_matches_archive(
 def verify_arm64_build_info(
     archive: Path,
     expected_archive_sha256: str,
-    expected_commit: str | None = None,
+    expected_source: str | None = None,
     *,
     base_installer: Path = ROOT / "packaging" / "install.sh",
 ) -> dict[str, str]:
@@ -992,21 +1010,21 @@ def verify_arm64_build_info(
         raise ValueError(f"{info_path.name} build mode {info['build']!r} is not supported")
     if info["arm64_supported"] != "1" or info["trial"] != "1":
         raise ValueError(f"{info_path.name} must record arm64_supported=1 and trial=1")
-    if not COMMIT_FULL_HEX_RE.fullmatch(info["commit"]):
-        raise ValueError(f"{info_path.name} commit must be a 40-digit commit hash: {info['commit']!r}")
-    if expected_commit is not None:
-        if COMMIT_FULL_HEX_RE.fullmatch(expected_commit):
-            if info["commit"] != expected_commit:
+    if not SOURCE_FULL_HEX_RE.fullmatch(info["source"]):
+        raise ValueError(f"{info_path.name} source must be a checksum with 40 digits: {info['source']!r}")
+    if expected_source is not None:
+        if SOURCE_FULL_HEX_RE.fullmatch(expected_source):
+            if info["source"] != expected_source:
                 raise ValueError(
-                    f"{info_path.name} commit {info['commit']!r} does not match expected commit {expected_commit!r}"
+                    f"{info_path.name} source {info['source']!r} does not match expected source {expected_source!r}"
                 )
-        elif COMMIT_SHORT_HEX_RE.fullmatch(expected_commit):
-            if info["commit"][:12] != expected_commit:
+        elif SOURCE_SHORT_HEX_RE.fullmatch(expected_source):
+            if info["source"][:12] != expected_source:
                 raise ValueError(
-                    f"{info_path.name} commit {info['commit']!r} does not match program commit {expected_commit!r}"
+                    f"{info_path.name} source {info['source']!r} does not match program source {expected_source!r}"
                 )
         else:
-            raise ValueError(f"Expected commit must be 12 or 40 hex digits: {expected_commit!r}")
+            raise ValueError(f"Expected source must be 12 or 40 hex digits: {expected_source!r}")
     if not info["rustc"].startswith("rustc "):
         raise ValueError(f"{info_path.name} rustc version looks invalid: {info['rustc']!r}")
     if info["linker"] == "prebuilt":
@@ -1015,7 +1033,7 @@ def verify_arm64_build_info(
     if not re.fullmatch(r"libc6-dev 2\.39-0ubuntu8\.[0-9.]+, archive of [0-9]{8}T[0-9]{6}Z", info["library"]):
         raise ValueError(f"{info_path.name} does not name an updated C library: {info['library']!r}")
 
-    # Compare target, arm64_supported, and full 40-digit commit directly against both binaries in the archive.
+    # Compare target, arm64_supported, and the 40-digit source directly against both binaries in the archive.
     with tarfile.open(archive, "r:gz") as packed:
         member_bytes: dict[str, bytes] = {}
         for bin_name in ("sandyard", "sandyard-wall"):
@@ -1029,10 +1047,10 @@ def verify_arm64_build_info(
             raise ValueError(
                 f"{archive.name}:{bin_name} is built for {bin_arch}, which does not match target {info['target']!r}"
             )
-        bin_commit = read_build_commit_mark(data, label=f"{archive.name}:{bin_name}")
-        if bin_commit != info["commit"]:
+        bin_source = read_build_source_mark(data, label=f"{archive.name}:{bin_name}")
+        if bin_source != info["source"]:
             raise ValueError(
-                f"{archive.name}:{bin_name} carries commit {bin_commit!r}, not {info['commit']!r}"
+                f"{archive.name}:{bin_name} carries source {bin_source!r}, not {info['source']!r}"
             )
     if not read_arm64_switch_mark(member_bytes["sandyard"], label=f"{archive.name}:sandyard"):
         raise ValueError(
@@ -1089,7 +1107,7 @@ def install_from_archive(archive: Path, *, arch: str | None = None) -> tuple[Pat
 
 
 def read_sandyard_version(sandyard: Path) -> tuple[str, str]:
-    """Return (version, commit) from `sandyard --version`, or ('', '') if unavailable."""
+    """Return (version, source) from `sandyard --version`, or ('', '') if unavailable."""
     try:
         proc = subprocess.run(
             [str(sandyard), "--version"],
@@ -1286,6 +1304,37 @@ def needed_sandyard(first: dict[str, object], again: dict[str, object] | None) -
     if not started:
         return None, "it failed, but never started the program in this place"
     return True, "it failed with the program that only fails"
+
+
+def tests_tree(root: Path = ROOT, added_workflow: str | None = None) -> str:
+    """The Git tree of the files here, or nothing when they are not exactly those of a commit.
+
+    What starts the machine can have put a workflow of its own beside those of the commit. The tree is then the one
+    without this file. Only the release tool can tell whether it is the tree of a commit, and no other file can be named.
+    """
+    tree = evidence.clean_tree(root)
+    if not tree or added_workflow is None:
+        return tree
+    git, env = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "--no-optional-locks", "-C", str(root)], evidence.git_env()
+    name = f".github/workflows/{added_workflow}"
+    if not WORKFLOW_RE.fullmatch(added_workflow) or run([*git, "cat-file", "-e", f"HEAD:{name}"], env=env, check=False, capture=True).returncode:
+        return ""
+    with tempfile.TemporaryDirectory(prefix="tests-tree-") as folder:
+        # An index of its own, so that the one of the repository stays as it is.
+        env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
+        for words in (["read-tree", "HEAD"], ["update-index", "--force-remove", "--", name], ["write-tree"]):
+            done = run([*git, *words], env=env, check=False, capture=True)
+            if done.returncode:
+                return ""
+    return done.stdout.strip()
+
+
+def named_rows(rows: list[tuple[str, str, set[str]]], file: Path,
+               ) -> tuple[list[tuple[str, str, set[str]]], list[str]]:
+    """The rows whose requirement stands in the file, one on each line, and the lines that the table does not have."""
+    wanted = [line.strip() for line in file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    there = {req for req, _tests, _tags in rows}
+    return [row for row in rows if row[0] in wanted], [line for line in wanted if line not in there]
 
 
 def rows_to_repeat(rows: list[tuple[str, str, set[str]]], names: list[str],
@@ -1774,6 +1823,12 @@ def main() -> int:
                     help="Run only this test of the table, and then once more with a program that only fails in the "
                          "place of Sandyard. A test that still passes did not need Sandyard. Can be given several "
                          "times, and `all` names every test. The results are no results of a release.")
+    ap.add_argument("--rows", type=Path, metavar="FILE",
+                    help="Run only the rows of the table whose requirement stands in this file, one on each line. The "
+                         "release takes them in the place of the same rows of an earlier run of the whole table.")
+    ap.add_argument("--added-workflow", metavar="NAME.yml",
+                    help="This file in .github/workflows is not of the commit: what started the machine put it there. "
+                         "The results then name the files of the commit without it.")
     ap.add_argument("--expect-desktop", action="store_true",
                     help="Require an active desktop session (wayland/x11, graphical-session.target, GNOME Shell).")
     ap.add_argument(
@@ -1786,6 +1841,14 @@ def main() -> int:
         ),
     )
     args = ap.parse_args()
+    if args.rows is not None and args.repeat_without_sandyard is not None:
+        ap.error("--rows and --repeat-without-sandyard do not go together")
+    if args.out is not None and (why := evidence.bad_place(ROOT, args.out)):
+        ap.error(f"--out: {why}")
+    # Before the table is read and anything is built, because the results are about these files and no others.
+    tree = tests_tree(added_workflow=args.added_workflow)
+    if args.added_workflow is not None and not tree:
+        ap.error(f"--added-workflow: .github/workflows/{args.added_workflow} is not in the commit here, or a file differs from it")
     # Pick processor and switch once for the whole run.
     system_info = detect_system()
     _pretty, os_id, _os_version_id, _kernel, host_arch = system_info
@@ -1798,13 +1861,21 @@ def main() -> int:
         args.out = DEFAULT_RESULTS if args.repeat_without_sandyard is None else REPEATED_RESULTS
 
     rows = load_table(args.table)
-    if not args.list:
+    if args.list:
+        # Checking actual test names still requires compiled test binaries.
+        missing = [need for need in NEEDED_PROGRAMS
+                   if need.name in ("cargo", "rustc") and not program_is_there(need)]
+    else:
         missing = missing_needed_programs(rows, os_id, args.archive)
-        if missing:
-            print(format_missing_programs(missing, os_id), file=sys.stderr)
-            return 2
+    if missing:
+        print(format_missing_programs(missing, os_id), file=sys.stderr)
+        return 2
 
-    bins, debug_dir = build_tests(arch=host_arch)
+    try:
+        bins, debug_dir = build_tests(arch=host_arch)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Could not build the test programs: {error}", file=sys.stderr)
+        return 2
     if args.list:
         return check_list(rows, bins)
 
@@ -1821,26 +1892,32 @@ def main() -> int:
             print(f"The table has no such test: {', '.join(missing) or 'none was named'}", file=sys.stderr)
             return 2
 
+    if args.rows is not None:
+        rows, missing = named_rows(rows, args.rows)
+        if missing or not rows:
+            print(f"The table has no such row: {'; '.join(missing) or 'none was named'}", file=sys.stderr)
+            return 2
+
+    if not tree:
+        print("The files here are not exactly those of a commit, so these results count for no release.", flush=True)
     args.out.unlink(missing_ok=True)
     (ROOT / "target" / "tmp").mkdir(parents=True, exist_ok=True)
     archive = build_archive(arch=host_arch) if args.archive is None else args.archive.resolve()
+    if tests_tree(added_workflow=args.added_workflow) != tree:
+        print("The files here became others while the programs were built. Nothing was installed.", file=sys.stderr)
+        return 2
     # Read before the installation, so that a mistake there cannot change what counts as the archive.
     sums = archive_sums(archive)
-    expected_full_commit: str | None = None
+    expected_full_source: str | None = None
     if args.archive is None and (ROOT / ".git").exists():
-        head_proc = run(
-            ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "rev-parse", "--verify", "HEAD"],
-            check=False,
-            capture=True,
-        )
-        head_val = head_proc.stdout.strip()
-        if head_proc.returncode == 0 and COMMIT_FULL_HEX_RE.fullmatch(head_val):
-            expected_full_commit = head_val
+        said = run(["sh", "packaging/archive.sh", "--source"], check=False, capture=True)
+        if said.returncode == 0 and SOURCE_FULL_HEX_RE.fullmatch(said.stdout.strip()):
+            expected_full_source = said.stdout.strip()
     arm64_build_info: dict[str, str] | None = None
     if host_arch == "aarch64" or "aarch64" in archive.name:
         try:
             arm64_build_info = verify_arm64_build_info(
-                archive, sums["archive"], expected_commit=expected_full_commit
+                archive, sums["archive"], expected_source=expected_full_source
             )
         except ValueError as err:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -1852,12 +1929,12 @@ def main() -> int:
             print(f"The installed {name} is not the one of the archive.", file=sys.stderr)
             return 1
     if arm64_build_info is not None:
-        _ver, installed_commit = read_sandyard_version(programs[0])
-        if not installed_commit:
-            print(f"ERROR: could not read commit from {programs[0]} --version.", file=sys.stderr)
+        _ver, installed_source = read_sandyard_version(programs[0])
+        if not installed_source:
+            print(f"ERROR: could not read source from {programs[0]} --version.", file=sys.stderr)
             return 1
         try:
-            verify_arm64_build_info(archive, sums["archive"], expected_commit=installed_commit)
+            verify_arm64_build_info(archive, sums["archive"], expected_source=installed_source)
         except ValueError as err:
             print(f"ERROR: {err}", file=sys.stderr)
             return 1
@@ -1876,7 +1953,7 @@ def main() -> int:
                     (debug_dir / name).rename(originals / name)
                 return check_installed(
                     args, rows, bins, debug_dir, originals, programs, sums["archive"], starts,
-                    system_info=system_info, installer=installer_path,
+                    tree=tree, system_info=system_info, installer=installer_path,
                 )
             finally:
                 for name in ("sandyard", "sandyard-wall"):
@@ -1890,8 +1967,9 @@ def main() -> int:
 def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str]]],
                     bins: dict[str, Path], debug_dir: Path, originals: Path,
                     programs: tuple[Path, Path, Path, Path], archive_sum: str, starts: Starts,
-                    *, system_info: tuple[str, str, str, str, str] | None = None,
+                    *, tree: str, system_info: tuple[str, str, str, str, str] | None = None,
                     installer: Path | None = None) -> int:
+    """Runs the rows with the installed programs. `tree` names the files from before the build, or is empty."""
     sandyard, wall, nono, pixi = programs
     pretty, os_id, os_version_id, kernel, arch = system_info or detect_system()
     # Ubuntu's setup installs the rule and the helper. On Arch and Debian it does nothing, the
@@ -1900,11 +1978,11 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
     on_ubuntu = not is_arch_system(os_id) and not is_debian_system(os_id)
     door_helper = door_helper_for_system(os_id, wall)
     sum_s, sum_w = place_and_verify(sandyard, wall, debug_dir)
-    sandyard_version, sandyard_commit = read_sandyard_version(sandyard)
-    if not sandyard_version or not sandyard_commit:
+    sandyard_version, sandyard_source = read_sandyard_version(sandyard)
+    if not sandyard_version or not sandyard_source:
         print(
-            f"ERROR: could not read version and commit from {sandyard} --version "
-            f"(got version={sandyard_version!r}, commit={sandyard_commit!r}).",
+            f"ERROR: could not read version and source from {sandyard} --version "
+            f"(got version={sandyard_version!r}, source={sandyard_source!r}).",
             file=sys.stderr,
         )
         return 2
@@ -2152,8 +2230,14 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
     }
     if sandyard_version:
         payload["version"] = sandyard_version
-    if sandyard_commit:
-        payload["commit"] = sandyard_commit
+    if sandyard_source:
+        payload["source"] = sandyard_source
+    # packaging/release.py takes these results for a later commit too when the tests are the same there.
+    # Many tests read files from here while they run, so these must still be the ones from before the build.
+    same_files = tests_tree(added_workflow=args.added_workflow) == tree
+    payload["tests_tree"] = tree if same_files else ""
+    if args.rows is not None:
+        payload["some_rows"] = True
     if args.repeat_without_sandyard is None:
         payload["results"] = [structured[req] for req, _tests, _tags in rows if req in structured]
     else:
@@ -2215,7 +2299,9 @@ def check_installed(args: argparse.Namespace, rows: list[tuple[str, str, set[str
             print(f"Started Sandyard and passed without it: {', '.join(unneeded)}")
             unclear += unneeded
     print(f"Results written to {args.out}")
-    return 0 if failed == 0 and not unclear else 1
+    if not same_files:
+        print("The files here became others during the run, so these results count for no release.", file=sys.stderr)
+    return 0 if failed == 0 and not unclear and same_files else 1
 
 
 if __name__ == "__main__":

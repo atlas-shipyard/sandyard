@@ -53,6 +53,7 @@ use crate::nono::KeptNono;
 use crate::offline::OUT_OF_TIME;
 use crate::safe_git::SafeGit;
 use crate::service::unit_name_for_run;
+use crate::test::record;
 use crate::types::{
     CopyMetadata, ProjectIdentity, ProtectedEntryKind, ProtectedRoot, Refusal, RefusalKind, RunId,
     SandyardPaths, SandyardResult, YardId, YardLayout, YardLimits,
@@ -1207,11 +1208,13 @@ impl Keep {
                 Some((copy, "json" | "admitted")) if copy.starts_with("copy-") => {
                     needed.insert(copy);
                 }
-                Some((copy, siblings::NOTE)) if copy.starts_with("copy-") && is_file(known) => {
+                Some((copy, siblings::NOTE | record::NOTE))
+                    if copy.starts_with("copy-") && is_file(known) =>
+                {
                     needed.insert(copy);
                 }
-                // A look was killed while it wrote its note, which holds no work.
-                Some(("", rest)) if is_half_a_look(rest) && is_file(known) => {}
+                // A look or a test was killed while it wrote its note, which holds no work.
+                Some(("", rest)) if is_half_a_note(rest) && is_file(known) => {}
                 _ => self.named(KeepKind::UnknownEntry, None, name),
             }
         }
@@ -1395,10 +1398,13 @@ impl Keep {
     }
 }
 
-/// Whether [`yards::replace`] has left this for the note of a look. The dot at the beginning is cut off.
-fn is_half_a_look(name: &str) -> bool {
+/// Whether [`yards::replace`] has left this for the note of a look or of a test. The dot at the beginning is
+/// cut off.
+fn is_half_a_note(name: &str) -> bool {
     let note = name.strip_suffix(".new").and_then(|n| n.split_once('.'));
-    note.is_some_and(|(copy, end)| copy.starts_with("copy-") && end == siblings::NOTE)
+    note.is_some_and(|(copy, end)| {
+        copy.starts_with("copy-") && [siblings::NOTE, record::NOTE].contains(&end)
+    })
 }
 
 /// What Git and the wall put into a Git folder when nothing is unfinished. The look reads what these
@@ -2171,10 +2177,12 @@ mod tests {
         }
         fs::write(case.copy().join(".git/commondir"), "./\n").unwrap();
         fs::write(&case.layout.yard_rules_file, "").unwrap();
-        // The note of a look, and what a look leaves that was killed at that.
+        // The notes of a look and of a test, and what one leaves that was killed at that.
         let copy = file_name(case.copy());
-        for note in [format!("{copy}.looked"), format!(".{copy}.looked.new")] {
-            fs::write(case.yard().join(note), "").unwrap();
+        for note in ["looked", "tested"] {
+            for name in [format!("{copy}.{note}"), format!(".{copy}.{note}.new")] {
+                fs::write(case.yard().join(name), "").unwrap();
+            }
         }
         case.decide(Ok(Look::default()), |_| ()).is("clean", &[]);
     }
@@ -2537,23 +2545,29 @@ mod tests {
                         ".x.looked.new",
                         ".copy-xlooked.new",
                         ".copy-x.y.looked.new",
+                        "tested",
+                        "x.tested",
+                        ".copy-x.tested.old",
+                        ".copy-x.y.tested.new",
                     ] {
                         fs::write(c.yard().join(name), "").unwrap();
                     }
                 },
-                &[(UnknownEntry, false, 6)],
+                &[(UnknownEntry, false, 10)],
             ),
             (
-                "folders in the place of the note of a look",
+                "folders in the place of the notes of a look and of a test",
                 &|c| {
                     let copy = file_name(c.copy());
-                    for name in [format!("{copy}.looked"), format!(".{copy}.looked.new")] {
-                        let folder = c.yard().join(name);
-                        fs::create_dir(&folder).unwrap();
-                        fs::write(folder.join("kept"), "").unwrap();
+                    for note in ["looked", "tested"] {
+                        for name in [format!("{copy}.{note}"), format!(".{copy}.{note}.new")] {
+                            let folder = c.yard().join(name);
+                            fs::create_dir(&folder).unwrap();
+                            fs::write(folder.join("kept"), "").unwrap();
+                        }
                     }
                 },
-                &[(UnknownEntry, false, 2)],
+                &[(UnknownEntry, false, 4)],
             ),
             (
                 "an unknown file in the yard, with a name that is no text",
@@ -3226,7 +3240,10 @@ mod tests {
                 .look
                 .unwrap();
             let missing = look.taken_back.as_ref().map_or(0, |g| g.commits.unwrap());
-            assert_eq!(look.commits + missing, (landed + new) as u64);
+            // When the owner still holds the whole landing (`reset == 0`), restored commits
+            // reachable from that retained landing are excluded from unlanded work.
+            let expected_unlanded = if reset == 0 { new } else { landed + new } as u64;
+            assert_eq!(look.commits + missing, expected_unlanded);
             let result = h.0.ask_git();
             let reasons: Vec<_> = result
                 .reasons
@@ -3241,7 +3258,7 @@ mod tests {
                     .sum::<u64>()
             };
             assert_eq!(count(true), reset as u64);
-            assert_eq!(count(false), (landed + new - reset) as u64);
+            assert_eq!(count(false), expected_unlanded - reset as u64);
         }
     }
 
@@ -3945,14 +3962,14 @@ mod tests {
         // What a later version keeps in its yard is not known here.
         let path = case.layout.yard_dir.join("identity");
         let before = fs::read_to_string(&path).unwrap();
-        fs::write(&path, before.replacen('{', "{\"needs\":7,", 1)).unwrap();
+        fs::write(&path, before.replacen('{', "{\"needs\":8,", 1)).unwrap();
         let kept = remove_if_nothing_is_lost(&case.paths, &case.project, &yard, &[], &limits, none);
         let Retention::Kept(reasons) = kept else {
             panic!("{kept:?}")
         };
         let detail = reasons[0].detail.as_ref().unwrap();
         assert!(
-            detail.contains("yard-1 needs Sandyard 0.7 or newer"),
+            detail.contains("yard-1 needs Sandyard 0.8 or newer"),
             "{detail}"
         );
         fs::write(&path, before).unwrap();

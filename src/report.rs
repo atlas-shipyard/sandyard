@@ -6,6 +6,7 @@ use crate::{
     result::OtherYards,
     safe_git::{Input, SafeGit},
     siblings::{self, Comparison, Files, Looked, Mine, Why},
+    test::record::{self, Last},
     types::{RiskCategory::*, *},
     work::REMOVE_WORKTREES,
 };
@@ -37,7 +38,7 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 /// Upper bound on uncompressed bytes hashed across unique candidate blobs in one review.
 const MAX_ADMITTED_HASH_BYTES: u64 = 1 << 30;
 const LIMIT: usize = 100;
-const PER_KIND: usize = 20;
+pub(crate) const PER_KIND: usize = 20;
 /// The same for files that run or steer by themselves.
 const PER_KIND_FIRST: usize = 200;
 /// Each commit that brings a link costs two Git processes.
@@ -65,9 +66,9 @@ impl Shown {
         Self(format!("{before}\"{}\"", escape_untrusted(text, 240)))
     }
 
-    /// For text that the handover has escaped. Its backslashes and quotes stay, and every other
-    /// letter goes through the escaping here too.
-    fn again(text: &str) -> Self {
+    /// For text already escaped by the handover or by the job that made a test copy.
+    /// Backslashes and quotes stay, and every other letter goes through the escaping here too.
+    pub(crate) fn again(text: &str) -> Self {
         let parts = text.split_inclusive(['\\', '"']).map(|part| {
             let end = part.len() - usize::from(part.ends_with(['\\', '"']));
             escape_untrusted(&part.as_bytes()[..end], usize::MAX) + &part[end..]
@@ -314,6 +315,22 @@ fn matches(rule: &[&str], path: &[String]) -> bool {
     rule.len() <= path.len() && rule.iter().zip(path.iter().rev()).all(part)
 }
 
+fn rule_parts(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == b'/')
+        .map(|part| String::from_utf8_lossy(part).to_ascii_lowercase())
+        .collect()
+}
+
+/// The build rules of `diff`, including manifests. The manifest that can install
+/// hooks is listed under HookInstaller. A rule can match a parent folder too.
+pub(crate) fn build_file(raw: &[u8]) -> bool {
+    let parts = rule_parts(raw);
+    split_rules().iter().any(|&(category, danger, ref rules)| {
+        matches!((category, danger), (BuildScript, _) | (HookInstaller, 2))
+            && (1..=parts.len()).any(|end| rules.iter().any(|rule| matches(rule, &parts[..end])))
+    })
+}
+
 fn failed(e: impl fmt::Display) -> Refusal {
     Refusal::new(RefusalKind::GitFailed, e.to_string())
 }
@@ -469,10 +486,7 @@ impl Changes {
         if new == b"120000" {
             self.links.entry(commit).or_default().insert(raw.into());
         }
-        let parts: Vec<_> = raw
-            .split(|&b| b == b'/')
-            .map(|part| String::from_utf8_lossy(part).to_ascii_lowercase())
-            .collect();
+        let parts = rule_parts(raw);
         for (category, danger, rules) in split_rules() {
             let (category, danger) = (*category, *danger);
             let mut length = 0;
@@ -1529,6 +1543,14 @@ pub struct DiffOutput {
     /// rendered without a comparison context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_yards: Option<DiffOtherYards>,
+    /// The last test of this commit and base, which is no review. No field when no test is recorded, `null`
+    /// when the last one does not count now.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "record::there"
+    )]
+    pub last_test: Option<Option<record::LastTest>>,
 }
 
 struct RiskGroupView<'a> {
@@ -1708,14 +1730,15 @@ pub fn diff_output_from_report(
     place: &RecordedPlace,
     report: &ReviewReport,
 ) -> DiffOutput {
-    diff_output_from_report_with_comparison(yard, place, report, None)
+    diff_output_with_comparison(yard, place, report, None, None)
 }
 
-pub(crate) fn diff_output_from_report_with_comparison(
+fn diff_output_with_comparison(
     yard: &YardId,
     place: &RecordedPlace,
     report: &ReviewReport,
     comparison: Option<(&Comparison, Option<Why>, bool)>,
+    last_test: Option<&Last>,
 ) -> DiffOutput {
     let (commits_slice, commits_more) = capped(&report.commits);
     let (admitted_slice, admitted_more) = capped(&report.admitted);
@@ -1814,6 +1837,7 @@ pub(crate) fn diff_output_from_report_with_comparison(
         other_yards: comparison
             .filter(|_| !report.commits.is_empty())
             .map(|(c, mine_unknown, has_mine)| diff_other_yards(c, mine_unknown, has_mine)),
+        last_test: last_test.map(|last| last.facts(true)),
     }
 }
 
@@ -1825,17 +1849,18 @@ pub fn write_diff_json(
     report: &ReviewReport,
     out: &mut impl Write,
 ) -> SandyardResult<()> {
-    write_diff_json_with_comparison(yard, place, report, None, out)
+    write_diff_json_with_comparison(yard, place, report, None, None, out)
 }
 
-pub(crate) fn write_diff_json_with_comparison(
+fn write_diff_json_with_comparison(
     yard: &YardId,
     place: &RecordedPlace,
     report: &ReviewReport,
     comparison: Option<(&Comparison, Option<Why>, bool)>,
+    last_test: Option<&Last>,
     out: &mut impl Write,
 ) -> SandyardResult<()> {
-    let payload = diff_output_from_report_with_comparison(yard, place, report, comparison);
+    let payload = diff_output_with_comparison(yard, place, report, comparison, last_test);
     let line = crate::json::to_line(&payload)?;
     show(out, &line)
 }
@@ -2661,7 +2686,7 @@ pub fn write_diff(repo: &Path, report: &ReviewReport, out: &mut impl Write) -> S
 fn write_diff_with_comparison(
     repo: &Path,
     report: &ReviewReport,
-    sibling_text: Option<&str>,
+    extra: Option<&str>,
     out: &mut impl Write,
 ) -> SandyardResult<()> {
     let range = format!("{}..{}", report.base_commit, report.head_commit);
@@ -2686,7 +2711,7 @@ fn write_diff_with_comparison(
     })?;
     let note = if has_backslash { SHOWN_TWICE } else { "" };
     let top = border("The report ends here. Below are the commits up to", report);
-    let extra = sibling_text.unwrap_or("");
+    let extra = extra.unwrap_or("");
     show(
         out,
         &(format_review_report(report) + extra + "\n" + note + &top),
@@ -2866,6 +2891,14 @@ fn diff_with_outcome(
             ),
         ));
     }
+    // Of exactly what is shown here. It says nothing about the review.
+    let last_test = record::last(
+        &locked,
+        siblings::Facts::of(&locked).ok().as_ref(),
+        &handover.head_commit,
+        &handover.base_commit,
+    );
+    let last_test = last_test.as_ref();
     let reviewed = reviewed_files_looked(
         &handover.review_repo_dir,
         &handover.base_commit,
@@ -2883,6 +2916,7 @@ fn diff_with_outcome(
                 &handover,
                 &current,
                 None,
+                last_test,
                 &mut out,
             )
         } else {
@@ -2891,6 +2925,7 @@ fn diff_with_outcome(
                 &handover,
                 &current,
                 None,
+                last_test,
                 &mut out,
             )
         };
@@ -2921,6 +2956,7 @@ fn diff_with_outcome(
             &handover,
             &current,
             Some((&comparison, mine_unknown, has_mine_files)),
+            last_test,
             &mut out,
         )
     } else {
@@ -2940,6 +2976,7 @@ fn diff_with_outcome(
             &handover,
             &current,
             Some(sibling_text.as_str()),
+            last_test,
             &mut out,
         )
     }
@@ -3242,7 +3279,7 @@ pub fn show_and_record(
     handover: &HandoverSummary,
     out: &mut impl Write,
 ) -> SandyardResult<ReviewReport> {
-    show_and_record_with_comparison(meta_file, handover, &handover.admitted, None, out)
+    show_and_record_with_comparison(meta_file, handover, &handover.admitted, None, None, out)
 }
 
 fn show_and_record_with_comparison(
@@ -3250,14 +3287,17 @@ fn show_and_record_with_comparison(
     handover: &HandoverSummary,
     current: &BTreeMap<String, Vec<String>>,
     sibling_text: Option<&str>,
+    last_test: Option<&Last>,
     out: &mut impl Write,
 ) -> SandyardResult<ReviewReport> {
+    let last_test = last_test.map_or_else(String::new, Last::text);
     record_review(meta_file, handover, current, |_, report| {
         if report.commits.is_empty() {
             let text = String::from("No new commits\n") + &stays_behind(report);
-            show(out, &text)
+            show(out, &(text + &last_test))
         } else {
-            write_diff_with_comparison(&handover.review_repo_dir, report, sibling_text, out)
+            let extra = sibling_text.unwrap_or("").to_owned() + &last_test;
+            write_diff_with_comparison(&handover.review_repo_dir, report, Some(&extra), out)
         }
     })
 }
@@ -3270,7 +3310,8 @@ pub fn show_json_and_record(
     handover: &HandoverSummary,
     out: &mut impl Write,
 ) -> SandyardResult<ReviewReport> {
-    show_json_and_record_with_comparison(yard, meta_file, handover, &handover.admitted, None, out)
+    let current = &handover.admitted;
+    show_json_and_record_with_comparison(yard, meta_file, handover, current, None, None, out)
 }
 
 fn show_json_and_record_with_comparison(
@@ -3279,10 +3320,11 @@ fn show_json_and_record_with_comparison(
     handover: &HandoverSummary,
     current: &BTreeMap<String, Vec<String>>,
     comparison: Option<(&Comparison, Option<Why>, bool)>,
+    last_test: Option<&Last>,
     out: &mut impl Write,
 ) -> SandyardResult<ReviewReport> {
     record_review(meta_file, handover, current, |meta, report| {
-        write_diff_json_with_comparison(yard, &meta.place, report, comparison, out)
+        write_diff_json_with_comparison(yard, &meta.place, report, comparison, last_test, out)
     })
 }
 
@@ -3547,6 +3589,50 @@ mod tests {
             expected
         );
     }
+
+    #[test]
+    fn test_names_do_not_add_diff_warnings() {
+        for (name, expected) in [
+            ("tests/feature.rs", None),
+            ("src/test_data.py", None),
+            ("spec/a.test.ts", None),
+            ("pkg/name_test.go", None),
+            ("TestExample.java", None),
+            ("one/two/.gitignore", None),
+            ("sub/Makefile", Some(BuildScript)),
+            ("sub/package.json", Some(HookInstaller)),
+            ("sub/conftest.py", Some(BuildScript)),
+            ("ui/vitest.config.ts", Some(BuildScript)),
+            ("sub/.github/workflows/nested/check.yml", Some(BuildScript)),
+            ("deep/PROJECT.MK", Some(BuildScript)),
+            ("sub/Cargo.toml", Some(BuildScript)),
+            ("sub/.npmrc", Some(HookInstaller)),
+        ] {
+            let mut changes = Changes::default();
+            changes
+                .inspect(
+                    1,
+                    1,
+                    b"100644 100644 abcdef 123456 M",
+                    name.as_bytes(),
+                    &HashSet::new(),
+                    false,
+                )
+                .unwrap();
+            let actual: Vec<_> = changes
+                .risks
+                .keys()
+                .map(|(category, _)| *category)
+                .collect();
+            assert_eq!(actual, expected.as_slice(), "{name}");
+            assert_eq!(
+                build_file(name.as_bytes()),
+                expected == Some(BuildScript) || name == "sub/package.json",
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn omp_agent_settings_are_risks() {
         for name in [
@@ -4117,6 +4203,7 @@ mod tests {
             &meta.place,
             &report,
             Some((&clear, None, true)),
+            None,
             &mut wire,
         )
         .unwrap();
@@ -4205,6 +4292,7 @@ mod tests {
             &meta.place,
             &report,
             Some((&cmp, None, true)),
+            None,
             &mut wire,
         )
         .unwrap();
@@ -4432,6 +4520,7 @@ mod tests {
             &meta.place,
             &report,
             Some((&cmp, Some(Why::CutShort), true)),
+            None,
             &mut wire,
         )
         .unwrap();
@@ -4475,6 +4564,7 @@ mod tests {
             &meta.place,
             &report,
             Some((&cmp_unavail, Some(Why::CannotBeRead), false)),
+            None,
             &mut wire2,
         )
         .unwrap();

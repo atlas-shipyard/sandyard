@@ -46,7 +46,7 @@ fn save(dir: &Path, bundle: impl Read, limit: u64) -> SandyardResult<File> {
     Ok(file)
 }
 
-fn oid(id: &[u8]) -> SandyardResult<String> {
+pub(crate) fn oid(id: &[u8]) -> SandyardResult<String> {
     if id.len() != 40 || !id.iter().all(u8::is_ascii_hexdigit) {
         return Err(invalid("Invalid commit number."));
     }
@@ -159,7 +159,7 @@ pub(crate) fn move_base(meta: &mut CopyMetadata, new: &str) {
     remember(meta, old);
 }
 
-fn number(value: &[u8]) -> SandyardResult<u64> {
+pub(crate) fn number(value: &[u8]) -> SandyardResult<u64> {
     std::str::from_utf8(value.trim_ascii())
         .map_err(invalid)?
         .parse()
@@ -167,7 +167,7 @@ fn number(value: &[u8]) -> SandyardResult<u64> {
 }
 
 /// Where the owner's branch ends now.
-fn owner_tip(meta: &CopyMetadata) -> SandyardResult<String> {
+pub(crate) fn owner_tip(meta: &CopyMetadata) -> SandyardResult<String> {
     let branch = format!("refs/heads/{}", meta.branch);
     let found = SafeGit::owner(&meta.place)
         .args(["rev-parse", "-q", "--verify", &branch])
@@ -209,7 +209,7 @@ fn alternates(objects: &Path) -> SandyardResult<Vec<u8>> {
 /// Use the recorded common directory even for linked worktrees. A review also reads the older
 /// commits from the owner's project, and Git deletes those after a rewrite. Which commit of the owner
 /// the agent's work continues is decided after the import, see [`settle`].
-fn borrow(repo: &Path, meta: &CopyMetadata) -> SandyardResult<()> {
+pub(crate) fn borrow(repo: &Path, meta: &CopyMetadata) -> SandyardResult<()> {
     let common = &meta.place.common_dir;
     let line = alternates(&common.join("objects"))?;
     folders::open_checked_dir(common, Path::new("objects"))?;
@@ -629,7 +629,7 @@ fn index_pack(
 const LONGEST_RECORD: u64 = 65536;
 
 /// Reads each record of a long answer, and refuses one that is longer than [`LONGEST_RECORD`].
-fn each(
+pub(crate) fn each(
     end: u8,
     git: SafeGit,
     mut read: impl FnMut(&[u8]) -> SandyardResult<()>,
@@ -2888,6 +2888,7 @@ mod tests {
                 has_git_lfs: false,
                 neutral_author: false,
                 last_run: None,
+                last_landing: None,
             };
             let dir = tempfile::tempdir_in(&p.root).unwrap();
             let file = || File::open(&dest).unwrap();
@@ -3063,6 +3064,7 @@ mod tests {
                 has_git_lfs: false,
                 neutral_author: false,
                 last_run: None,
+                last_landing: None,
             };
             Self { p, meta, _tmp: tmp }
         }
@@ -3140,6 +3142,67 @@ mod tests {
         fn loose(&self, id: &str) -> std::path::PathBuf {
             let objects = self.p.agent.join(".git/objects");
             objects.join(&id[..2]).join(&id[2..])
+        }
+    }
+
+    /// The agent can write other bytes under the number of an object of its commits. Its own Git then shows
+    /// and packs them without a word, but whoever receives them gives each object the number of its bytes.
+    #[test]
+    fn a_forged_object_does_not_arrive() {
+        for what in [
+            "",
+            "main:zlib/file",
+            "main:zlib/link",
+            "main:zlib",
+            "main^{tree}",
+            "main",
+        ] {
+            let w = Work::new();
+            let base = w.meta.base_commit.clone();
+            let make = |text: &str| {
+                let file = w.p.object(&w.p.agent, "blob", text.as_bytes());
+                let link =
+                    w.p.object(&w.p.agent, "blob", format!("{text}/link").as_bytes());
+                let lib = format!("100644 blob {file}\tfile\n120000 blob {link}\tlink\n");
+                let lib = w.tree(&w.p.agent, &lib);
+                let files = w.agent(&["ls-tree", &base]) + "\n";
+                let all = w.tree(&w.p.agent, &format!("{files}040000 tree {lib}\tzlib\n"));
+                w.commit(&all, &[&base])
+            };
+            make("evil");
+            let bad = (!what.is_empty()).then(|| w.agent(&["rev-parse", what]));
+            let tip = make("good");
+            if let Some(bad) = bad {
+                let real = w.agent(&["rev-parse", what]);
+                assert_ne!(real, bad);
+                fs::set_permissions(w.loose(&real), fs::Permissions::from_mode(0o600)).unwrap();
+                fs::copy(w.loose(&bad), w.loose(&real)).unwrap();
+            }
+            let file = w.file();
+            let words = [
+                "bundle",
+                "create",
+                "-q",
+                "--version=2",
+                file.to_str().unwrap(),
+            ];
+            let mut export = w.p.plain(&w.p.agent);
+            let export = export.args(words).arg(format!("{base}..main")).output();
+            let export = export.unwrap();
+            if !export.status.success() {
+                // Git itself compares a commit with its number.
+                assert_eq!(what, "main", "{export:?}");
+                continue;
+            }
+            let (repo, answer) = w.receive(&tip);
+            println!("{what}: {answer:?}");
+            // The control is the same work without anything forged.
+            assert_eq!(answer.is_ok(), what.is_empty(), "{what}: {answer:?}");
+            if what.is_empty() {
+                let shown = SafeGit::own(repo.path()).args(["cat-file", "blob"]);
+                let shown = shown.args([format!("{tip}:zlib/file")]).read().unwrap();
+                assert_eq!(shown, b"good");
+            }
         }
     }
 

@@ -320,11 +320,13 @@ fn programs(folder: &Path, version: &str) -> PathBuf {
     programs
 }
 
-fn pack_pc(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
+/// The time of every file in an archive: 1 January 2026.
+const PACKED_AT: &str = "1767225600";
+
+fn pack_pc(out: &Path, programs: &Path) -> PathBuf {
     ok(Command::new("/bin/sh")
         .arg(script("archive.sh"))
         .args([out, programs])
-        .env("SOURCE_DATE_EPOCH", epoch)
         .output()
         .unwrap());
     out.join(ARCHIVE)
@@ -332,7 +334,7 @@ fn pack_pc(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
 
 /// Packs an Arm64 test archive directly in the test (without loosening `archive.sh`, which forbids
 /// prebuilt `--arm64-trial` programs and rejects Arm64 binaries in PC mode).
-fn pack_arm64_archive_in_test(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
+fn pack_arm64_archive_in_test(out: &Path, programs: &Path) -> PathBuf {
     fs::create_dir_all(out).unwrap();
     let stage = tempfile::tempdir_in(out).unwrap();
     let stage_path = stage.path();
@@ -378,7 +380,7 @@ fn pack_arm64_archive_in_test(out: &Path, programs: &Path, epoch: &str) -> PathB
             "--owner=0",
             "--group=0",
             "--numeric-owner",
-            &format!("--mtime=@{epoch}"),
+            &format!("--mtime=@{PACKED_AT}"),
             "-cf",
         ])
         .arg(&tar_path)
@@ -409,19 +411,22 @@ fn pack_arm64_archive_in_test(out: &Path, programs: &Path, epoch: &str) -> PathB
     archive
 }
 
-fn pack_at(out: &Path, programs: &Path, epoch: &str) -> PathBuf {
+fn pack(out: &Path, programs: &Path) -> PathBuf {
     #[cfg(target_arch = "aarch64")]
     {
-        pack_arm64_archive_in_test(out, programs, epoch)
+        pack_arm64_archive_in_test(out, programs)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        pack_pc(out, programs, epoch)
+        pack_pc(out, programs)
     }
 }
 
-fn pack(out: &Path, programs: &Path) -> PathBuf {
-    pack_at(out, programs, "1700000000")
+/// The same programs in an archive with other bytes.
+fn pack_another(out: &Path, programs: &Path) -> PathBuf {
+    let archive = pack(out, programs);
+    rewrite_nono_needed(&archive, NONO_REQUIRED_VERSION, NONO_BINARY_SHA256);
+    archive
 }
 
 fn pack_tool_archive(archive: &Path, tool_bin: &Path, tool_name: &str, member: &str) {
@@ -532,12 +537,12 @@ fn checksum_file(archive: &Path) -> PathBuf {
 }
 
 #[test]
-fn the_same_commit_gives_the_same_archive() {
+fn the_same_programs_give_the_same_archive() {
     let home = Home::new();
     let base = home.base();
     let programs_a = programs(&base, "a");
-    let first = fs::read(pack_pc(&base.join("one"), &programs_a, "1700000000")).unwrap();
-    // Other times and another umask.
+    let first = fs::read(pack_pc(&base.join("one"), &programs_a)).unwrap();
+    // Other times, also from the caller, and another umask.
     for name in ["sandyard", "sandyard-wall"] {
         let file = File::options()
             .write(true)
@@ -556,7 +561,7 @@ fn the_same_commit_gives_the_same_archive() {
     let second = base.join("two").join(ARCHIVE);
     assert_eq!(first, fs::read(&second).unwrap());
     // The comparison can see a difference.
-    let other = pack_pc(&base.join("three"), &programs(&base, "b"), "1700000000");
+    let other = pack_pc(&base.join("three"), &programs(&base, "b"));
     assert_ne!(first, fs::read(other).unwrap());
 
     let listed = ok(Command::new("/usr/bin/tar")
@@ -582,7 +587,7 @@ fn the_same_commit_gives_the_same_archive() {
         ]
     );
     for line in lines {
-        assert_eq!((line[1], line[3], line[4]), ("0/0", "2023-11-14", "22:13"));
+        assert_eq!((line[1], line[3], line[4]), ("0/0", "2026-01-01", "00:00"));
     }
     // One source for the version and the checksum of nono and pixi.
     let needed = ok(Command::new("/usr/bin/tar")
@@ -611,7 +616,7 @@ fn the_same_commit_gives_the_same_archive() {
 }
 
 #[test]
-fn a_plain_cargo_build_cannot_certify_a_clean_commit() {
+fn a_plain_cargo_build_does_not_name_a_source() {
     let home = Home::new();
     let version = ok(home
         .command(env!("CARGO_BIN_EXE_sandyard"))
@@ -619,183 +624,418 @@ fn a_plain_cargo_build_cannot_certify_a_clean_commit() {
         .output()
         .unwrap());
     let number = env!("CARGO_PKG_VERSION");
-    assert_eq!(version, format!("sandyard {number} (commit unknown)\n"));
+    assert_eq!(version, format!("sandyard {number} (source unknown)\n"));
 }
 
-/// The commit name must be the same in every checkout to give the same archive.
-#[test]
-fn a_build_gets_its_commit_and_the_same_commit_gives_the_same_archive() {
-    let home = Home::new();
-    let base = home.base();
-    let git = |folder: &Path, words: &[&str]| {
+/// A small repository with the real `archive.sh`, and stand-ins for the compiler and the list of licences.
+struct Source {
+    home: Home,
+    first: PathBuf,
+    tools: PathBuf,
+    commits: std::cell::Cell<u32>,
+}
+
+/// The program that the stand-in for cargo makes: what it was told, and what it reads.
+const BUILT: &str = "GLIBC_2.34 ";
+
+impl Source {
+    fn new() -> Self {
+        let home = Home::new();
+        let [first, tools] = ["first", "tools"].map(|name| home.base().join(name));
+        for file in ["packaging/archive.sh", "src/nono.rs", "src/conda.rs"] {
+            fs::create_dir_all(first.join(file).parent().unwrap()).unwrap();
+            fs::copy(Path::new(SOURCE).join(file), first.join(file)).unwrap();
+        }
+        for (file, content) in [
+            ("LICENSE", ""),
+            ("README.md", "one\n"),
+            (".gitignore", "target\n"),
+            ("src/main.rs", "one\n"),
+            ("tools/orca", "#!/bin/sh\n"),
+            ("tests/one.rs", "one\n"),
+            ("docs/one.md", "one\n"),
+            ("packaging/install.sh", "#!/bin/sh\n"),
+            (
+                "packaging/program-files.txt",
+                "# Comment\n\nLICENSE\npackaging/archive.sh\npackaging/install.sh\n\
+                 packaging/program-files.txt\nsrc\ntools/orca\n",
+            ),
+        ] {
+            fs::create_dir_all(first.join(file).parent().unwrap()).unwrap();
+            fs::write(first.join(file), content).unwrap();
+        }
+        fs::create_dir(&tools).unwrap();
+        // It reads its files from the folder in which it starts, as the real one does. It writes down the names of
+        // the variables that it gets, and the last one that the test has planted would change the program.
+        executable(
+            &tools.join("cargo"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = fetch ]; then echo \"$*\" >\"$HOME/fetched\"; exit; fi\n\
+                 [ \"$1\" = build ] || exit 1\n\
+                 env | cut -d= -f1 | sort >\"$HOME/settings\"\n\
+                 while [ \"$1\" != --target-dir ]; do shift; done\nmkdir -p \"$2/release\"\n\
+                 for name in sandyard sandyard-wall; do\n\
+                 {{ echo \"{BUILT}[$SANDYARD_SOURCE]\"; echo \"${{CARGO_PROFILE_RELEASE_OPT_LEVEL-}}\"; \
+                 cat src/main.rs $(cat \"$HOME/reads\" 2>/dev/null) || exit; }} \
+                 >\"$2/release/$name\"\ndone\n"
+            ),
+        );
+        executable(&tools.join("python3"), "#!/bin/sh\n: >\"$2\"\n");
+        let new = Self {
+            home,
+            first,
+            tools,
+            commits: 0.into(),
+        };
+        new.git(&new.first, &["init", "-q", "-b", "main"]);
+        new.commit(&new.first);
+        new
+    }
+
+    fn git(&self, folder: &Path, words: &[&str]) -> String {
         let mut command = test_git::git_command(folder);
         let names = ["user.name=Test", "user.email=test@example.invalid"];
         command.args(names.iter().flat_map(|name| ["-c", name]));
+        // Each commit has another time, which must not reach the archive.
+        self.commits.set(self.commits.get() + 1);
+        let time = format!("{} +0000", 1_700_000_000 + self.commits.get());
+        command.env("GIT_COMMITTER_DATE", time);
         ok(command.args(words).output().unwrap()).trim().to_owned()
-    };
-    let first = base.join("first");
-    for folder in ["packaging", "src"] {
-        fs::create_dir_all(first.join(folder)).unwrap();
     }
-    for file in ["packaging/archive.sh", "src/nono.rs", "src/conda.rs"] {
-        fs::copy(Path::new(SOURCE).join(file), first.join(file)).unwrap();
+
+    fn commit(&self, folder: &Path) {
+        self.git(folder, &["add", "-A"]);
+        self.git(folder, &["commit", "-q", "--allow-empty", "-m", "change"]);
     }
-    for (file, content) in [
-        ("LICENSE", ""),
-        ("README.md", ""),
-        (".gitignore", "target\n"),
-    ] {
-        fs::write(first.join(file), content).unwrap();
-    }
-    git(&first, &["init", "-q", "-b", "main"]);
-    git(&first, &["add", "."]);
-    git(&first, &["commit", "-q", "-m", "one"]);
-    // These take the place of the compiler and of the list of licences.
-    let tools = base.join("tools");
-    fs::create_dir(&tools).unwrap();
-    executable(
-        &tools.join("cargo"),
-        "#!/bin/sh\nif [ \"$1\" = fetch ]; then echo \"$*\" >\"$HOME/fetched\"; exit; fi\n\
-         [ \"$1\" = build ] || exit 1\nmkdir -p target/dist/release\n\
-         for name in sandyard sandyard-wall; do\n\
-         echo \"GLIBC_2.34 [$SANDYARD_COMMIT]\" >target/dist/release/$name\ndone\n",
-    );
-    executable(&tools.join("python3"), "#!/bin/sh\n: >\"$2\"\n");
-    let command = |source: &Path, out: &Path| {
-        let mut command = home.command("/bin/sh");
-        command.arg(source.join("packaging/archive.sh")).arg(out);
-        command.env("PATH", format!("{}:{SYSTEM_PATH}", tools.display()));
+
+    fn script(&self, folder: &Path) -> Command {
+        let mut command = self.home.command("/bin/sh");
+        command.arg(folder.join("packaging/archive.sh"));
+        command.env("PATH", format!("{}:{SYSTEM_PATH}", self.tools.display()));
         // The archive must not take the word of whoever builds it.
-        command.env("SANDYARD_COMMIT", "planted");
-        // With a time from outside, the script needs Git for nothing but the commit.
+        command.env("SANDYARD_SOURCE", "planted");
         command.env("SOURCE_DATE_EPOCH", "1700000000");
         command
-    };
-    let run = |source: &Path, out: &Path| command(source, out).output().unwrap();
-    let build = |source: &Path, out: &str| {
-        let out = base.join(out);
-        ok(run(source, &out));
-        let archive = out.join(ARCHIVE);
+    }
+
+    fn run(&self, folder: &Path, out: &str) -> Output {
+        let out = self.home.base().join(out);
+        self.script(folder).arg(out).output().unwrap()
+    }
+
+    /// The source that the built program names, and its archive.
+    fn build(&self, folder: &Path, out: &str) -> (String, Vec<u8>) {
+        ok(self.run(folder, out));
+        self.built(out)
+    }
+
+    fn built(&self, out: &str) -> (String, Vec<u8>) {
+        let archive = self.home.base().join(out).join(ARCHIVE);
         let mut tar = Command::new("/usr/bin/tar");
-        let program = ok(tar
-            .arg("-xzOf")
-            .arg(&archive)
-            .arg("sandyard")
-            .output()
-            .unwrap());
-        let commit = program
-            .trim()
-            .strip_prefix("GLIBC_2.34 ")
-            .unwrap()
-            .to_owned();
-        (commit, fs::read(archive).unwrap())
-    };
-    let one = git(&first, &["rev-parse", "HEAD"]);
-    let (commit, archive) = build(&first, "out-1");
-    assert_eq!(commit, format!("[{}]", &one[..12]));
+        tar.arg("-xzOf").arg(&archive).arg("sandyard");
+        let program = ok(tar.output().unwrap());
+        let source = program.lines().next().unwrap().strip_prefix(BUILT).unwrap();
+        (source.to_owned(), fs::read(archive).unwrap())
+    }
+
+    fn digest(&self, folder: &Path) -> String {
+        let digest = ok(self.script(folder).arg("--source").output().unwrap());
+        assert_eq!(digest.len(), 41, "{digest}");
+        digest.trim().to_owned()
+    }
+
+    fn refuses(&self, folder: &Path, out: &str, reason: &str) {
+        let output = self.run(folder, out);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let said = text(&output.stderr);
+        assert!(said.contains(reason), "{said}");
+        let left = self.home.base().join(out);
+        assert!(!left.exists() || names(&left).is_empty(), "{out}");
+    }
+}
+
+/// A commit that changes only tests and pages must not make every check of the installed program start anew.
+#[test]
+fn two_commits_with_the_same_program_files_give_the_same_archive() {
+    let it = Source::new();
+    let digest = it.digest(&it.first);
+    let (source, archive) = it.build(&it.first, "out-1");
+    assert_eq!(source, format!("[{}]", &digest[..12]));
     assert_eq!(
-        fs::read_to_string(home.home().join("fetched")).unwrap(),
+        fs::read_to_string(it.home.home().join("fetched")).unwrap(),
         "fetch --locked --target x86_64-unknown-linux-gnu\n"
     );
+    let one = it.git(&it.first, &["rev-parse", "HEAD"]);
+    fs::write(it.first.join("tests/one.rs"), "two\n").unwrap();
+    fs::write(it.first.join("docs/one.md"), "two\n").unwrap();
+    fs::write(it.first.join("README.md"), "two\n").unwrap();
+    fs::write(it.first.join("tests/new.rs"), "new\n").unwrap();
+    it.commit(&it.first);
+    assert_ne!(it.git(&it.first, &["rev-parse", "HEAD"]), one);
+    assert_eq!(it.digest(&it.first), digest);
+    assert!(it.build(&it.first, "out-2") == (source.clone(), archive.clone()));
+    // Installers up to 0.6 want this name in the archive. The text is always the same, and says where the pages are.
+    let packed = it.home.base().join("out-2").join(ARCHIVE);
+    let mut tar = Command::new("/usr/bin/tar");
+    let readme = ok(tar
+        .arg("-xzOf")
+        .arg(packed)
+        .arg("README.md")
+        .output()
+        .unwrap());
+    assert!(readme.contains("<https://github.com/atlas-shipyard/sandyard/tree/main/docs>\n"));
+
+    // One changed byte in a file of the program, and in the ones that the archive does not hold.
+    let mut seen = vec![digest.clone()];
+    for file in ["src/main.rs", "packaging/install.sh", "tools/orca"] {
+        let good = fs::read(it.first.join(file)).unwrap();
+        let mut bytes = good.clone();
+        *bytes.last_mut().unwrap() = b' ';
+        fs::write(it.first.join(file), bytes).unwrap();
+        it.commit(&it.first);
+        let changed = it.digest(&it.first);
+        assert!(!seen.contains(&changed), "{file}");
+        let (source, other) = it.build(&it.first, "out-other");
+        assert_eq!(source, format!("[{}]", &changed[..12]), "{file}");
+        assert!(other != archive, "{file}");
+        seen.push(changed);
+        fs::write(it.first.join(file), good).unwrap();
+        it.commit(&it.first);
+    }
+    assert!(it.build(&it.first, "out-back") == (source, archive));
+}
+
+/// Otherwise two commits with the same digest could give two programs.
+#[test]
+fn a_file_that_the_list_does_not_name_stops_the_build() {
+    let it = Source::new();
+    let list = it.first.join("packaging/program-files.txt");
+    let good = fs::read_to_string(&list).unwrap();
+    let commit = |text: &str| {
+        fs::write(&list, text).unwrap();
+        it.commit(&it.first);
+    };
+    // The compiler reads a file that Git has and the list has not.
+    fs::write(it.first.join("extra.txt"), "extra\n").unwrap();
+    it.commit(&it.first);
+    let reads = it.home.home().join("reads");
+    fs::write(&reads, "extra.txt").unwrap();
+    let output = it.run(&it.first, "read");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(text(&output.stderr).contains("extra.txt: No such file"));
+    assert!(names(&it.home.base().join("read")).is_empty());
+    // Control: with its name in the list it is there.
+    commit(&format!("{good}extra.txt\n"));
+    it.build(&it.first, "read");
+    fs::remove_file(reads).unwrap();
+    // A file that is packed.
+    commit(&good.replace("LICENSE\n", ""));
+    it.refuses(&it.first, "packed", "LICENSE': No such file");
+    // The script, which decides how the program is built, and the list.
+    commit(&good.replace("src\n", "src/gone\n"));
+    it.refuses(&it.first, "gone", "names src/gone, and ");
+    commit(&format!("{good}src/*.rs\n"));
+    it.refuses(&it.first, "pattern", "Cannot read the names in ");
+    commit(&good);
+    // Nobody could follow a link to the file that was built.
+    symlink("main.rs", it.first.join("src/link.rs")).unwrap();
+    it.commit(&it.first);
+    it.refuses(&it.first, "link", "names a link or a submodule");
+    fs::remove_file(it.first.join("src/link.rs")).unwrap();
+    it.commit(&it.first);
+    it.build(&it.first, "good");
+}
+
+/// The digest does not name them, so the same digest could stand for another program.
+#[test]
+fn no_setting_of_the_caller_or_of_cargo_reaches_the_build() {
+    let it = Source::new();
+    let good = it.build(&it.first, "good");
+    let out = it.home.base().join("planted");
+    let mut command = it.script(&it.first);
+    command.arg(&out).envs([
+        ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0"),
+        ("CARGO_BUILD_RUSTC_WRAPPER", "/planted"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-Cplanted"),
+        ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "/planted"),
+        ("RUSTC", "/planted"),
+        ("RUSTC_WRAPPER", "/planted"),
+        ("RUSTFLAGS", "-Cplanted"),
+        ("RUSTUP_TOOLCHAIN", "planted"),
+        ("CC", "/planted"),
+        ("CFLAGS", "-DPLANTED"),
+        ("LDFLAGS", "-Lplanted"),
+        ("LIBRARY_PATH", "/planted"),
+        ("CPATH", "/planted"),
+        ("PLANTED", "1"),
+        // These may come through: they say how to reach the network, and how many jobs run.
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("CARGO_BUILD_JOBS", "2"),
+    ]);
+    ok(command.output().unwrap());
+    assert!(it.built("planted") == good);
+    // The shell of the stand-in adds PWD, and some shells the last two.
+    let settings = fs::read_to_string(it.home.home().join("settings")).unwrap();
+    let mut names: Vec<_> = settings.lines().collect();
+    names.retain(|name| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name));
+    let expected = [
+        "CARGO_BUILD_JOBS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "HOME",
+        "HTTPS_PROXY",
+        "LC_ALL",
+        "PATH",
+        "SANDYARD_SOURCE",
+        "SOURCE_DATE_EPOCH",
+    ];
+    assert_eq!(names, expected);
+
+    // cargo reads settings in each folder above the one where it starts, and in its own.
+    let base = it.home.base();
+    let own = base.join("own-cargo");
+    for folder in [
+        it.first.join("target/.cargo"),
+        it.first.join(".cargo"),
+        base.join(".cargo"),
+        it.home.home().join(".cargo"),
+        own.clone(),
+    ] {
+        for name in ["config.toml", "config"] {
+            let settings = folder.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(&settings, "[profile.release]\nopt-level = 0\n").unwrap();
+            let mut command = it.script(&it.first);
+            command.arg(base.join("settings"));
+            if folder == own {
+                command.env("CARGO_HOME", &own);
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{settings:?}: {output:?}");
+            let reason = format!("cargo would read {}, ", settings.display());
+            assert!(text(&output.stderr).contains(&reason), "{output:?}");
+            assert!(crate::names(&base.join("settings")).is_empty());
+            fs::remove_file(settings).unwrap();
+        }
+    }
+    assert!(it.build(&it.first, "again") == good);
+}
+
+/// The name of the source must be the same in every checkout to give the same archive.
+#[test]
+fn a_build_names_its_source_and_says_when_it_was_changed() {
+    let it = Source::new();
+    let base = it.home.base();
+    let first = &it.first;
+    let digest = it.digest(first);
+    let (source, archive) = it.build(first, "out-1");
 
     // Another checkout of the same commit: with a tag, and with a file that Git does not know.
     let second = base.join("second");
-    git(&base, &["clone", "-q", first.to_str().unwrap(), "second"]);
-    git(&second, &["tag", "v9"]);
+    it.git(&base, &["clone", "-q", first.to_str().unwrap(), "second"]);
+    it.git(&second, &["tag", "v9"]);
     fs::write(second.join("notes.txt"), "").unwrap();
-    assert!(build(&second, "out-2") == (commit, archive.clone()));
+    fs::write(second.join("src/notes.txt"), "").unwrap();
+    assert!(it.build(&second, "out-2") == (source.clone(), archive.clone()));
 
-    // The public commit has another ID. Only its recorded tree can reproduce this build.
-    let tree = git(&first, &["rev-parse", "HEAD^{tree}"]);
-    let record = format!("Sandyard-source: {} 1700000000 {tree}", &one[..12]);
+    // The public commit has another number. Only its recorded source and tree can reproduce this build.
+    let tree = it.git(first, &["rev-parse", "HEAD^{tree}"]);
+    let record = format!("Sandyard-source: {} {digest} {tree}", "a".repeat(12));
     let rebuild = |out: &str| {
-        command(&first, &base.join(out))
-            .arg("--reproduce")
-            .env("SOURCE_DATE_EPOCH", "1800000000")
-            .output()
-            .unwrap()
+        let mut command = it.script(first);
+        command.arg(base.join(out)).arg("--reproduce");
+        command.output().unwrap()
     };
-    git(
-        &first,
-        &["commit", "--allow-empty", "-qm", "Public", "-m", &record],
-    );
+    let public = |record: &str| {
+        let words = ["commit", "--allow-empty", "-qm", "Public", "-m", record];
+        it.git(first, &words);
+    };
+    public(&record);
     ok(rebuild("rebuilt"));
-    assert!(fs::read(base.join("rebuilt").join(ARCHIVE)).unwrap() == archive);
-    fs::write(first.join("README.md"), "changed").unwrap();
-    let dirty = rebuild("dirty");
-    assert_eq!(dirty.status.code(), Some(1));
-    assert_eq!(
-        text(&dirty.stderr),
-        "Rebuilding a release needs a clean Git checkout.\n"
-    );
-    git(&first, &["commit", "-qam", "Another tree", "-m", &record]);
-    let stale = rebuild("stale");
-    assert_eq!(stale.status.code(), Some(1));
-    assert_eq!(
-        text(&stale.stderr),
-        "Check out the published release commit to reproduce its archive.\n"
-    );
+    assert!(it.built("rebuilt").1 == archive);
+    let stale = "Check out the published release commit to reproduce its archive.\n";
+    let dirty = "Rebuilding a release needs a clean Git checkout.\n";
+    let fails = |out: &str, reason: &str| {
+        let output = rebuild(out);
+        assert_eq!(output.status.code(), Some(1), "{out}");
+        assert_eq!(text(&output.stderr), reason, "{out}");
+    };
+    public(&record.replace(&digest, &"b".repeat(40)));
+    fails("another source", stale);
+    // Also a page, because the record is about the whole tree.
+    fs::write(first.join("docs/one.md"), "changed").unwrap();
+    fails("dirty", dirty);
+    it.git(first, &["commit", "-qam", "Another tree", "-m", &record]);
+    fails("stale", stale);
 
-    // A caller running inside the first checkout must not stamp its commit on the second.
+    // A caller running inside the first checkout must not stamp its source on the second.
+    fs::write(first.join("src/main.rs"), "other\n").unwrap();
+    it.commit(first);
     let inherited = base.join("inherited");
-    ok(command(&second, &inherited)
+    ok(it
+        .script(&second)
+        .arg(&inherited)
         .env("GIT_DIR", first.join(".git"))
-        .env("GIT_WORK_TREE", &first)
+        .env("GIT_WORK_TREE", first)
         .env("GIT_INDEX_FILE", first.join(".git/index"))
         .output()
         .unwrap());
-    assert!(fs::read(inherited.join(ARCHIVE)).unwrap() == archive);
+    assert!(it.built("inherited").1 == archive);
 
-    // A changed file is not in the commit, and the program says so.
-    fs::write(second.join("README.md"), "changed").unwrap();
-    assert_eq!(
-        build(&second, "out-3").0,
-        format!("[{}, changed]", &one[..12])
-    );
-    git(&second, &["commit", "-q", "-a", "-m", "two"]);
-    let two = git(&second, &["rev-parse", "HEAD"]);
-    let (commit, other) = build(&second, "out-4");
-    assert_eq!(commit, format!("[{}]", &two[..12]));
-    assert_ne!(archive, other);
+    // A changed test is no other program. A changed file of the program is not in the commit, and it says so.
+    fs::write(second.join("tests/one.rs"), "changed").unwrap();
+    assert!(it.build(&second, "out-3") == (source.clone(), archive.clone()));
+    for file in ["LICENSE", "tools/orca"] {
+        fs::write(second.join(file), "changed").unwrap();
+        let (says, _) = it.build(&second, "out-4");
+        assert_eq!(says, format!("[{}, changed]", &digest[..12]), "{file}");
+        it.git(&second, &["checkout", "-q", "--", file]);
+    }
+    fs::write(second.join("src/main.rs"), "changed\n").unwrap();
+    it.commit(&second);
+    let (says, other) = it.build(&second, "out-5");
+    assert_eq!(says, format!("[{}]", &it.digest(&second)[..12]));
+    assert!(says != source && other != archive);
 
-    // When Git cannot say what the commit is, or what was changed, there is no archive.
+    // A setting of Git on this computer that changes the files on their way out.
+    let attributes = second.join(".git/info/attributes");
+    fs::write(&attributes, "src/main.rs filter=other\n").unwrap();
+    it.git(&second, &["config", "filter.other.smudge", "tr c C"]);
+    it.refuses(&second, "filter", "are not those of the commit");
+    fs::remove_file(attributes).unwrap();
+
+    // When Git cannot say what the source is, or what was changed, there is no archive.
     let stops = |what: &str| {
-        let out = base.join(what);
-        let output = run(&second, &out);
+        let output = it.run(&second, what);
         assert!(!output.status.success(), "{what}: {output:?}");
-        assert!(!out.join(ARCHIVE).exists(), "{what}");
+        assert!(!base.join(what).join(ARCHIVE).exists(), "{what}");
     };
     let index = second.join(".git/index");
     let good = fs::read(&index).unwrap();
     fs::write(&index, "no index").unwrap();
     stops("index");
     fs::write(&index, good).unwrap();
-    for word in ["rev-parse", "status"] {
+    for word in [
+        "rev-parse",
+        "status",
+        "ls-tree",
+        "cat-file",
+        "archive",
+        "hash-object",
+    ] {
         let script = format!(
             "#!/bin/sh\ncase \" $* \" in *\" {word} \"*) exit 1 ;; esac\nexec /usr/bin/git \"$@\"\n"
         );
-        executable(&tools.join("git"), &script);
+        executable(&it.tools.join("git"), &script);
         stops(word);
     }
-    fs::remove_file(tools.join("git")).unwrap();
-    assert!(build(&second, "out-again") == (commit, other));
+    fs::remove_file(it.tools.join("git")).unwrap();
+    assert!(it.build(&second, "out-again") == (says, other));
 
     // Sources without a repository, below the repository of something else.
     fs::remove_dir_all(second.join(".git")).unwrap();
-    git(&base, &["init", "-q", "-b", "main"]);
-    git(&base, &["commit", "-q", "--allow-empty", "-m", "other"]);
-    assert_eq!(build(&second, "out-5").0, "[]");
-    let out = base.join("no-time");
-    let no_time = command(&second, &out)
-        .env_remove("SOURCE_DATE_EPOCH")
-        .output()
-        .unwrap();
-    assert_eq!(no_time.status.code(), Some(1));
-    assert_eq!(
-        text(&no_time.stderr),
-        "Set SOURCE_DATE_EPOCH when building without a Git checkout.\n"
-    );
-    assert!(!out.join(ARCHIVE).exists());
+    it.git(&base, &["init", "-q", "-b", "main"]);
+    it.git(&base, &["commit", "-q", "--allow-empty", "-m", "other"]);
+    assert_eq!(it.build(&second, "out-6").0, "[]");
 }
 
 #[test]
@@ -2861,6 +3101,36 @@ fn removing_shows_the_work_in_each_yard_and_asks_first() {
 }
 
 #[test]
+fn an_installer_link_without_its_version_can_be_repaired_or_removed() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: installation has a system helper");
+        return;
+    }
+    let home = Home::new();
+    let archive = release(&home, "new");
+    fs::create_dir_all(home.lib()).unwrap();
+    let current = home.lib().join("current");
+    for foreign in ["../v.12345678", "v.1234/567", "v.12345678\n", "other"] {
+        symlink(foreign, &current).unwrap();
+        refused(home.remove(), "holds files that this script did not make");
+        assert_eq!(fs::read_link(&current).unwrap(), Path::new(foreign));
+        fs::remove_file(&current).unwrap();
+    }
+    symlink("v.a1B2c3D4", &current).unwrap();
+    ok(home.install(&archive));
+    assert!(home.link().exists());
+    let version = fs::read_link(&current).unwrap();
+    fs::remove_dir_all(home.lib().join(version)).unwrap();
+    ok(home.remove());
+    assert!(!home.lib().exists());
+    fs::create_dir_all(home.lib()).unwrap();
+    symlink("v.a1B2c3D4", home.lib().join("next")).unwrap();
+    ok(home.remove());
+    assert!(!home.lib().exists());
+}
+
+#[test]
 fn without_yards_removing_asks_nothing() {
     let _guard = without_setup();
     if has_administrator_part() {
@@ -3943,7 +4213,6 @@ fn programs_that_ubuntu_cannot_run_are_not_packed() {
         Command::new("/bin/sh")
             .arg(script("archive.sh"))
             .args([&out, &built])
-            .env("SOURCE_DATE_EPOCH", "1700000000")
             .output()
             .unwrap()
     };
@@ -5273,7 +5542,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
     )
     .unwrap();
     let archive_v1 = pack(&built.base().join("out-v1"), &folder);
-    let archive_v2 = pack_at(&built.base().join("out-v2"), &folder, "1700000100");
+    let archive_v2 = pack_another(&built.base().join("out-v2"), &folder);
     assert_ne!(sha256(&archive_v1), sha256(&archive_v2));
 
     let real_nono = real_nono_binary();
@@ -5668,7 +5937,7 @@ fn a_fresh_user_installs_runs_a_yard_and_removes() {
 ///   cargo test --test install -- --ignored --exact --nocapture \
 ///     arch_empty_home_without_rust_installs_checks_and_runs_a_yard
 #[test]
-#[ignore = "starts real systemd user services on Arch; run when no other host yards are running"]
+#[ignore = "not in ci.yml: tests/release/run.py runs it on Arch, when no other yard runs"]
 fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
     empty_home_without_rust_installs_checks_and_runs_a_yard(
         &["ID=arch", "ID=omarchy"],
@@ -5679,7 +5948,7 @@ fn arch_empty_home_without_rust_installs_checks_and_runs_a_yard() {
 /// The same on Debian 13, where `sandyard setup` does nothing. The installed suite runs it in
 /// place of the Ubuntu test, with the user's systemd session active and no other yard running.
 #[test]
-#[ignore = "starts real systemd user services on Debian; run when no other host yards are running"]
+#[ignore = "not in ci.yml: tests/release/run.py runs it on Debian, when no other yard runs"]
 fn debian_empty_home_without_rust_installs_checks_and_runs_a_yard() {
     empty_home_without_rust_installs_checks_and_runs_a_yard(&["ID=debian"], "Debian");
 }
@@ -5707,10 +5976,9 @@ fn empty_home_without_rust_installs_checks_and_runs_a_yard(ids: &[&str], system:
     )
     .unwrap();
     let archive_v1 = pack(&home.base().join("out-v1"), &built);
-    let archive_v2 = pack_at(
+    let archive_v2 = pack_another(
         &home.base().join("out-v2"),
         &folder_copy(&built, &home.base().join("built2")),
-        "1700000100",
     );
 
     let real_nono = real_nono_binary();
@@ -6042,7 +6310,7 @@ fn pack_arm64_archive_in_test_builds_valid_arm64_layout() {
         fs::write(progs.join(name), &arm_elf).unwrap();
         fs::set_permissions(progs.join(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let archive = pack_arm64_archive_in_test(&home.base().join("out"), &progs, "1700000000");
+    let archive = pack_arm64_archive_in_test(&home.base().join("out"), &progs);
     assert_eq!(
         archive.file_name().unwrap(),
         "sandyard-aarch64-linux.tar.gz"

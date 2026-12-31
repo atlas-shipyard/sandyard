@@ -586,13 +586,27 @@ fn cgroup_of(pid: u32) -> String {
     text.trim().strip_prefix("0::").unwrap().to_owned()
 }
 
+/// Keeps the yard open without forking, so another program using up `pids.max` cannot abort it
+/// with `EAGAIN` (unlike `WAIT`, whose `/bin/sh` forks `/usr/bin/sleep` every 50 ms).
+const WAIT_IN_PLACE: &str = "
+import os, time
+print('ready', flush=True)
+while not os.path.exists('done'):
+    time.sleep(0.05)
+writer = open('done').read().strip()
+assert writer
+while os.path.exists(f'/proc/{writer}'):
+    time.sleep(0.05)";
+
 #[test]
 fn what_exec_starts_counts_in_the_limits_of_the_yard() {
     let Some(owner) = Owner::new() else { return };
     let mut command = owner.sandyard();
     command.args(["run", "--memory", "512M", "--max-processes", "64"]);
     command.args(["--cpus", "1.5", "--time-limit", "120s", "--"]);
-    command.args(["/bin/sh", "-c", WAIT]).stdin(Stdio::null());
+    command
+        .args([PYTHON, "-c", WAIT_IN_PLACE])
+        .stdin(Stdio::null());
     let run = Running::of(&mut command);
     let name = unit(&owner.runs()[0]);
     let yard = property(&name, "ControlGroup");

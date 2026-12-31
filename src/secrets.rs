@@ -414,6 +414,26 @@ pub fn secret_exists_scoped(
     secret_exists(paths, &full)
 }
 
+/// Checks for a private file with a Sandyard header, some data after it and a size the
+/// reader accepts. Only the reader can tell whether an encrypted value decrypts.
+pub(crate) fn secret_has_envelope_scoped(
+    paths: &SandyardPaths,
+    scope: SecretScope,
+    name: &str,
+) -> SandyardResult<bool> {
+    let full = scoped_name(scope, name)?;
+    validate_secret_name(&full)?;
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(false);
+    };
+    let file_path = dir_path.join(&full);
+    let Some(entry) = optional(&dir, &full).map_err(at(&file_path))? else {
+        return Ok(false);
+    };
+    let (head, len) = secret_header_and_size(&entry).map_err(at(&file_path))?;
+    Ok(head.listing_problem(len).is_none())
+}
+
 /// Returns whether a non-empty, valid `0600` secret entry exists for `name` in `scope`.
 pub fn secret_non_empty_scoped(
     paths: &SandyardPaths,
@@ -667,20 +687,10 @@ pub(crate) fn list_scoped_snapshot(
                 continue;
             }
         };
-        // Only the header is read, and the length says whether anything follows it.
-        let head = regular(&entry).and_then(|meta| {
-            let mut file = File::open(pinned(&entry)).map_err(error)?;
-            let head = secret_file_head(&mut file).map_err(error)?;
-            let header = match head {
-                SecretFileHead::Encrypted => Some(HEADER_SYSTEMD_CREDS),
-                SecretFileHead::Plain => Some(HEADER_RAW),
-                SecretFileHead::Other => None,
-            };
-            match header.is_some_and(|header| meta.len() > header.len() as u64) {
-                true => Ok(head),
-                false => Err(refuse(
-                    "the file is empty, cut off or not a key file of Sandyard",
-                )),
+        let head = secret_header_and_size(&entry).and_then(|(head, len)| {
+            match head.listing_problem(len) {
+                Some(reason) => Err(refuse(reason)),
+                None => Ok(head),
             }
         });
         match head.map_err(at(&file_path)) {
@@ -1323,6 +1333,35 @@ enum SecretFileHead {
     Plain,
     /// Neither header.
     Other,
+}
+
+/// Both listings use the size of the same private file whose header they read.
+fn secret_header_and_size(entry: &File) -> SandyardResult<(SecretFileHead, u64)> {
+    let len = regular(entry)?.len();
+    let mut file = File::open(pinned(entry)).map_err(error)?;
+    Ok((secret_file_head(&mut file).map_err(error)?, len))
+}
+
+impl SecretFileHead {
+    /// Only for a plain file can a listing apply the limit on the key itself.
+    fn listing_problem(self, len: u64) -> Option<&'static str> {
+        let missing = "the file is empty, cut off or not a key file of Sandyard";
+        let header_len = match self {
+            Self::Plain => HEADER_RAW,
+            Self::Encrypted => HEADER_SYSTEMD_CREDS,
+            Self::Other => return Some(missing),
+        }
+        .len() as u64;
+        if len <= header_len {
+            Some(missing)
+        } else if len > MAX_ENVELOPE_BYTES
+            || (self == Self::Plain && len - header_len > MAX_SECRET_BYTES as u64)
+        {
+            Some("secret file exceeds size limit")
+        } else {
+            None
+        }
+    }
 }
 
 /// Reads the header of a secret file, and no byte of a plain secret. The plain header is shorter

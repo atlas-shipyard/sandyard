@@ -1067,7 +1067,7 @@ fn lead(server: &AllowedServer, now: &AllowedNow, confirmed: bool) -> String {
 
 /// The line for the yards where the name stays closed after the `allow`. Nothing when there are
 /// none.
-fn stays_closed(now: &AllowedNow) -> String {
+fn stays_closed(now: &AllowedNow, confirmed: bool) -> String {
     if now.stays_closed.is_empty() {
         return String::new();
     }
@@ -1080,7 +1080,7 @@ fn stays_closed(now: &AllowedNow) -> String {
     );
     // A running yard can already reach the server through a preset, a temporary
     // allowance or another worktree's settings, independently of these lists.
-    if (now.open > 0 || now.next_start > 0 || now.own_list > 0)
+    if (now.open > 0 || now.next_start > 0 || now.own_list > 0 || !confirmed)
         && matches!(now.written, Some(Written::GlobalList))
     {
         return format!(
@@ -1088,7 +1088,7 @@ fn stays_closed(now: &AllowedNow) -> String {
              To add it there, run {commands}.\n"
         );
     }
-    if now.own_list > 0 || now.next_start > 0 {
+    if now.own_list > 0 || now.next_start > 0 || !confirmed {
         return format!(
             "For later starts, the saved lists alone do not open it in {names}. To add it there, run {commands}.\n"
         );
@@ -1109,12 +1109,17 @@ const CONDA_CHANNEL_NOTE: &str = "Note: conda.anaconda.org holds every channel s
 /// The answer of `sandyard allow`.
 pub fn allowed_now(server: &AllowedServer, now: &AllowedNow) -> String {
     let mut text = lead(server, now, true);
-    append_allow_details(&mut text, server, now);
+    append_allow_details(&mut text, server, now, true);
     text
 }
 
-fn append_allow_details(text: &mut String, server: &AllowedServer, now: &AllowedNow) {
-    text.push_str(&stays_closed(now));
+fn append_allow_details(
+    text: &mut String,
+    server: &AllowedServer,
+    now: &AllowedNow,
+    confirmed: bool,
+) {
+    text.push_str(&stays_closed(now, confirmed));
     match (&now.yard, now.next_start) {
         (_, 0) => (),
         (Some(yard), _) => {
@@ -1205,7 +1210,7 @@ pub fn allow_not_confirmed(server: &AllowedServer, now: &AllowedNow, which: &str
         text,
         "Whether it is open now could not be confirmed in: {which}."
     );
-    append_allow_details(&mut text, server, now);
+    append_allow_details(&mut text, server, now, false);
     text.pop();
     text
 }
@@ -2051,6 +2056,41 @@ mod tests {
             "Allowed: shop.example:443. It is open now in 1 running yard with --live, and stays \
              on the list for later starts.\nWhether it is open now could not be confirmed in: yard yard-2 (gone)."
         );
+        // When the only running yard did not answer, do not claim it "stays closed" beside
+        // "could not be confirmed".
+        for (written, scope) in [
+            (Written::GlobalList, "the global list alone"),
+            (
+                Written::Project {
+                    now: vec![],
+                    later: vec![],
+                },
+                "the saved lists alone",
+            ),
+        ] {
+            let reply = allow_not_confirmed(
+                &server,
+                &AllowedNow {
+                    written: Some(written),
+                    stays_closed: vec![(yard.clone().unwrap(), "COMMAND".to_owned())],
+                    ..now(&None, 0, 0, 0)
+                },
+                "yard yard-1 (timeout)",
+            );
+            assert!(
+                reply.contains("could not be confirmed in: yard yard-1 (timeout)."),
+                "{reply}"
+            );
+            assert!(
+                reply.contains(&format!("For later starts, {scope} does not open it"))
+                    || reply.contains(&format!("For later starts, {scope} do not open it")),
+                "{reply}"
+            );
+            assert!(
+                reply.contains("COMMAND") && !reply.contains("It stays closed"),
+                "{reply}"
+            );
+        }
 
         let conda = AllowedServer {
             host: crate::conda::CONDA_SERVER.into(),

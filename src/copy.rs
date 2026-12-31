@@ -164,6 +164,7 @@ pub fn create_initial_copy(
             has_git_lfs: found.has_git_lfs,
             neutral_author: found.neutral_author,
             last_run: None,
+            last_landing: None,
         };
         crate::supervisor::check_start()?;
         write_copy_metadata(meta_file, &meta)?;

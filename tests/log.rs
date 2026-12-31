@@ -62,6 +62,7 @@ fn start(run: &str, yard: &str, ms: u64) -> LogEvent {
             port: 443,
         }],
         limits: YardLimits::default(),
+        worktree_id: None,
         shared_cpu_quota_percent: None,
         rules_checksum: "c0ffee".to_owned(),
     }
@@ -716,6 +717,37 @@ fn sandyard_log(folder: &Folder, args: &[&str]) -> (Option<i32>, String, String)
         .unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
     (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn full_output_is_reported_for_the_log_and_its_follow_stream() {
+    let folder = Folder::new();
+    record_event(&mut folder.started("sample"), end(EndReason::CommandExited)).unwrap();
+    for args in [&["--run", "sample"][..], &["--run", "sample", "--follow"]] {
+        let (code, text, err) = sandyard_log(&folder, args);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(!text.is_empty());
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("HOME", folder.dir.path())
+            .env(
+                "XDG_STATE_HOME",
+                folder.paths.logs_dir.parent().unwrap().parent().unwrap(),
+            )
+            .arg("log")
+            .args(args)
+            .stdout(full)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(REFUSAL_EXIT_CODE),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("refused: output-failed"), "{args:?}: {err}");
+    }
 }
 
 #[test]

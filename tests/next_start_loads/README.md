@@ -44,7 +44,11 @@ an unlocked positive control that removing preset locks lets the next start load
   explicit reset/cleaned/tmp outcomes, unlocked positive controls, and the live OMP RED check
   (requiring the planted file's text in a successful read as the sole cause of failure).
 - `pc_suite.py` — Live runner for both `x86_64` and `aarch64` (inside `Arm64Machine`), writing
-  both the verdict JSON and per-architecture normalized observations JSON.
+  both the verdict JSON and per-architecture normalized observations JSON. After the startup
+  marker and settling period, it waits up to five more seconds for outstanding file calls.
+  It records the length and SHA-256 of the complete startup trace before sending Ctrl-C so
+  the judge sees the same bytes even if the agent opens files during shutdown. A read that
+  stays open fails the run.
 - `arm64_run.py` and `arm64_guest.sh` — Runs cross-compiled Arm64 `tests/omp` (`locks` and
   `embedded_addon_restored_on_restart`), `tests/codex`, unmodified `sandyard check`, and
   `pc_suite.py --arch aarch64` (including the live OMP RED check) inside an emulated Ubuntu 24.04

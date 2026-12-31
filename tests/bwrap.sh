@@ -10,6 +10,13 @@ key=kernel.apparmor_restrict_unprivileged_userns
 profiles() { sudo cat /sys/kernel/security/apparmor/profiles; }
 # Save the names and modes of both profiles in the shipped file.
 ubuntu_profiles() { profiles | awk '/^(bwrap|unpriv_bwrap) /' | LC_ALL=C sort; }
+# No name in $loaded fits the pattern. This file also runs alone in a guest, so it cannot use tests/ci/none.sh.
+without() {
+    local found
+    found=$(awk "/$1/" <<<"$loaded")
+    printf '%s\n' "$found"
+    test -z "$found"
+}
 
 test "$(sysctl -n "$key")" = 1
 case "$1" in
@@ -33,14 +40,14 @@ case "$1" in
             sudo apparmor_parser -R "$shipped"
         fi
         loaded="$(profiles)"
-        if grep -E '^(bwrap|unpriv_bwrap|/usr/bin/bwrap) ' <<<"$loaded"; then exit 1; fi
+        without '^(bwrap|unpriv_bwrap|\/usr\/bin\/bwrap) '
         sudo apparmor_parser -r "$rule"
         profiles | grep '^ci-bwrap '
         ;;
     remove)
         sudo apparmor_parser -R "$rule"
         loaded="$(profiles)"
-        if grep -E '^(ci-|sandyard)' <<<"$loaded"; then exit 1; fi
+        without '^(ci-|sandyard)'
         if [[ -s "$before" ]]; then sudo apparmor_parser -r "$shipped"; fi
         ubuntu_profiles | cmp - "$before"
         ;;

@@ -146,7 +146,7 @@ def check_start(home, long):
         memory = {line.split(":")[0]: int(line.split()[1]) << 10 for line in file if line.startswith("Mem")}
     shown = subprocess.run(["/usr/bin/systemctl", "--user", "show", "--all",
                             "--property=Id,Slice,MemoryMax,MemoryLow,ActiveState,Job", "sandyard-*.service"],
-                           capture_output=True, text=True, check=False).stdout
+                           stdout=subprocess.PIPE, text=True, check=True).stdout
     missing = no_room(memory["MemTotal"], memory["MemAvailable"], shown, long)
     if missing:
         stop(missing)

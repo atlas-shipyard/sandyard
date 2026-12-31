@@ -723,48 +723,34 @@ pub fn certificate(files: &std::path::Path, name: &str) -> (PathBuf, PathBuf) {
 /// Binds a free loopback port outside Linux's ephemeral port range (`ip_local_port_range`) so
 /// concurrent `bind(0)` or `connect()` calls in other processes cannot steal the port after the
 /// returned listener is dropped. Also checks `[::1]:port` when IPv6 loopback is available.
+/// Do not give the same number to two tests in this process between probing and publishing.
 pub fn bind_non_ephemeral_loopback_excluding(exclude: &[u16]) -> TcpListener {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
+    use std::collections::BTreeSet;
+    use std::hash::{BuildHasher, RandomState};
     use std::net::{Ipv6Addr, SocketAddrV6};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static STEP: AtomicUsize = AtomicUsize::new(0);
+    static CLAIMED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
     let check_v6 = TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).is_ok();
-    let ephemeral_low = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
-        .unwrap_or(32768);
-    let low: u16 = 10_000;
-    if ephemeral_low > low {
-        let span = usize::from(ephemeral_low - low);
-        let mut h = RandomState::new().build_hasher();
-        h.write_u32(std::process::id());
-        h.write_usize(STEP.fetch_add(1, Ordering::Relaxed));
-        let start = (h.finish() as usize) % span;
-        for offset in 0..span {
-            let port = low + ((start + offset) % span) as u16;
-            if exclude.contains(&port) {
-                continue;
-            }
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port))
-                && (!check_v6
-                    || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0))
-                        .is_ok())
-            {
-                return listener;
-            }
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let mut limits = range.split_whitespace().map(|s| s.parse::<u16>().unwrap());
+    let ephemeral = limits.next().unwrap()..=limits.next().unwrap();
+
+    let low = 10_000;
+    let random = RandomState::new().hash_one(std::process::id());
+    let span = ephemeral.start().saturating_sub(low).max(1);
+    let start = low + (random % u64::from(span)) as u16;
+    let mut claimed = CLAIMED.lock().unwrap();
+    for port in (start..=u16::MAX).chain(low..start) {
+        if ephemeral.contains(&port) || exclude.contains(&port) || claimed.contains(&port) {
+            continue;
         }
-    }
-    let mut held = Vec::new();
-    loop {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let v6_ok = !check_v6
-            || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)).is_ok();
-        if !exclude.contains(&port) && v6_ok {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port))
+            && (!check_v6
+                || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)).is_ok())
+        {
+            claimed.insert(port);
             return listener;
         }
-        held.push(listener);
     }
+    panic!("no free loopback port outside {ephemeral:?}");
 }

@@ -606,6 +606,14 @@ def collect_env(runner_bin: Path) -> dict[str, object]:
     }
 
 
+def leftover_processes() -> str:
+    """What still runs, or why pgrep did not look. It says with 1 that it looked and found nothing."""
+    done = subprocess.run(["pgrep", "-a", "bwrap|sandyard-wall"], capture_output=True, text=True)
+    if done.returncode == 1 and not done.stdout.strip():
+        return ""
+    return done.stdout.strip() or f"pgrep ended with {done.returncode}: {done.stderr.strip()}"
+
+
 def main(argv: list[str] | None = None) -> int:
     if len(sys.argv) != 3:
         sys.stderr.write("usage: guest_suite.py BUNDLE_DIR RESULTS_JSON\n")
@@ -681,12 +689,6 @@ def main(argv: list[str] | None = None) -> int:
         listeners.close()
         planted.close()
         shutil.rmtree(work, ignore_errors=True)
-        leftover = subprocess.run(
-            ["pgrep", "-a", "bwrap|sandyard-wall"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
         results["guest_cleanup"] = {
             "apparmor_restrict_after": read_text_or(
                 "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "absent"
@@ -694,7 +696,7 @@ def main(argv: list[str] | None = None) -> int:
             "sandyard_dir_gone": not Path("/usr/lib/sandyard").exists(),
             "apparmor_file_gone": not Path("/etc/apparmor.d/sandyard").exists(),
             "work_dir_gone": not work.exists(),
-            "leftover_processes": leftover.stdout.strip(),
+            "leftover_processes": leftover_processes(),
         }
 
     out_json.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")

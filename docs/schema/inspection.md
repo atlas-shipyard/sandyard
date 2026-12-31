@@ -1,8 +1,7 @@
 # Reading inspection results
 
-For a valid command line, each invocation below writes one JSON object and a newline,
-except `prune` with `--json` when `HOME` is not set and the folders of Sandyard cannot be found: that refusal goes
-to standard error alone. The first field is `schema_version` (currently 1). Check the
+For a valid command line, each invocation below writes one JSON object and a newline.
+The first field is `schema_version` (currently 1). Check the
 exit status as in text mode. On success `error` is null. On failure it contains a stable
 `code`, a human-readable `message` and a nullable `hint`. Refusals still go to standard
 error. If collection failed, `data` can be null. A preview may return partial information
@@ -31,7 +30,10 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   (`ready`, `no-binding`, `interrupted-update`, `missing-secret`, `not-encrypted`
   or `unfinished-migration`), `host`, `port`, `header`, `methods`, `paths`,
   `projects` and `unassigned`. Empty `methods` means all seven supported ones. A null host
-  means no binding. A missing or empty secret file gives `missing-secret`.
+  means no binding. For a binding, `missing-secret` means the file is absent, lacks a recognized
+  header or data after it, or exceeds the reader's size limit. `ready` describes the binding
+  and these file checks. `data.secret_values_checked` is always false. Even a key listed as
+  `ready` can be incomplete or fail to decrypt.
   An empty project list means no grants. Null `projects` with
   `unassigned` true marks a key without a project. Each project has
   `folder` and `state` (`present`, `gone` or `another-project`).
@@ -43,7 +45,9 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   (`this-computer`, `private-network`, `tailscale` or null), `models`, `certificate_sha256`,
   `certificate_expires_at`, `certificate_expired` and `has_key`. `has_key` says whether a stored key
   for this server is there now. It is false when you saved none, and also when its file is
-  missing (`missing-key`), empty or otherwise unusable (`damaged`). Listing reads no key, so true
+  missing (`missing-key`). A file without a recognized header or data after it, or one exceeding
+  [the size limits for API keys](../keys.md#list-keys-and-bindings), gives `damaged` and
+  `has_key` false. Listing reads no key, so true
   does not promise that the key can be decrypted or that the server takes it. Never contains a key.
   See [model.json](model.json).
 * `log --json` gives `run_id`, `yard`, `preset`, `start`, `end`, `reason`,
@@ -64,7 +68,18 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   exist refuses without naming the yards and points to `sandyard ls`. When `run.end_reason` is `memory-limit-exceeded` and the log
   records a cause, `run.memory_cause` names it. If `blocked_connections_more` is true, the log is not complete, and
   there can be more. `run.input_cut` is there, and true, only when the log says that the command got only a part of
-  its input. The fields are in [result.json](result.json).
+  its input. `last_test` says how the last `sandyard test` of this commit ended, without its command. It is
+  null when that test does not count any more, and left out when none is recorded. `worktree_id`, `shown_by_diff`
+  and `on_your_branch` say what became of these commits, and `last_landing` what the last `land` knew. It is left out
+  when no landing is recorded, and `not-known` when `land` was interrupted after Git had begun to change your branch.
+  After an earlier interruption it still says what it said before. On a disk that keeps no time of birth for folders it
+  is always `not-known`. `result` compares the state of the yard and of your branch before its look and after it. A change
+  that is taken back within the look is not seen. After a change it looks again, at most three times in all, and it does
+  not wait for a command that holds the yard then. If no look ends without a change, or the state cannot be read,
+  `last_landing` is `not-known` too, also when nothing has landed, `last_test` (if one is recorded), `on_your_branch`
+  and `other_yards` are null, and `shown_by_diff` is false. All other facts, also `up_to_date`, are then those of the
+  last look that came to its end. The fields are in
+  [result.json](result.json).
 * `delete --dry-run --json` gives `would_delete`, `yard`, `project`, `copies`,
   `checkpoints`, `sign_ins` and `named_first`. Each copy has `folder`, `gone`,
   `safe`, `look` and `reason`. Each sign-in has `preset` and `state` (`there` or

@@ -1,15 +1,15 @@
 //! Entry point for the `sandyard` binary.
 
-const fn build_commit_mark(commit: Option<&str>) -> [u8; 63] {
+const fn build_source_mark(source: Option<&str>) -> [u8; 63] {
     let mut out = [0u8; 63];
-    let prefix = b"SANDYARD_BUILD_COMMIT:";
+    let prefix = b"SANDYARD_BUILD_SOURCE:";
     let mut i = 0;
     while i < prefix.len() {
         out[i] = prefix[i];
         i += 1;
     }
-    if let Some(c) = commit {
-        let bytes = c.as_bytes();
+    if let Some(s) = source {
+        let bytes = s.as_bytes();
         if bytes.len() == 40 {
             let mut j = 0;
             while j < 40 {
@@ -36,9 +36,9 @@ static ARM64_SWITCH_MARK: [u8; 40] = if sandyard::check::ARM64_SUPPORTED {
     *b"SANDYARD_BUILD_SWITCH:ARM64_SUPPORTED=0\0"
 };
 
-/// Full 40-digit commit marker embedded when `SANDYARD_COMMIT_FULL` is set at build time.
+/// The 40-digit checksum of the source, embedded when `SANDYARD_SOURCE_FULL` is set at build time.
 #[used]
-static BUILD_COMMIT_MARK: [u8; 63] = build_commit_mark(option_env!("SANDYARD_COMMIT_FULL"));
+static BUILD_SOURCE_MARK: [u8; 63] = build_source_mark(option_env!("SANDYARD_SOURCE_FULL"));
 
 fn main() {
     let code = sandyard::cli::parse_and_dispatch();

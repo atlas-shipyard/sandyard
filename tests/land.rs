@@ -14,7 +14,7 @@ use hang_git::{hang_git_asking, hang_git_asking_after};
 use helpers_git::{Disk, ROUGH_TRAPS, TRAPS, TrapProject, git_version, run, text};
 use locks::wait_until_lock_free;
 use sandyard::report::{review_matches, show_and_record};
-use sandyard::types::{CopyMetadata, HandoverSummary, SandyardPaths, YardLayout};
+use sandyard::types::{CopyMetadata, HandoverSummary, LastLanding, SandyardPaths, YardLayout};
 use sandyard::{copy, folders, yards};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Permissions};
@@ -3691,6 +3691,39 @@ fn a_review_counts_for_its_copy_base_and_received_commit() {
     assert_eq!(case.head(), tip);
 }
 
+/// Two worktrees share the folder of the review. The note of the first copy still has its review then, and only
+/// the folder says that it was replaced.
+#[test]
+fn a_review_in_another_worktree_replaces_the_one_here() {
+    let case = Case::new(AGENT_FILE);
+    let (project, note) = (&case.project, case.meta());
+    let add = ["worktree", "add", "-q", "-b", "side", "../tree"];
+    project.must(&project.owner, &add);
+    let tree = project.root.join("tree");
+    let identity = yards::identify_project(&tree).unwrap();
+    let (layout, lock) = yards::acquire_yard(&case.paths, &identity, None, None).unwrap();
+    assert_eq!(layout.review_repo_dir, case.layout.review_repo_dir);
+    copy::create_initial_copy(&identity, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+    put(&layout.copy_dir, "folder/one.txt", "side");
+    project.commit(&layout.copy_dir, "agent");
+    let handover = receive(project, &layout, "1");
+    show_and_record(&layout.copy_meta_file, &handover, &mut vec![]).unwrap();
+    release(lock, &layout);
+
+    assert_eq!(case.meta(), note);
+    case.refused(&[
+        "refused: unreviewed-commit",
+        "Run `sandyard diff` first, because `land` only lands commits that it has shown. A review in \
+         another worktree of this yard can replace the review here.",
+    ]);
+    // Control: there it lands, and here too after another `diff`.
+    let output = case.command(&tree).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(project.head(&tree), project.head(&layout.copy_dir));
+    case.diff();
+    case.lands();
+}
+
 /// The agent goes on after the review: only the reviewed commit lands, by a fast-forward. The owner
 /// goes on: nothing lands, not even over an older base that the agent's work continues.
 #[test]
@@ -3723,7 +3756,7 @@ fn a_running_yard_is_refused() {
     let case = Case::new(AGENT_FILE);
     let lock = yards::try_lock_yard(&case.layout.yard_dir).unwrap();
     case.refused(&[
-        "Another command of Sandyard uses the yard yard-1, such as `sandyard diff`.",
+        "Another command of Sandyard uses the yard yard-1, such as `sandyard diff` or `sandyard test`.",
         "Try again when that command has ended.",
     ]);
     release(lock, &case.layout);
@@ -5328,6 +5361,15 @@ fn working_in(folder: &Path) -> Vec<i32> {
         .collect()
 }
 
+/// The facts of the last landing are there. It went from this commit to what the agent has now.
+fn is_recorded(case: &Case, from: &str) {
+    let Some(LastLanding::Recorded(facts)) = case.meta().last_landing else {
+        panic!("no facts: {:?}", case.meta());
+    };
+    assert_eq!((&*facts.base_commit, facts.head_commit), (from, case.tip()));
+    assert_eq!((facts.shown_by_diff, facts.last_test), (true, None));
+}
+
 /// Kills one `land` when `now` says so, with its Git or without, and checks everything after it.
 /// Returns in which state it was found.
 fn kill_and_go_on(files: usize, with_git: bool, now: impl Fn(&Case, Instant) -> bool) -> String {
@@ -5376,8 +5418,16 @@ fn kill_and_go_on(files: usize, with_git: bool, now: impl Fn(&Case, Instant) -> 
 
     let landed = case.head() == case.tip();
     assert!(landed || case.head() == case.base);
-    let noted = case.meta().base_commit == case.tip();
+    let note = case.meta();
+    let noted = note.base_commit == case.tip();
     assert!(landed || !noted, "a note without a landing");
+    // The facts of a landing are nowhere before it is noted, and nobody makes them up afterwards.
+    let is_open = note.landing_started.is_some() || note.landing_unsure.is_some();
+    assert!(!noted || !is_open, "{note:?}");
+    match noted {
+        true => is_recorded(&case, &case.base),
+        false => assert_eq!(note.last_landing, None),
+    }
     let mut locks = 0;
     for lock in LOCKS {
         let path = case.owner(".git").join(lock);
@@ -5397,6 +5447,16 @@ fn kill_and_go_on(files: usize, with_git: bool, now: impl Fn(&Case, Instant) -> 
             "noted"
         }
         (true, false) => {
+            assert_eq!(note.landing_started, Some(case.tip()));
+            // A start and `delete` need a real yard for that, so `tests/result.rs` asks them.
+            for command in ["diff", "undo"] {
+                let mut other = program(&case.project.root, owner, command);
+                let output = other.output().unwrap();
+                let said = text(&output.stderr);
+                assert_eq!(output.status.code(), Some(1), "{command}: {output:?}");
+                assert!(said.contains("interrupted-landing"), "{command}: {said}");
+                assert_eq!(case.meta(), note, "{command}");
+            }
             assert!(
                 case.lands()
                     .starts_with("Your branch \"main\" already contains the reviewed commit.")
@@ -5444,6 +5504,17 @@ fn kill_and_go_on(files: usize, with_git: bool, now: impl Fn(&Case, Instant) -> 
     for mine in ["folder/two.txt", "own.txt", "own.private"] {
         assert_eq!(case.content(mine), "owner\n", "{mine}");
     }
+    match is_open {
+        true => assert_eq!(case.meta().last_landing, Some(LastLanding::NotKnown(()))),
+        false => is_recorded(&case, &case.base),
+    }
+    // The next landing in one go has facts again. The owner's files can be staged after the way out.
+    case.project.must(owner, &["reset", "-q"]);
+    let from = case.tip();
+    case.agent(|a| put(a, "later.txt", "agent\n"));
+    case.diff();
+    assert!(case.lands().starts_with("Landed 1 commit"));
+    is_recorded(&case, &from);
     format!("{state}{}", if locks > 0 { ", lock files" } else { "" })
 }
 

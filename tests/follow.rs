@@ -49,6 +49,7 @@ fn start_event(run: &str, yard: &str, ms: u64) -> LogEvent {
             port: 443,
         }],
         limits: YardLimits::default(),
+        worktree_id: None,
         shared_cpu_quota_percent: None,
         rules_checksum: "c0ffee".to_owned(),
     }
@@ -1268,4 +1269,123 @@ fn running_yard_follow_waits_for_end_record_when_supervisor_is_killed_with_livin
     assert_eq!(last["reason"], "supervisor-error");
 
     owner.nothing_is_left();
+}
+
+#[test]
+fn log_and_follow_agree_on_invalid_and_valid_worktree_ids() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let state = base.join("state");
+    let logs = state.join("sandyard/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(state.join("sandyard"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
+    let validator = schema_validator();
+
+    let end_line = serde_json::to_string(&end_event(2_000)).unwrap();
+    let write_raw_log = |run_name: &str, wt_json: Option<&str>| {
+        let mut start = serde_json::json!({
+            "event": "start",
+            "time": "2026-12-01T10:00:01.000Z",
+            "run_id": run_name,
+            "yard": "yard-1",
+            "preset": null,
+            "version": "0.7.0",
+            "allowed_servers": [],
+            "limits": YardLimits::default(),
+            "rules_checksum": "0".repeat(64),
+        });
+        if let Some(raw) = wt_json {
+            start["worktree_id"] = serde_json::from_str(raw).unwrap();
+        }
+        let path = logs.join(format!("{run_name}.jsonl"));
+        fs::write(&path, format!("{start}\n{end_line}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    let long_129 = format!("\"{}\"", "a".repeat(129));
+    let short_63 = format!("\"{}\"", "a".repeat(63));
+    let upper_64 = format!("\"{}\"", "A".repeat(64));
+    for (run_name, wt_json) in [
+        ("bad-slash", r#""bad/id""#),
+        ("bad-129", long_129.as_str()),
+        ("bad-63", short_63.as_str()),
+        ("bad-upper", upper_64.as_str()),
+        ("bad-null", "null"),
+    ] {
+        write_raw_log(run_name, Some(wt_json));
+        let log_out = spawn_sandyard_log(&base, &state, &["--run", run_name, "--json"])
+            .wait_with_output()
+            .unwrap();
+        assert!(log_out.status.success(), "{run_name}: {log_out:?}");
+        let summary: Value = serde_json::from_slice(&log_out.stdout).unwrap();
+        let events = summary["data"]["events"].as_array().unwrap();
+        assert!(
+            !events.iter().any(|e| e["event"] == "start"),
+            "{run_name}: log --json accepted bad worktree_id: {summary}"
+        );
+        let problems = summary["data"]["problems"].as_array().unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.as_str().is_some_and(|s| s.contains("Line 1"))),
+            "{run_name}: expected Line 1 problem: {summary}"
+        );
+
+        let follow_out =
+            spawn_sandyard_log(&base, &state, &["--run", run_name, "--follow", "--json"])
+                .wait_with_output()
+                .unwrap();
+        assert!(follow_out.status.success(), "{run_name}: {follow_out:?}");
+        let stdout = String::from_utf8(follow_out.stdout).unwrap();
+        let parsed: Vec<Value> = stdout
+            .lines()
+            .map(|line| assert_valid_json_event(line, &validator))
+            .collect();
+        assert!(
+            !parsed.iter().any(|e| e["event"] == "start"),
+            "{run_name}: log --follow --json emitted invalid start: {stdout}"
+        );
+        assert!(
+            parsed.iter().any(|e| e["event"] == "end"),
+            "{run_name}: expected end event: {stdout}"
+        );
+    }
+
+    // Positive control: a full 64-hex worktree_id and an omitted worktree_id both succeed in
+    // both readers and validate against `log.json`.
+    let good_64 = format!("\"{}\"", "0123456789abcdef".repeat(4));
+    for (run_name, wt_json) in [("good-64", Some(good_64.as_str())), ("good-omitted", None)] {
+        write_raw_log(run_name, wt_json);
+        let log_out = spawn_sandyard_log(&base, &state, &["--run", run_name, "--json"])
+            .wait_with_output()
+            .unwrap();
+        assert!(log_out.status.success(), "{run_name}: {log_out:?}");
+        let summary: Value = serde_json::from_slice(&log_out.stdout).unwrap();
+        assert_eq!(
+            summary["data"]["problems"],
+            serde_json::json!([]),
+            "{summary}"
+        );
+        assert_eq!(summary["data"]["events"][0]["event"], "start", "{summary}");
+
+        let follow_out =
+            spawn_sandyard_log(&base, &state, &["--run", run_name, "--follow", "--json"])
+                .wait_with_output()
+                .unwrap();
+        assert!(follow_out.status.success(), "{run_name}: {follow_out:?}");
+        let stdout = String::from_utf8(follow_out.stdout).unwrap();
+        let parsed: Vec<Value> = stdout
+            .lines()
+            .map(|line| assert_valid_json_event(line, &validator))
+            .collect();
+        assert_eq!(parsed[0]["event"], "start", "{stdout}");
+        assert_eq!(
+            parsed[0].get("worktree_id").is_some(),
+            wt_json.is_some(),
+            "{stdout}"
+        );
+    }
 }

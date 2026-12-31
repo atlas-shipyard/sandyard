@@ -18,9 +18,10 @@ use crate::types::{
 };
 use crate::yards::YardLock;
 
-/// Exit codes for `sandyard task`, one fixed code for each of the seven [`TaskEnd`] words, plus
-/// a dedicated exit code when the report itself could not be delivered to standard output.
+/// Exit codes for `sandyard task` (and shared by `sandyard test`), one fixed code for each ending
+/// word, plus a dedicated exit code when the report itself could not be delivered to standard output.
 pub const EXIT_WITH_COMMITS: i32 = 0;
+pub const EXIT_EXITED_ZERO: i32 = EXIT_WITH_COMMITS;
 pub const EXIT_WITHOUT_COMMITS: i32 = 10;
 pub const EXIT_COMMAND_FAILED: i32 = 11;
 pub const EXIT_NOT_STARTED: i32 = 12;
@@ -28,6 +29,17 @@ pub const EXIT_STOPPED: i32 = 13;
 pub const EXIT_LIMIT: i32 = 14;
 pub const EXIT_NOT_KNOWN: i32 = 15;
 pub const EXIT_REPORT_WRITE_FAILED: i32 = 16;
+
+/// Shared run-end classification used by both `sandyard task` and `sandyard test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEndKind {
+    ExitedZero,
+    CommandFailed,
+    NotStarted,
+    Stopped,
+    Limit,
+    NotKnown,
+}
 
 /// The seven words for how a task ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,70 +358,64 @@ impl VerifiedLogFacts {
     }
 }
 
-/// Exhaustive classification of [`EndReason`] into one of the seven [`TaskEnd`] words.
-/// Intentionally has no wildcard arm so any new [`EndReason`] must be placed explicitly.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn classify_end_reason(
+/// Shared exhaustive classification of [`EndReason`] into [`RunEndKind`], [`LimitKind`], and
+/// [`MemoryCause`]. Intentionally has no wildcard arm so any new [`EndReason`] must be placed
+/// explicitly.
+pub(crate) fn classify_run_end_reason(
     reason: EndReason,
     exit_code: Option<i32>,
     signal: Option<i32>,
     ambiguous_failure: bool,
     memory_cause: Option<MemoryCause>,
-    commits: Option<usize>,
-    files_changed: Option<usize>,
     start_refused_code: Option<&str>,
-) -> (TaskEnd, Option<LimitKind>, Option<MemoryCause>) {
+) -> (RunEndKind, Option<LimitKind>, Option<MemoryCause>) {
     match reason {
         EndReason::CommandExited => match (exit_code, signal, ambiguous_failure) {
             // A signal always takes precedence, even over a contradictory 0 exit code.
-            (_, Some(_), _) => (TaskEnd::CommandFailed, None, None),
+            (_, Some(_), _) => (RunEndKind::CommandFailed, None, None),
             // A public log code above 128 without a matching private stop proves failure
             // (non-zero exit or signal) without proving which one.
-            (_, None, true) => (TaskEnd::CommandFailed, None, None),
-            (Some(0), None, false) => match (commits, files_changed) {
-                (Some(1..), Some(_)) => (TaskEnd::WithCommits, None, None),
-                (Some(0), Some(0)) => (TaskEnd::WithoutCommits, None, None),
-                _ => (TaskEnd::NotKnown, None, None),
-            },
-            (Some(_), None, false) => (TaskEnd::CommandFailed, None, None),
-            (None, None, false) => (TaskEnd::NotKnown, None, None),
+            (_, None, true) => (RunEndKind::CommandFailed, None, None),
+            (Some(0), None, false) => (RunEndKind::ExitedZero, None, None),
+            (Some(_), None, false) => (RunEndKind::CommandFailed, None, None),
+            (None, None, false) => (RunEndKind::NotKnown, None, None),
         },
-        EndReason::StoppedByOwner | EndReason::TerminalClosed => (TaskEnd::Stopped, None, None),
-        EndReason::TimeLimitExceeded => (TaskEnd::Limit, Some(LimitKind::Time), None),
+        EndReason::StoppedByOwner | EndReason::TerminalClosed => (RunEndKind::Stopped, None, None),
+        EndReason::TimeLimitExceeded => (RunEndKind::Limit, Some(LimitKind::Time), None),
         EndReason::MemoryLimitExceeded => (
-            TaskEnd::Limit,
+            RunEndKind::Limit,
             Some(LimitKind::Memory),
             Some(memory_cause.unwrap_or(MemoryCause::Unknown)),
         ),
-        EndReason::DiskReserveLow => (TaskEnd::Limit, Some(LimitKind::Disk), None),
-        EndReason::LogLimitExceeded => (TaskEnd::Limit, Some(LimitKind::Log), None),
-        EndReason::CommandNotStarted => (TaskEnd::NotStarted, None, None),
-        EndReason::StartRefused => classify_start_refusal(start_refused_code),
+        EndReason::DiskReserveLow => (RunEndKind::Limit, Some(LimitKind::Disk), None),
+        EndReason::LogLimitExceeded => (RunEndKind::Limit, Some(LimitKind::Log), None),
+        EndReason::CommandNotStarted => (RunEndKind::NotStarted, None, None),
+        EndReason::StartRefused => classify_start_refusal_kind(start_refused_code),
         EndReason::DiskReserveUnknown
         | EndReason::FilterDied
         | EndReason::WallDied
         | EndReason::NonoDied
         | EndReason::SupervisorError
-        | EndReason::NonoRecordBroken => (TaskEnd::NotKnown, None, None),
+        | EndReason::NonoRecordBroken => (RunEndKind::NotKnown, None, None),
     }
 }
 
-/// Maps a pre-command refusal code (from `RunOutcome::Refused` or a `StartRefused` log record)
-/// into the matching [`TaskEnd`]. A stop or limit during start is reported as `stopped` or `limit`,
+/// Shared mapping of a pre-command refusal code (from `RunOutcome::Refused` or a `StartRefused` log
+/// record) into [`RunEndKind`]. A stop or limit during start is reported as `stopped` or `limit`,
 /// not `not-started`.
-pub(crate) fn classify_start_refusal(
+pub(crate) fn classify_start_refusal_kind(
     code: Option<&str>,
-) -> (TaskEnd, Option<LimitKind>, Option<MemoryCause>) {
+) -> (RunEndKind, Option<LimitKind>, Option<MemoryCause>) {
     match code {
-        Some("stopped") | Some("terminal-closed") => (TaskEnd::Stopped, None, None),
-        Some("time-limit") => (TaskEnd::Limit, Some(LimitKind::Time), None),
+        Some("stopped") | Some("terminal-closed") => (RunEndKind::Stopped, None, None),
+        Some("time-limit") => (RunEndKind::Limit, Some(LimitKind::Time), None),
         Some("memory-limit-exceeded") => (
-            TaskEnd::Limit,
+            RunEndKind::Limit,
             Some(LimitKind::Memory),
             Some(MemoryCause::Unknown),
         ),
-        Some("disk-reserve-low") => (TaskEnd::Limit, Some(LimitKind::Disk), None),
-        _ => (TaskEnd::NotStarted, None, None),
+        Some("disk-reserve-low") => (RunEndKind::Limit, Some(LimitKind::Disk), None),
+        _ => (RunEndKind::NotStarted, None, None),
     }
 }
 
@@ -536,7 +542,7 @@ fn read_verified_stop_signal(
 /// a signal (`128 + sig`) unless the yard's verified stop record for this exact run is present;
 /// without that stop, both `exit_code` and `signal` stay `None` while `ambiguous_failure` keeps
 /// the known failure reason.
-fn resolve_log_command_status(
+pub(crate) fn resolve_log_command_status(
     log_code: Option<i32>,
     stop_signal: StopSignal,
 ) -> (Option<i32>, Option<i32>, bool) {
@@ -608,16 +614,137 @@ pub(crate) fn compare_other_yards(
     })
 }
 
-fn read_verified_log(paths: &SandyardPaths, run: &RunId, yard: &YardId) -> VerifiedLogFacts {
+pub(crate) fn read_verified_log(
+    paths: &SandyardPaths,
+    run: &RunId,
+    yard: &YardId,
+) -> VerifiedLogFacts {
+    read_verified_log_with_events(paths, run, yard).0
+}
+
+pub(crate) fn read_verified_log_with_events(
+    paths: &SandyardPaths,
+    run: &RunId,
+    yard: &YardId,
+) -> (VerifiedLogFacts, Vec<LogEvent>) {
     let path = paths.run_log_path(run);
     match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VerifiedLogFacts::default(),
-        Err(_) => return VerifiedLogFacts::unread(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (VerifiedLogFacts::default(), Vec::new());
+        }
+        Err(_) => return (VerifiedLogFacts::unread(), Vec::new()),
         Ok(_) => {}
     }
     match crate::log::read_run_log(&path) {
-        Ok(log) => VerifiedLogFacts::from_log(run, yard, &log),
-        Err(_) => VerifiedLogFacts::unread(),
+        Ok(log) => {
+            let facts = VerifiedLogFacts::from_log(run, yard, &log);
+            let events = if facts.started_at.is_some() {
+                log.events
+            } else {
+                Vec::new()
+            };
+            (facts, events)
+        }
+        Err(_) => (VerifiedLogFacts::unread(), Vec::new()),
+    }
+}
+
+/// Shared extraction of run-end classification, limit, memory cause, exit code, and signal from a
+/// live or log-recovered [`RunOutcome`]. Used by both `sandyard task` and `sandyard test`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_run_end(
+    outcome: &SandyardResult<RunOutcome>,
+    outcome_from_log: bool,
+    was_asked: bool,
+    has_run: bool,
+    has_start_marker: bool,
+    log: &VerifiedLogFacts,
+    stop_signal: StopSignal,
+) -> (
+    RunEndKind,
+    Option<LimitKind>,
+    Option<MemoryCause>,
+    Option<i32>,
+    Option<i32>,
+) {
+    // The last log or audit checks can change the reason after a command exited.
+    // A failed start, on the other hand, can carry the starter's own code.
+    let can_have_command_status = |reason| {
+        matches!(
+            reason,
+            EndReason::CommandExited
+                | EndReason::LogLimitExceeded
+                | EndReason::SupervisorError
+                | EndReason::NonoRecordBroken
+        )
+    };
+    match outcome {
+        Ok(RunOutcome::Finished(finished)) => {
+            let (code, sig, ambiguous_failure) = if let Some(sig) = finished.signal {
+                (None, Some(sig), false)
+            } else if can_have_command_status(finished.reason) {
+                if outcome_from_log || finished.exit_code.is_none() {
+                    resolve_log_command_status(finished.exit_code.or(log.exit_code), stop_signal)
+                } else {
+                    (finished.exit_code, None, false)
+                }
+            } else {
+                (None, None, false)
+            };
+            let cause = finished.memory_cause.or(log.memory_cause);
+            let start_code = log.start_refused_code.as_deref().or_else(|| {
+                if finished.reason == EndReason::StartRefused {
+                    match &finished.nono_audit {
+                        NonoAuditStatus::Unavailable { detail } => Some(detail.as_str()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let (kind, limit, cause) = classify_run_end_reason(
+                finished.reason,
+                code,
+                sig,
+                ambiguous_failure,
+                cause,
+                start_code,
+            );
+            (kind, limit, cause, code, sig)
+        }
+        Ok(RunOutcome::Refused(refusal)) => {
+            let (kind, limit, cause) = classify_start_refusal_kind(Some(&refusal.code));
+            (kind, limit, cause, None, None)
+        }
+        Err(_) => {
+            if !has_run {
+                let kind = if was_asked {
+                    RunEndKind::Stopped
+                } else {
+                    RunEndKind::NotStarted
+                };
+                (kind, None, None, None, None)
+            } else if let Some(reason) = log.end_reason {
+                let (code, sig, ambiguous_failure) = if can_have_command_status(reason) {
+                    resolve_log_command_status(log.exit_code, stop_signal)
+                } else {
+                    (None, None, false)
+                };
+                let (kind, limit, cause) = classify_run_end_reason(
+                    reason,
+                    code,
+                    sig,
+                    ambiguous_failure,
+                    log.memory_cause,
+                    log.start_refused_code.as_deref(),
+                );
+                (kind, limit, cause, code, sig)
+            } else if was_asked && log.started_at.is_none() && !has_start_marker {
+                (RunEndKind::Stopped, None, None, None, None)
+            } else {
+                (RunEndKind::NotKnown, None, None, None, None)
+            }
+        }
     }
 }
 
@@ -647,88 +774,26 @@ pub(crate) fn assemble_report(
         (None, None, None, None)
     };
 
-    // The last log or audit checks can change the reason after a command exited.
-    // A failed start, on the other hand, can carry the starter's own code.
-    let can_have_command_status = |reason| {
-        matches!(
-            reason,
-            EndReason::CommandExited
-                | EndReason::LogLimitExceeded
-                | EndReason::SupervisorError
-                | EndReason::NonoRecordBroken
-        )
-    };
-    let (end, limit, memory_cause, exit_code, signal) = match outcome {
-        Ok(RunOutcome::Finished(finished)) => {
-            let (code, sig, ambiguous_failure) = if let Some(sig) = finished.signal {
-                (None, Some(sig), false)
-            } else if can_have_command_status(finished.reason) {
-                if outcome_from_log || finished.exit_code.is_none() {
-                    resolve_log_command_status(finished.exit_code.or(log.exit_code), stop_signal)
-                } else {
-                    (finished.exit_code, None, false)
-                }
-            } else {
-                (None, None, false)
-            };
-            let cause = finished.memory_cause.or(log.memory_cause);
-            let start_code = log.start_refused_code.as_deref().or_else(|| {
-                if finished.reason == EndReason::StartRefused {
-                    match &finished.nono_audit {
-                        NonoAuditStatus::Unavailable { detail } => Some(detail.as_str()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            let (end, limit, cause) = classify_end_reason(
-                finished.reason,
-                code,
-                sig,
-                ambiguous_failure,
-                cause,
-                commits,
-                files_changed,
-                start_code,
-            );
-            (end, limit, cause, code, sig)
-        }
-        Ok(RunOutcome::Refused(refusal)) => {
-            let (end, limit, cause) = classify_start_refusal(Some(&refusal.code));
-            (end, limit, cause, None, None)
-        }
-        Err(_) => {
-            if run.is_none() {
-                let end = if was_asked {
-                    TaskEnd::Stopped
-                } else {
-                    TaskEnd::NotStarted
-                };
-                (end, None, None, None, None)
-            } else if let Some(reason) = log.end_reason {
-                let (code, sig, ambiguous_failure) = if can_have_command_status(reason) {
-                    resolve_log_command_status(log.exit_code, stop_signal)
-                } else {
-                    (None, None, false)
-                };
-                let (end, limit, cause) = classify_end_reason(
-                    reason,
-                    code,
-                    sig,
-                    ambiguous_failure,
-                    log.memory_cause,
-                    commits,
-                    files_changed,
-                    log.start_refused_code.as_deref(),
-                );
-                (end, limit, cause, code, sig)
-            } else if was_asked && log.started_at.is_none() && start_commit.is_none() {
-                (TaskEnd::Stopped, None, None, None, None)
-            } else {
-                (TaskEnd::NotKnown, None, None, None, None)
-            }
-        }
+    let (kind, limit, memory_cause, exit_code, signal) = extract_run_end(
+        outcome,
+        outcome_from_log,
+        was_asked,
+        run.is_some(),
+        start_commit.is_some(),
+        log,
+        stop_signal,
+    );
+    let end = match kind {
+        RunEndKind::ExitedZero => match (commits, files_changed) {
+            (Some(1..), Some(_)) => TaskEnd::WithCommits,
+            (Some(0), Some(0)) => TaskEnd::WithoutCommits,
+            _ => TaskEnd::NotKnown,
+        },
+        RunEndKind::CommandFailed => TaskEnd::CommandFailed,
+        RunEndKind::NotStarted => TaskEnd::NotStarted,
+        RunEndKind::Stopped => TaskEnd::Stopped,
+        RunEndKind::Limit => TaskEnd::Limit,
+        RunEndKind::NotKnown => TaskEnd::NotKnown,
     };
 
     let duration_ms = match (log.started_at, log.ended_at) {
@@ -1375,6 +1440,7 @@ mod tests {
                 version: "0.0.0".into(),
                 allowed_servers: vec![],
                 limits: YardLimits::default(),
+                worktree_id: None,
                 shared_cpu_quota_percent: None,
                 rules_checksum: "0".repeat(64),
             };

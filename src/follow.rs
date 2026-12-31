@@ -183,7 +183,7 @@ fn read_start(path: &Path, limit: u64) -> SandyardResult<Vec<u8>> {
     Ok(bytes)
 }
 
-fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, usize)> {
+pub(crate) fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, usize)> {
     let none =
         || no_log("There is no log of this yard yet.").with_hint("Its first run writes one.");
     if !paths.logs_dir.exists() {
@@ -203,6 +203,7 @@ fn newest_log(paths: &SandyardPaths, yard: &YardId) -> SandyardResult<(PathBuf, 
         let first = read_start(&path, 1 << 20).unwrap_or_default();
         let end = first.iter().position(|b| *b == b'\n').unwrap_or(0);
         match believed(&first[..end]) {
+            Some(_) if crate::log::is_of_a_test(&first[..end]) => (),
             Some(LogEvent::Start {
                 time,
                 run_id,
@@ -694,17 +695,11 @@ fn write_text<W: Write>(out: &mut PipeAware<'_, W>, text: &str) -> SandyardResul
     if text.is_empty() {
         return Ok(());
     }
-    match out.write_all(text.as_bytes()) {
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        other => other.map_err(failed("show the log")),
-    }
+    crate::printed::output(out.write_all(text.as_bytes()), "the log")
 }
 
 fn flush_out<W: Write>(out: &mut PipeAware<'_, W>) -> SandyardResult<()> {
-    match out.flush() {
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        other => other.map_err(failed("show the log")),
-    }
+    crate::printed::output(out.flush(), "the log")
 }
 
 /// Notice emitted by `log --follow` itself rather than read from a supervisor log event.
@@ -1233,6 +1228,7 @@ mod tests {
                 port: 443,
             }],
             limits: YardLimits::default(),
+            worktree_id: None,
             shared_cpu_quota_percent: None,
             rules_checksum: "c0ffee".to_owned(),
         }

@@ -71,6 +71,14 @@ class Case(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(dir=os.path.join(run.REPO, "target"), prefix="test-run-")
         self.addCleanup(folder.cleanup)
         self.top = os.path.realpath(folder.name)
+        real = subprocess.run
+
+        def answer(words, **more):
+            """No test here asks the real systemd. This one says that no service is there."""
+            return subprocess.CompletedProcess(words, 0, "", "") if words[0] == "/usr/bin/systemctl" else real(words, **more)
+        patch = mock.patch.object(subprocess, "run", answer)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def path(self, *names):
         return os.path.join(self.top, *names)
@@ -575,6 +583,19 @@ class TheCommands(Case):
 
 
 class TheParts(Case):
+    def test_without_an_answer_of_systemd_nobody_says_that_nothing_runs(self):
+        real, home = subprocess.run, home_.Home.__new__(home_.Home)
+        home.logs = lambda: ["one"]
+        for command, ends in [("echo sandyard-one.service loaded", ["sandyard-one.service"]), ("true", []), ("false", None)]:
+            def answer(words, **more):
+                return real(["/bin/sh", "-c", command], **more)
+            with mock.patch.object(home_.subprocess, "run", answer):
+                if ends is None:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        home.services()
+                else:
+                    self.assertEqual(home.services(), ends)
+
     def test_a_full_disk_ends_the_evidence_with_its_last_whole_line(self):
         one = watch.Watch.__new__(watch.Watch)
         one.events, one.full = [], None
@@ -676,31 +697,35 @@ class TheParts(Case):
             self.assertEqual(how == "closed" and "mem" in opened, False)
 
     def test_the_open_copy_has_nothing_to_write_into(self):
-        go, seen_files = self.path("go"), []
-        ours = socket.socket()
+        seen_files = []
+        ours, observer = socket.socketpair()
         self.addCleanup(ours.close)
+        self.addCleanup(observer.close)
+        observer.settimeout(attempts.TIME)
 
         def wait():
-            while not os.path.exists(go):
-                time.sleep(0.01)
+            # Only this socket may remain open. Announce readiness on it after
+            # closing the other files, and stay alive until the inspection ends.
+            ours.sendall(b"?")
+            assert ours.recv(1) == b"!"
 
-        def look():
-            me = os.getpid()
-            while not seen_files:
-                for pid in filter(str.isdigit, os.listdir("/proc")):
-                    try:
-                        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as file:
-                            if int(file.read().rsplit(")", 1)[1].split()[1]) != me:
-                                continue
-                        time.sleep(0.2)
-                        seen_files.append([os.readlink(f"/proc/{pid}/fd/{n}")[:7] for n in os.listdir(f"/proc/{pid}/fd")])
-                    except OSError:
-                        continue
-            write(self.top, {"go": ""})
-        looking = threading.Thread(target=look)
-        looking.start()
-        self.assertEqual(attempts.openly(wait, [ours.fileno()]), 0)
-        looking.join()
+        fork = attempts.fork
+
+        def fork_and_look():
+            pid = fork()
+            if pid:
+                try:
+                    if observer.recv(1) == b"?":
+                        folder = f"/proc/{pid}/fd"
+                        seen_files.append([os.readlink(f"{folder}/{n}")[:7] for n in os.listdir(folder)])
+                except OSError as error:
+                    seen_files.append(error)  # Let openly reap the child before failing.
+                finally:
+                    observer.sendall(b"!")
+            return pid
+
+        with mock.patch.object(attempts, "fork", fork_and_look):
+            self.assertEqual(attempts.openly(wait, [ours.fileno()]), 0)
         self.assertEqual(seen_files, [["socket:"]])
 
     def test_the_exit_code_of_the_open_copy_names_the_error(self):

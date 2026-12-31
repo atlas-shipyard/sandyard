@@ -811,14 +811,20 @@ class Files(unittest.TestCase):
         self.commit = commit("one\n", "--allow-empty")
         self.tree = subprocess.check_output([*git, "rev-parse", "HEAD^{tree}"], cwd=self.top, env=env, text=True).strip()
         self.archive = self.pack("good.tar.gz", 1_700_000_000, b"one\n")
-        self.old_archive = self.pack("old.tar.gz", 1_700_000_000, b"before\n")
+        self.old_archive = self.pack("old.tar.gz", 1_700_000_000, b"before\n", self.program(self.old_commit))
+        (self.top / "target").mkdir()
         root = mock.patch.object(measure, "ROOT", self.top)
         root.start()
         self.addCleanup(root.stop)
 
+    @staticmethod
+    def program(commit: str) -> bytes:
+        return b"sandyard (%s)" % commit[:12].encode()
+
     def pack(self, name: str, when: int, readme: bytes,
-             sandyard: bytes = b"program", wall: bytes = b"wall") -> Path:
+             sandyard: bytes | None = None, wall: bytes = b"wall") -> Path:
         path = self.top / name
+        sandyard = self.program(self.commit) if sandyard is None else sandyard
         with tarfile.open(path, "w:gz") as tar:
             for member, data in (("README.md", readme), ("sandyard", sandyard), ("sandyard-wall", wall)):
                 info = tarfile.TarInfo(member)
@@ -863,7 +869,7 @@ class Files(unittest.TestCase):
 
 class CommandLine(Files):
     def test_pass_failure_and_no_result_have_their_own_exit_codes(self) -> None:
-        out = self.top / "result.json"
+        out = self.top / "target/result.json"
         code, said = self.judge("--out", str(out))
         self.assertEqual(code, 0, said)
         self.assertIn(self.commit, said)
@@ -891,6 +897,61 @@ class CommandLine(Files):
             self.assertEqual(code, 3, said)
             self.assertIn("was not built from commit", said)
 
+    def test_an_archive_from_changed_files_with_the_number_of_the_commit(self) -> None:
+        """Up to 0.6.0 the program named its commit, with the same word behind it."""
+        same = self.commit[:12].encode()
+        code, said = self.judge(archive=self.pack("clean.tar.gz", 1_700_000_000, b"one\n", b"sandyard (%s)" % same))
+        self.assertEqual(code, 0, said)
+        for label in (b"%s, changed" % same, b"0123456789ab, changed", b"0123456789ab", b"commit unknown"):
+            code, said = self.judge(archive=self.pack("changed.tar.gz", 1_700_000_000, b"one\n", b"sandyard (%s)" % label))
+            self.assertEqual(code, 3, said)
+            self.assertIn(f"the archive was not built from commit {self.commit}", said)
+
+    def test_a_git_setting_of_the_caller_leads_to_no_other_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            other = Path(folder) / "other"
+            shutil.copytree(self.top, other, ignore=lambda _folder, names: {*names} - {"README.md", "tests", "release", "measure.py"})
+            (self.top / "README.md").write_text("changed\n")
+            with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent", "GIT_WORK_TREE": str(other)}):
+                self.assertEqual(measure.clean_tree(), "")
+                self.assertIn(b"README.md", measure.git("diff", "--name-only"))
+
+    def test_no_result_lies_beside_the_files_of_the_commit(self) -> None:
+        with (contextlib.redirect_stderr(io.StringIO()) as said, mock.patch.object(measure, "watch", return_value=0),
+              self.assertRaises(SystemExit) as end):
+            measure.main(["watch", "--machine", "x", "--out", str(self.top / "watch.json")])
+        self.assertEqual(end.exception.code, 2)
+        self.assertIn("Put it under target/", said.getvalue())
+
+    def test_the_folder_of_a_result_is_made(self) -> None:
+        out = self.top / "target/not/there/result.json"
+        self.assertEqual(self.judge("--out", str(out))[0], 0)
+        self.assertTrue(out.exists())
+        out = self.top / "target/nor/there/watch.json"
+        with mock.patch.object(measure, "watch", side_effect=lambda _machine, out, _seconds: out.write_text("") or 0):
+            self.assertEqual(measure.main(["watch", "--machine", "x", "--out", str(out)]), 0)
+
+    def test_measuring_stops_before_the_build_with_an_archive_from_changed_files(self) -> None:
+        changed = self.pack("changed.tar.gz", 1_700_000_000, b"one\n", b"sandyard (%s, changed)" % self.commit[:12].encode())
+        run = mock.Mock()
+        run.run.return_value = subprocess.CompletedProcess([], 1, "the build began")
+        for archive, words in ((self.archive, "the build began"), (changed, "was not built from commit")):
+            with self.assertRaisesRegex(SystemExit, words):
+                measure.Bench(run, "debian", {"new": (self.commit, archive)})
+        run.run.assert_called_once()
+
+    def test_measuring_stops_when_the_files_become_others_during_the_build(self) -> None:
+        run, trees = mock.Mock(), ["c" * 40, "d" * 40]
+        run.detect_system.return_value = ("Ubuntu", "ubuntu", "24.04", "6.8", "x86_64")
+        with (mock.patch.object(measure, "load_run", return_value=run), mock.patch.object(measure, "Bench") as bench,
+              mock.patch.object(measure, "git", side_effect=lambda *words: b"c" * 40), mock.patch.object(measure, "clean_tree", side_effect=trees),
+              mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said):
+            code = measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--this-computer-may-be-changed"])
+        self.assertEqual((code, bench.call_count), (2, 1))
+        self.assertIn("became others", said.getvalue())
+        run.start_user_session.assert_not_called()
+
     def test_a_judge_that_was_changed_after_the_candidate(self) -> None:
         changed = self.top / "changed.py"
         changed.write_text(SCRIPT.read_text().replace("OURS = {", 'OURS = {\n    "system.slice/cron.service": "it saves a series",'))
@@ -912,7 +973,7 @@ class CommandLine(Files):
                     one["series"][0]["samples"] = rows
                 return records
             return change
-        out = self.top / "result.json"
+        out = self.top / "target/result.json"
         for system in measure.SYSTEMS:
             out.unlink(missing_ok=True)
             # Exactly at the limits, so with any version before it a growth could be too much.
@@ -982,7 +1043,7 @@ class CommandLine(Files):
         for archive, error in ((self.top / "missing.tar.gz", FileNotFoundError), (broken, (EOFError, tarfile.ReadError))):
             said = io.StringIO()
             with (mock.patch.object(measure, "load_run", return_value=run),
-                  mock.patch.object(measure, "git", side_effect=lambda *words: b"" if words[0] == "status" else b"c" * 40),
+                  mock.patch.object(measure, "git", return_value=b"c" * 40), mock.patch.object(measure, "clean_tree", return_value="c" * 40),
                   mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
                   contextlib.redirect_stdout(said), self.assertRaises(error)):
                 measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--old-commit",
@@ -994,7 +1055,7 @@ class CommandLine(Files):
     def test_a_version_that_is_compared_with_itself_is_no_result(self) -> None:
         code, said = self.judge(both=True)
         self.assertEqual(code, 0, said)
-        other = self.pack("other.tar.gz", 1_700_000_000, b"one\n\n")
+        other = self.pack("other.tar.gz", 1_700_000_000, b"one\n\n", self.program(self.same_tree))
         for old, same in (((self.commit, self.archive), "archive"), ((self.commit, self.archive), "tree"),
                           ((self.old_commit, self.archive), "archive"), ((self.same_tree, other), "tree")):
             code, said = self.judge(both=True, old=old)
@@ -1023,6 +1084,67 @@ class CommandLine(Files):
         for bad in ("memory:6", "start:0", "start", "other:1", "start:1x"):
             with self.assertRaises(measure.argparse.ArgumentTypeError):
                 measure.part(bad)
+
+
+class LaterCommit(Files):
+    """Since 0.7.0 a build is named by what it is built from, so a measurement can count for a later commit too."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.first = self.commit_with({
+            "packaging/program-files.txt": "src/a.rs\npackaging/program-files.txt\n", "src/a.rs": "a\n", "docs/a.md": "a\n",
+            "tests/start_time.rs": "//\n", "tests/memory.rs": "//\n", "tests/other.rs": "//\n"})
+        self.tree = measure.git("rev-parse", f"{self.first}^{{tree}}").decode().strip()
+        self.name = measure.build_name(self.first)
+        self.archive = self.pack("named.tar.gz", 1, b"one\n", b"sandyard (source %s)" % self.name[:12].encode())
+        self.commit = self.first
+
+    def commit_with(self, files: dict[str, str]) -> str:
+        git = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=Test",
+               "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "--git-dir=.git"]
+        for name, text in files.items():
+            (self.top / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.top / name).write_text(text)
+        for words in (["add", *files], ["commit", "-q", "-m", "later"]):
+            subprocess.run([*git, *words], cwd=self.top, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}, check=True)
+        return measure.git("rev-parse", "HEAD").decode().strip()
+
+    def judge(self, *words: str, **how) -> tuple[int, str]:
+        real = measure.archive_identity
+        # The records of a good measurement name the build, and not the commit.
+        with mock.patch.object(measure, "archive_identity", lambda archive: real(archive) | {"commit": self.name}):
+            return super().judge(*words, **how)
+
+    def test_a_measurement_counts_until_the_program_or_what_measures_is_another_one(self) -> None:
+        self.assertRegex(self.name, r"\A[0-9a-f]{40}\Z")
+        self.assertNotEqual(self.name, self.first)
+        code, said = self.judge()
+        self.assertEqual(code, 0, said)
+        # The README.md of the repository is a page. The one in the archive says always the same.
+        self.commit = self.commit_with({"README.md": "two\n", "docs/a.md": "b\n", "tests/other.rs": "// b\n"})
+        code, said = self.judge()
+        self.assertEqual(code, 0, said)
+        self.assertIn(f"The new version: built from {self.name}", said)
+        for name in ("tests/start_time.rs", "tests/memory.rs"):
+            self.commit = self.commit_with({name: "// b\n"})
+            code, said = self.judge()
+            self.assertEqual(code, 3, said)
+            self.assertIn("the measuring programs come from other files than the candidate's", said)
+            self.commit = self.commit_with({name: "//\n"})
+            self.assertEqual(self.judge()[0], 0)
+        self.commit = self.commit_with({"src/a.rs": "two\n"})
+        code, said = self.judge()
+        self.assertEqual(code, 3, said)
+        self.assertIn(f"the archive was not built from commit {self.commit}", said)
+
+    def test_an_archive_whose_program_names_another_source(self) -> None:
+        for sandyard in (b"sandyard (source 0123456789ab)", b"sandyard (source unknown)",
+                         b"sandyard (source %s)" % self.first[:12].encode(),
+                         # What archive.sh writes for a build from files that somebody has changed.
+                         b"sandyard (source %s, changed)" % self.name[:12].encode()):
+            code, said = self.judge(archive=self.pack("other.tar.gz", 1, b"one\n", sandyard))
+            self.assertEqual(code, 3, said)
+            self.assertIn("was not built from commit", said)
 
 
 NAN, INFINITY = float("nan"), float("inf")
@@ -1103,7 +1225,7 @@ class Damaged(Files):
         run.detect_system.return_value = ("Ubuntu", "ubuntu", "24.04", "6.8", "x86_64")
         said = io.StringIO()
         with (mock.patch.object(measure, "load_run", return_value=run), mock.patch.object(measure, "Bench", Bench),
-              mock.patch.object(measure, "git", side_effect=lambda *words: b"" if words[0] == "status" else b"c" * 40),
+              mock.patch.object(measure, "git", return_value=b"c" * 40), mock.patch.object(measure, "clean_tree", return_value="c" * 40),
               mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
               mock.patch.object(measure.time, "time_ns", side_effect=lambda: clock[0]),
               mock.patch.object(measure.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + int(s * SECOND))),
@@ -1275,11 +1397,11 @@ class Damaged(Files):
             return [one for one in lines if one["run"] == "run-2" or one["number"] < 10]
         why = "the time of the machine was over"
         self.no_result(change=another, lines=cut, says="run-1: its end is missing, and memory:5 with it")
-        code, said = self.judge("--cut-off", f"run-1={why}", "--out", str(self.top / "cut.json"), change=another, lines=cut)
+        code, said = self.judge("--cut-off", f"run-1={why}", "--out", str(self.top / "target/cut.json"), change=another, lines=cut)
         self.assertEqual(code, 4, said)
         for kind in measure.SAMPLES:
             self.assertIn(f"\n{kind}: PASSED, BUT A RUN WAS CUT OFF AND A PERSON MUST LOOK AT THE REASON\n", said)
-        self.assertEqual({one["verdict"] for one in json.loads((self.top / "cut.json").read_text())["results"].values()},
+        self.assertEqual({one["verdict"] for one in json.loads((self.top / "target/cut.json").read_text())["results"].values()},
                          {"passed, but a run was cut off and a person must look at the reason"})
         self.assertEqual(said.count(f"run-1 WAS CUT OFF, as the one who judges says: {why}. Not measured in it: memory:5"), 2, said)
         self.assertIn("no watch shows how long its machine lived", said)
@@ -1360,7 +1482,7 @@ class Damaged(Files):
 
     def test_judge_knows_both_processors_and_refuses_numbers_of_the_other(self) -> None:
         def fake_elf(machine: int) -> bytes:
-            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44
+            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44 + self.program(self.commit)
 
         arm_archive = self.pack("arm.tar.gz", 1_700_000_000, b"one\n", fake_elf(183), fake_elf(183))
         x86_archive = self.pack("x86.tar.gz", 1_700_000_000, b"one\n", fake_elf(62), fake_elf(62))
@@ -1519,7 +1641,7 @@ class Printed(unittest.TestCase):
         run.detect_system.return_value = ("Debian", "debian", "13", "6.1", "x86_64")
         run.has_active_graphical_session.return_value = False
         with (mock.patch.object(measure, "load_run", return_value=run), mock.patch.object(measure, "Bench") as bench,
-              mock.patch.object(measure, "git", side_effect=lambda *words: b"" if words[0] == "status" else b"c" * 40),
+              mock.patch.object(measure, "git", return_value=b"c" * 40), mock.patch.object(measure, "clean_tree", return_value="c" * 40),
               mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
               mock.patch.object(measure.time, "sleep"), contextlib.redirect_stdout(said)):
             bench.return_value.series = series

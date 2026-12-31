@@ -394,7 +394,23 @@ fn memory_causes_reach_launcher_attach_log_and_result() {
         return;
     };
 
-    // Give the 6G retry example room even where the usual shared limit is smaller.
+    // The configured shared limit leaves room for 6 GiB, but a small machine
+    // still cannot offer more than its physical memory.
+    let memory = fs::read_to_string("/proc/meminfo").unwrap();
+    let total_kib: u64 = memory
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .unwrap()
+        .trim()
+        .strip_suffix(" kB")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let advice = if total_kib >= 6 * 1024 * 1024 {
+        "If this yard alone needs more, give it a higher limit, for example with --memory 6G."
+    } else {
+        "If this yard alone needs more, give it a higher limit with --memory."
+    };
     owner.rules("[shared]\nmemory = \"7GiB\"\n");
     // 1. Control: ordinary exit has NO `memory_cause` anywhere.
     let (code, _, err) = end(&mut owner.run(&["--yard", "yard-ctrl", "--", "/usr/bin/true"]));
@@ -421,12 +437,7 @@ fn memory_causes_reach_launcher_attach_log_and_result() {
         err.contains("The yard was ended because memory ran out.\n"),
         "{err}"
     );
-    assert!(
-        err.contains(
-            "If this yard alone needs more, give it a higher limit, for example with --memory 6G."
-        ),
-        "{err}"
-    );
+    assert!(err.contains(advice), "{err}");
     assert_eq!(slice_oom_count(), before_slice_oom);
     let own_run = owner.runs().into_iter().find(|r| r != &ctrl_run).unwrap();
     let own_log = log_summary_json(&owner, &own_run);
@@ -474,9 +485,7 @@ fn memory_causes_reach_launcher_attach_log_and_result() {
     while window.look(50) {}
     let shown = window.shown();
     assert!(
-        shown.contains(
-            "If this yard alone needs more, give it a higher limit, for example with --memory 6G."
-        ),
+        shown.contains(advice),
         "attach output did not show own-limit sentence:\n{shown}"
     );
     owner.nothing_is_left();

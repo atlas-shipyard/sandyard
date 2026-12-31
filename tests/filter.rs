@@ -927,7 +927,7 @@ fn an_ordered_stop_writes_the_end_of_every_connection() {
 /// Not a test: the supervisor that the next tests kill. It prints the process numbers of the
 /// filter (and of one in the network of the yard, and the port of its door), and waits.
 #[test]
-#[ignore = "started by the_filter_ends_when_the_supervisor_is_killed"]
+#[ignore = "not in ci.yml: the_filter_ends_when_the_supervisor_is_killed starts it"]
 fn supervisor_to_be_killed() {
     let Some(mode) = std::env::var_os("SANDYARD_TEST_SUPERVISOR") else {
         return;

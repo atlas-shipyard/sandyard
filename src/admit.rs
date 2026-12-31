@@ -386,7 +386,18 @@ pub(crate) fn clean_temp(state: &File) -> SandyardResult<()> {
     }
 }
 
-fn install(state: &File, layout: &YardLayout, key: &str, data: &[u8]) -> SandyardResult<()> {
+fn retry(file: &Path) -> String {
+    let name = crate::escape::shell_name(file.as_os_str().as_encoded_bytes());
+    format!("{} -- {name}", here("sandyard admit"))
+}
+
+fn install(
+    state: &File,
+    layout: &YardLayout,
+    key: &str,
+    data: &[u8],
+    original: &Path,
+) -> SandyardResult<()> {
     let path = Path::new(key);
     let name = path.file_name().unwrap().to_str().unwrap();
     let folders = path.parent().unwrap();
@@ -463,7 +474,7 @@ fn install(state: &File, layout: &YardLayout, key: &str, data: &[u8]) -> Sandyar
         );
         e.with_hint(format!(
             "Run `{}` again to finish recording this file.",
-            here("sandyard admit")
+            retry(original)
         ))
     })
 }
@@ -491,10 +502,10 @@ fn admit(
     }
     check_head(&meta.place, &path)?;
     let source = parent(anchor(root)?, path.parent().unwrap(), Walk::Source)?;
-    let file = lookup(&source, path.file_name().unwrap().to_str().unwrap())?
+    let input = lookup(&source, path.file_name().unwrap().to_str().unwrap())?
         .ok_or_else(|| refuse("The source file is missing."))?;
-    let data = contents(file)?;
-    install(&state, &layout, key, &data)?;
+    let data = contents(input)?;
+    install(&state, &layout, key, &data, file)?;
     let shown = escape_untrusted(key.as_bytes(), usize::MAX);
     // The reader may be gone, and the file is admitted.
     let _ = writeln!(
@@ -522,7 +533,7 @@ pub fn run_admit_command(
         } else {
             e.with_hint(format!(
                 "Look at the file, and then run `{}` again.",
-                here("sandyard admit")
+                retry(file)
             ))
         }
     })
@@ -596,8 +607,14 @@ mod tests {
             assert_eq!(root.parent(), Some(target.as_path()));
             let state = anchor(&root).unwrap();
             clean_temp(&state).unwrap();
-            let err =
-                install(&state, &layout(&root), ".env", &fs::read("input").unwrap()).unwrap_err();
+            let err = install(
+                &state,
+                &layout(&root),
+                ".env",
+                &fs::read("input").unwrap(),
+                Path::new(".env"),
+            )
+            .unwrap_err();
             assert!(err.message.contains("File too large"), "{err}");
             return;
         }
@@ -645,14 +662,14 @@ mod tests {
         };
         let retry = |bytes: &[u8]| {
             clean_temp(&state).unwrap();
-            install(&state, &layout, ".env", bytes).unwrap();
+            install(&state, &layout, ".env", bytes, Path::new(".env")).unwrap();
             assert_eq!(fs::read(&target).unwrap(), bytes);
             assert_eq!(read_admissions(&layout).unwrap()[".env"], [digest(bytes)]);
             assert!(!root.join(TEMP).exists());
         };
         // Search and write still work, but opening the state directory for fsync fails.
         fs::set_permissions(&root, Permissions::from_mode(0o300)).unwrap();
-        let failure = install(&state, &layout, ".env", b"sync");
+        let failure = install(&state, &layout, ".env", b"sync", Path::new(".env"));
         fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
         assert!(failure.unwrap_err().message.contains("Permission denied"));
         assert_eq!(read_admissions(&layout).unwrap()[".env"], [digest(b"sync")]);

@@ -590,8 +590,9 @@ enum Help {
 
 /// Finds the agent's program before a yard starts, and returns the path that starts it there.
 ///
-/// It looks in the tool folders in their order, then in the `bin` of each one, and then where every
-/// yard looks. A program counts only if the yard shows everything on the way to it, see [`walk`].
+/// It looks in each listed tool folder and its `bin` subfolder in their order, and then where
+/// every yard looks. A program counts only if the yard shows everything on the way to it, see
+/// [`walk`].
 /// The one exception is a release of Codex's own installer, see [`codex::open_release`]. A yard
 /// shows it without any setting, and starts it by its real path.
 /// `search` is the `PATH` of the owner, which only helps to say what is missing. Nothing is started.
@@ -604,9 +605,11 @@ pub fn find_agent_program(
     let name = preset.command.first().map_or("", String::as_str);
     let agent = &preset.display_name;
     let shown = shown_places(tool_dirs);
-    let tools = || tool_dirs.iter().map(CheckedDir::path);
-    let mut places: Vec<_> = tools().map(Path::to_owned).collect();
-    places.extend(tools().map(|dir| dir.join("bin")));
+    let mut places: Vec<_> = tool_dirs
+        .iter()
+        .map(CheckedDir::path)
+        .flat_map(|dir| [dir.to_owned(), dir.join("bin")])
+        .collect();
     places.extend(SYSTEM_BIN_DIRS.map(PathBuf::from));
     places.extend(places_in(search));
     if preset.kind == PresetKind::Codex {

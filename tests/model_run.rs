@@ -45,6 +45,17 @@ const GOOD: &[u8] =
 
 static YARDS: Mutex<()> = Mutex::new(());
 
+/// Only one test here starts this program in the place of Sandyard, because it plays a launcher.
+#[cfg(feature = "model-trial")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static BEFORE_MAIN: extern "C" fn() = {
+    extern "C" fn role() {
+        helpers::test_run::roles();
+    }
+    role
+};
+
 type Tls = StreamOwned<ServerConnection, TcpStream>;
 type Play = Arc<dyn Fn(&mut Tls, &Heard) + Send + Sync>;
 
@@ -161,7 +172,8 @@ impl Server {
             .with_single_cert(vec![certificate], key)
             .unwrap();
         let config = Arc::new(config);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // The publish test reuses this number after the server has stopped.
+        let listener = helpers::servers::bind_non_ephemeral_loopback_excluding(&[]);
         let server = Self {
             address: listener.local_addr().unwrap(),
             certificate: dir.join("certificate"),
@@ -793,6 +805,58 @@ fn only_the_allowed_yard_reaches_the_model_and_files_or_next_start_stay_closed()
     assert_ne!(code, Some(0), "{err}");
     fs::remove_file(&yard_rules).unwrap();
 
+    owner.nothing_is_left();
+}
+
+/// The other rows are in `tests/test_closed.rs`. This one needs the build that starts a model server.
+#[cfg(feature = "model-trial")]
+#[test]
+fn a_test_of_a_yard_with_a_model_reaches_no_model() {
+    use helpers::test_run;
+    if !outside() {
+        return;
+    }
+    let _alone = YARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_dir, server) = server_beside();
+    let Some(owner) = Owner::with_patience(120) else {
+        return;
+    };
+    owner.rules("[shared]\nmemory = \"3940MiB\"\n");
+    add_model_server(&owner, "home", &server, &["qwen3-coder", "small"], true);
+    commit_good_request(&owner);
+    let script = r#"
+        echo "URL=${SANDYARD_MODEL_URL:-unset}"
+        curl -sS --max-time 30 -o /dev/null -w 'HTTP=%{http_code}\n' --data-binary @good.json \
+            'http://model.sandyard.internal/v1/messages?beta=true'
+        echo asked"#;
+    let model = ["--model-server", "home", "--model", "qwen3-coder"];
+    let mut run = owner.sandyard();
+    run.args(["run", "--yard", "work"]).args(model);
+    let (code, out, err) = run_capture(run.args(["--", "/bin/sh", "-c", script]));
+    assert_eq!(code, Some(0), "{out}{err}");
+    let expected = "URL=http://model.sandyard.internal\nHTTP=200\nasked\n";
+    assert!(out.contains(expected), "{out}{err}");
+    assert_eq!(server.heard.connections(), 1);
+
+    let mut test = test_run::start(&owner, "work", script);
+    assert_eq!(test.end().0, Some(0), "{}", test.err());
+    assert_eq!(test.out(), "URL=unset\nHTTP=403\nasked\n", "{}", test.err());
+    // And a launcher that asks for it gets no test.
+    for (place, value) in [
+        ("/access/model_server", serde_json::json!("home")),
+        ("/access/model", serde_json::json!("qwen3-coder")),
+    ] {
+        test_run::say(&owner, &serde_json::json!({place: value}));
+        let mut test = test_run::start(&owner, "work", script);
+        let (code, outcome) = test.end();
+        assert_eq!(
+            code,
+            Some(sandyard::types::REFUSAL_EXIT_CODE),
+            "{outcome:?}"
+        );
+        assert_eq!(test.out(), "", "{place}");
+    }
+    assert_eq!(server.heard.connections(), 1);
     owner.nothing_is_left();
 }
 
@@ -1749,12 +1813,6 @@ fn publish_never_takes_a_named_model_server_port_even_while_down() {
     };
     add_model_server(&owner, "home", &server, &["qwen3-coder", "small"], true);
 
-    // Pick a free neighbouring port for the control test.
-    let neighbour_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let neighbour_port = neighbour_listener.local_addr().unwrap().port();
-    assert_ne!(neighbour_port, model_port);
-    drop(neighbour_listener);
-
     // Stop the model server so its port is completely free on the host.
     server.stop();
     drop(server);
@@ -1819,6 +1877,10 @@ fn publish_never_takes_a_named_model_server_port_even_while_down() {
     assert_ne!(code, Some(0), "{err}");
     assert!(err.contains("reserved for model server"), "{err}");
 
+    let neighbour_listener = helpers::servers::bind_non_ephemeral_loopback_excluding(&[model_port]);
+    let neighbour_port = neighbour_listener.local_addr().unwrap().port();
+    assert_ne!(neighbour_port, model_port);
+    drop(neighbour_listener);
     let neighbour_spec = format!("{neighbour_port}:3000");
     let (code, out, err) =
         run_capture(

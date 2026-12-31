@@ -68,6 +68,7 @@ pub mod supervisor;
 pub mod sync;
 pub mod task;
 pub mod terminal;
+pub mod test;
 #[cfg(test)]
 mod text_properties;
 mod timeout;

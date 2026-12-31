@@ -332,7 +332,7 @@ fn write_start_refusal(stderr: &mut impl Write, refusal: &Refusal, has_run: bool
     }
 }
 
-fn fixed_code(code: &str) -> &str {
+pub(crate) fn fixed_code(code: &str) -> &str {
     let valid = !code.is_empty()
         && code.len() <= 64
         && code
@@ -360,7 +360,8 @@ fn write_cli_refusal(refusal: &Refusal, stderr: &mut impl Write) {
 pub(crate) struct TaskOutput {
     paths: SandyardPaths,
     limit: u64,
-    file: Option<Box<dyn Write>>,
+    noun: &'static str,
+    file: Option<Box<dyn Write + Send>>,
     written: u64,
     stopped: bool,
     warned_write: bool,
@@ -370,9 +371,14 @@ pub(crate) struct TaskOutput {
 
 impl TaskOutput {
     pub(crate) fn new(paths: SandyardPaths, limit: u64) -> Self {
+        Self::new_for(paths, limit, "task")
+    }
+
+    pub(crate) fn new_for(paths: SandyardPaths, limit: u64, noun: &'static str) -> Self {
         Self {
             paths,
             limit,
+            noun,
             file: None,
             written: 0,
             stopped: false,
@@ -436,7 +442,11 @@ impl TaskOutput {
                 true
             }
             None => {
-                let _ = writeln!(stderr, "sandyard: warning: this task has no output file.");
+                let _ = writeln!(
+                    stderr,
+                    "sandyard: warning: this {} has no output file.",
+                    self.noun
+                );
                 false
             }
         }
@@ -490,7 +500,8 @@ impl TaskOutput {
         if !self.warned_write {
             let _ = writeln!(
                 stderr,
-                "sandyard: warning: could not write the output of the task."
+                "sandyard: warning: could not write the output of the {}.",
+                self.noun
             );
             self.warned_write = true;
         }

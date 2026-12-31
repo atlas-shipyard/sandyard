@@ -65,6 +65,9 @@ pub(crate) fn refusal(error: Refusal) -> Refusal {
             return error;
         }
         RefusalKind::InvalidCommand => "Check the options and command with `sandyard run --help`.",
+        RefusalKind::InvalidRules if error.message == crate::rules::largest_limits() => {
+            return Refusal::with_code(error.kind, error.code, error.message);
+        }
         RefusalKind::InvalidRules => match error.hint.as_deref() {
             Some(crate::cli::CPU_MINIMUM) => "Give `--cpus` a value of at least 0.1.",
             Some(PROJECT_CPU_MINIMUM) => PROJECT_CPU_MINIMUM,

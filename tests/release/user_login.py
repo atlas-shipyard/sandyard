@@ -10,6 +10,7 @@ modified.
 from __future__ import annotations
 
 import argparse
+import errno
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -179,16 +180,14 @@ def has_active_graphical_session(uid: int) -> bool:
     )
 
 
-def session_exists_in_any_state(uid: int, sid: str) -> bool:
+def session_exists_in_any_state(sid: str) -> bool:
     """Return True if sid still exists in logind in any state (active, online, closing, ...)."""
     if _session_fields(sid) is not None:
         return True
-    proc = run_cmd(
-        ["loginctl", "show-user", str(uid), "-p", "Sessions", "--value"],
-        check=False,
-        capture=True,
-    )
-    return proc.returncode == 0 and sid in proc.stdout.split()
+    # The question about one user fails when that user has no session left. This one fails only when logind does
+    # not answer, and that is no end of the session.
+    proc = run_cmd(["loginctl", "list-sessions", "--no-legend"], capture=True)
+    return any(line.split()[:1] == [sid] for line in proc.stdout.splitlines())
 
 
 def find_sshd_binary() -> str:
@@ -202,9 +201,21 @@ def find_sshd_binary() -> str:
 
 
 def pick_free_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    # sshd needs a port number, not an inherited socket. Keep automatic
+    # binds out of the gap between this probe and the listener starting.
+    first, last = map(int, Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    for ports in (range(10000, first), range(max(10000, last + 1), 65536)):
+        for offset in range(len(ports)):
+            port = ports[(os.getpid() + offset) % len(ports)]
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError as error:
+                    if error.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+                return port
+    raise RuntimeError("no free loopback port outside the ephemeral range")
 
 
 def wait_for_tcp(port: int, timeout_secs: float = 10.0) -> bool:
@@ -474,7 +485,7 @@ def stop_session(handle: dict[str, object] | None) -> None:
             for target_sid in sids_to_end:
                 run_cmd(["sudo", "loginctl", "terminate-session", target_sid], check=False, capture=True)
                 deadline = time.monotonic() + 20.0
-                while session_exists_in_any_state(uid_int, target_sid):
+                while session_exists_in_any_state(target_sid):
                     if time.monotonic() >= deadline:
                         errors.append(f"session {target_sid} did not disappear within 20 s")
                         break

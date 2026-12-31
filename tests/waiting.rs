@@ -1294,16 +1294,8 @@ fn multi_worktree_waiting_uses_each_copys_own_run_end_and_output() {
         ],
     );
 
-    // 1. Leave a commit in worktree A of yard `first`.
-    works(&mut run(&owner, "first", COMMIT));
-    std::thread::sleep(std::time::Duration::from_millis(20));
-
-    // 2. Leave a commit in a second yard `second` after A ended.
-    works(&mut run(&owner, "second", COMMIT));
-    std::thread::sleep(std::time::Duration::from_millis(20));
-
-    // 3. Finish a `sandyard task` (which saves a `.output` file) with no changes in worktree B of `first`.
-    let (code, task_out, task_err) = end(owner.sandyard().args([
+    // 1. Leave a commit and saved task output in worktree A of yard `first`.
+    let (code, task_a_out, task_a_err) = end(owner.sandyard().args([
         "task",
         "--memory",
         "512M",
@@ -1314,47 +1306,100 @@ fn multi_worktree_waiting_uses_each_copys_own_run_end_and_output() {
         "--time-limit",
         "120s",
         "--project",
-        project_b.to_str().unwrap(),
+        project_a.to_str().unwrap(),
         "--yard",
         "first",
         "--",
         "/bin/sh",
-        "-c",
-        "echo task-b-output",
+        "-ec",
+        &format!("echo task-a-output; {COMMIT}"),
     ]));
-    assert_eq!(code, Some(10), "{task_out}{task_err}");
-    let task_json: Value = serde_json::from_str(&task_out).unwrap();
-    let run_b = task_json["run"].as_str().unwrap().to_owned();
-    let output_b = owner
+    assert_eq!(code, Some(0), "{task_a_out}{task_a_err}");
+    let task_a_json: Value = serde_json::from_str(&task_a_out).unwrap();
+    let run_a = task_a_json["run"].as_str().unwrap().to_owned();
+    let output_a = owner
         .paths()
-        .run_log_path(&RunId::new(run_b.clone()).unwrap())
+        .run_log_path(&RunId::new(run_a.clone()).unwrap())
         .with_extension("output");
     assert!(
-        output_b.is_file(),
+        output_a.is_file(),
         "expected task output at {}",
-        output_b.display()
+        output_a.display()
     );
+    std::thread::sleep(std::time::Duration::from_millis(20));
 
-    // Worktree A of `first` must still sort BEFORE `second`, keep A's earlier end time,
-    // and never pair `--project A` with B's `.output` file.
-    let list = data(&owner);
-    let rows = list["with_commits"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{list}");
-    assert_eq!(rows[0]["yard"], "first", "{list}");
-    assert_eq!(rows[1]["yard"], "second", "{list}");
-    let end_a = rows[0]["ended_at"].as_str().unwrap();
-    let end_second = rows[1]["ended_at"].as_str().unwrap();
-    assert!(
-        end_a < end_second,
-        "expected A ({end_a}) before second ({end_second}): {list}"
-    );
-    assert_eq!(rows[0]["worktree"], project_a.to_str().unwrap());
+    // 2. Leave a commit in a second yard `second` after A ended.
+    works(&mut run(&owner, "second", COMMIT));
+    std::thread::sleep(std::time::Duration::from_millis(20));
 
-    let text = works(owner.sandyard().args(["ls", "--waiting"]));
-    assert!(
-        !text.contains(&run_b),
-        "row for worktree A must not show worktree B's task output ({run_b}):\n{text}"
-    );
+    // 3. Finish two successful no-op `sandyard task` runs (which save `.output` files) in
+    // worktree B of `first`. After the second run, B's first run is no longer named by any copy
+    // note or `stop.run`, yet its start log carries B's `worktree_id` so worktree A must keep
+    // sorting before `second` with A's end time and A's `.output` link.
+    let run_b_noop = |label: &str| {
+        let (code, task_out, task_err) = end(owner.sandyard().args([
+            "task",
+            "--memory",
+            "512M",
+            "--max-processes",
+            "128",
+            "--cpus",
+            "1.5",
+            "--time-limit",
+            "120s",
+            "--project",
+            project_b.to_str().unwrap(),
+            "--yard",
+            "first",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("echo {label}"),
+        ]));
+        assert_eq!(code, Some(10), "{task_out}{task_err}");
+        let task_json: Value = serde_json::from_str(&task_out).unwrap();
+        let run_id = task_json["run"].as_str().unwrap().to_owned();
+        let output = owner
+            .paths()
+            .run_log_path(&RunId::new(run_id.clone()).unwrap())
+            .with_extension("output");
+        assert!(
+            output.is_file(),
+            "expected task output at {}",
+            output.display()
+        );
+        (run_id, output)
+    };
+    let (run_b, output_b) = run_b_noop("task-b-output-1");
+    let check_a_kept = |other_runs: &[&str]| {
+        let list = data(&owner);
+        let rows = list["with_commits"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{list}");
+        assert_eq!(rows[0]["yard"], "first", "{list}");
+        assert_eq!(rows[1]["yard"], "second", "{list}");
+        let end_a = rows[0]["ended_at"].as_str().unwrap();
+        let end_second = rows[1]["ended_at"].as_str().unwrap();
+        assert!(
+            end_a < end_second,
+            "expected A ({end_a}) before second ({end_second}): {list}"
+        );
+        assert_eq!(rows[0]["worktree"], project_a.to_str().unwrap());
+
+        let text = works(owner.sandyard().args(["ls", "--waiting"]));
+        assert!(
+            text.contains(&run_a),
+            "row for worktree A must keep A's task output ({run_a}):\n{text}"
+        );
+        for other in other_runs {
+            assert!(
+                !text.contains(other),
+                "row for worktree A must not show worktree B's task output ({other}):\n{text}"
+            );
+        }
+    };
+    check_a_kept(&[&run_b]);
+    let (run_b2, output_b2) = run_b_noop("task-b-output-2");
+    check_a_kept(&[&run_b, &run_b2]);
 
     // 4. When copy A has no matching run (e.g. an older multi-copy note without `last_run`),
     // `ls --waiting` reports `ended_at: null` ("unknown" in text), sorts it after known ends,
@@ -1392,10 +1437,12 @@ fn multi_worktree_waiting_uses_each_copys_own_run_end_and_output() {
         "{unchecked_list}"
     );
     let text = works(owner.sandyard().args(["ls", "--waiting"]));
-    assert!(!text.contains(&run_b), "{text}");
+    assert!(!text.contains(&run_b) && !text.contains(&run_b2), "{text}");
 
-    // Clean up B's `.output` before `owner.nothing_is_left()` (owner only expects jsonl logs).
+    // Clean up saved `.output` files before `owner.nothing_is_left()` (owner only expects jsonl logs).
+    fs::remove_file(&output_a).unwrap();
     fs::remove_file(&output_b).unwrap();
+    fs::remove_file(&output_b2).unwrap();
     owner.nothing_is_left();
 }
 

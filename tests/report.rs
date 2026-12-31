@@ -796,6 +796,7 @@ fn only_complete_output_counts_for_this_head_base_and_branch() {
         has_git_lfs: false,
         neutral_author: false,
         last_run: None,
+        last_landing: None,
     };
     write_copy_metadata(&path, &meta).unwrap();
     let mut buf = vec![];

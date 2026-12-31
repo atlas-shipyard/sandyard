@@ -59,7 +59,7 @@ If any line says `failed`, fix what its hint names and run `sandyard check` agai
 
 ## 3. Start your first yard
 
-Open a Git project with at least one commit. It needs no remote: `sandyard land` works on this computer and pushes nothing. Your home folder cannot be the project, also when you keep its settings in Git: give the project a folder of its own, and run `git init` there. If `HEAD` is detached, switch to a branch first. For this example pick a project where `hello.txt` does not exist and Git does not ignore it. Stay in the project folder for the commands below.
+Open a Git project with at least one commit. It needs no remote: `sandyard land` works on this computer and pushes nothing. Your home folder cannot be the project, also when you keep its settings in Git: give the project a folder of its own, and run `git init` there. If `git status` says that `HEAD` is detached, switch to a branch first. For this example pick a project where `hello.txt` does not exist and Git does not ignore it. Stay in the project folder for the commands below.
 
 Run `sandyard ls` and choose an unused yard name. This guide uses `hello`. If that name is taken, replace it in every `--yard hello` below. The name selects the same yard even when the project has several.
 
@@ -94,7 +94,7 @@ Yard ready: project "shop", Claude Code (/usr/local/bin/claude), yard hello, run
 Servers on the list: api.anthropic.com, platform.claude.com. To add one: sandyard allow NAME --yard hello
 ```
 
-The full start message also prints what stayed outside the copy, the yard's limits, and what a yard does not protect against. The usual limit for one yard is 6 GiB on a computer with 16 GB of memory or more and 3 GiB on a smaller one, always within the [shared limit](settings.md#how-yards-share-the-memory). Run `sandyard run --dry-run -- true` to see both limits and the guaranteed part on your computer.
+The full start message also prints what stayed outside the copy, the yard's limits, and what a yard does not protect against. The usual limit for one yard is 6 GiB when Linux sees at least 15 GiB of memory and otherwise 3 GiB, always within the [shared limit](settings.md#how-yards-share-the-memory). Run `sandyard run --dry-run -- true` to see both limits and the guaranteed part on your computer. The program `true` does nothing.
 
 If your agent binary is installed under your home folder (for example in `~/.local/bin`), Sandyard tells you the exact `tool_dirs = [...]` line to add at the top of [`~/.config/sandyard/config.toml`](settings.md#your-rules) so the yard mounts that folder read-only. The agent can read every file in it, so check the folders first. Until then `sandyard run --yard hello claude` refuses, so add the line (create the folder and the file if they are not there) and run it again. After Claude Code's own installer the line is `tool_dirs = ["/home/you/.local/bin", "/home/you/.local/share/claude/versions"]`, with your user name in place of `you`. Codex from its own installer needs no such line, see [What each agent gets](agents.md#codex-from-its-own-installer). If a version manager such as mise starts your agent, Sandyard tells you how to find the folder of the real program, and you add that folder to `tool_dirs` yourself.
 
@@ -234,6 +234,16 @@ index 0000000..ce01362
 
 `sandyard diff` runs inside an offline yard and never executes Git hooks, filters, or code from the agent's copy. `Risks` comes first. It lists executable files, links that do not clearly end inside the project, and files with names that Sandyard knows from common tools: hooks, hook installers, agent settings, editor tasks, build scripts, Git settings and dependency folders. The list of names is not complete, and ordinary source code can run commands too, so read the whole change before you land it. Never run plain `git` directly in the yard's copy folder; always use `sandyard diff` and `sandyard land`. Pass `--json` for versioned machine-readable output (see [Using Sandyard with Orca](orca.md)).
 
+### Run your tests first
+
+The diff shows what the agent wrote, not whether it works. `sandyard test` runs a command on the agent's last commit in a closed copy, so you need not run the agent's code outside a yard. For the file of this guide:
+
+```sh
+sandyard test --yard hello -- cat hello.txt
+```
+
+For your own project, put your test command after `--`, such as `make test`. The test has no network. `diff` and `land` then show how it ended. A test that passed is no review. See [`sandyard test`](commands.md#sandyard-test).
+
 ## 7. Land the commits on your branch (`sandyard land`)
 
 Check that the commit ID matches and that the patch adds only `hello.txt` with the line `hello`. If you want that change on your branch, run:
@@ -250,6 +260,12 @@ Landed 1 commit on your branch "main".
   now    a8ecb306d943896f9882ad06ef430dd539ff81ed
 Only what `sandyard diff` had shown has landed. If the agent has worked since then, run `sandyard diff` again.
 Before landing, no other yard changed these files.
+Last test
+  command  cat hello.txt
+  end      the command ended with exit code 0
+  time     2026-12-13T20:13:05.214Z
+  run      20261213T201303-512-3f9a1c2e
+  This is no proof that the work is right. The agent wrote this code and can have changed the tests.
 ```
 
 `sandyard land` only accepts commits that `sandyard diff` has shown (a review with `diff --json` has no patch and can shorten its list, and it still covers every commit, also those that the list leaves out), checks that your branch has not moved and that nothing is staged, refuses to overwrite your uncommitted or ignored files, and runs no hooks or filters from the commits. A `diff` in another worktree of the same yard can replace your review. If that happens, run `sandyard diff --yard hello` here again before landing. Once landed, the files are ordinary project files and run normally when you build or open the project. If you made new commits on your branch (`branch-moved`), start the yard again and exit, then run `sandyard diff` and `sandyard land` again. If you are on another branch, or your branch is gone, follow the message.

@@ -44,12 +44,14 @@ const HOME_IS_NONE: &str = "sandyard: refused: unsafe-folder\n\
      A yard cannot have your home for its project, nor a folder that holds your home or a folder of \
      Sandyard.";
 /// Everything that starts a yard, or says whether one could start.
-const STARTS: [&[&str]; 7] = [
+const STARTS: [&[&str]; 9] = [
     &["run", "--", "true"],
     &["run", "--rm", "--", "true"],
     &["run", "--unattended", "--", "true"],
     &["run", "--dry-run", "--", "true"],
     &["task", "--time-limit", "60s", "--", "true"],
+    &["test", "--", "true"],
+    &["test", "--json", "--", "true"],
     &["check"],
     &["check", "--json"],
 ];
@@ -206,10 +208,11 @@ impl Home {
             set(&mut command);
             let (code, out, err) = end(&mut command);
             // `prune` has a code of its own for what it refuses before it looks at a yard.
-            // `task` writes one `not-started` JSON report on stdout and exits 12.
+            // `task` and `test` exit 12 before starting (`task` and `test --json` write one
+            // `not-started` JSON report on stdout).
             let expected = match words[0] {
                 "prune" => 2,
-                "task" => 12,
+                "task" | "test" => 12,
                 _ => 1,
             };
             assert_eq!(code, Some(expected), "{words:?}: {out}{err}");
@@ -231,6 +234,12 @@ impl Home {
                 assert_eq!(code, Some(1), "{out}{err}");
                 assert!(out.is_empty() && err.starts_with(REFUSED), "{out}{err}");
                 assert_eq!(before, snapshot(&self.base), "{err}");
+                continue;
+            }
+            if words[0] == "test" && words.contains(&"--json") {
+                let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(report["end"], "not-started", "{out}");
+                assert_eq!(err, "sandyard: refused: unsafe-folder\n");
                 continue;
             }
             if words.contains(&"--json") && words[0] != "diff" {
@@ -573,7 +582,13 @@ fn snapshot(base: &Path) -> BTreeMap<PathBuf, (u64, u64, i64, i64)> {
         if m.is_dir() {
             todo.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
         }
-        found.insert(path, (m.ino(), m.len(), m.ctime(), m.ctime_nsec()));
+        // Another name for the same file, made by a neighbour, changes only the ctime.
+        let (s, ns) = if m.is_file() && m.nlink() > 1 {
+            (m.mtime(), m.mtime_nsec())
+        } else {
+            (m.ctime(), m.ctime_nsec())
+        };
+        found.insert(path, (m.ino(), m.len(), s, ns));
     }
     found
 }
@@ -892,12 +907,19 @@ fn an_unclear_way_is_refused_and_a_closed_one_is_not() {
     ] {
         for words in STARTS {
             let (code, out, err) = end(home.sandyard(words).env(variable, way));
-            let expected = if words[0] == "task" { 12 } else { 1 };
+            let expected = if matches!(words[0], "task" | "test") {
+                12
+            } else {
+                1
+            };
             assert_eq!(code, Some(expected), "{words:?}: {out}{err}");
             assert_eq!(before, snapshot(base), "{words:?}");
             let said = out + &err;
             assert!(said.contains("unsafe-folder"), "{words:?}: {said}");
-            if !words.contains(&"--dry-run") && words[0] != "task" {
+            if !words.contains(&"--dry-run")
+                && words[0] != "task"
+                && !(words[0] == "test" && words.contains(&"--json"))
+            {
                 assert!(said.contains("cannot find out where"), "{words:?}: {said}");
                 assert!(said.contains(error), "{words:?}: {said}");
             }
@@ -1061,6 +1083,55 @@ fn a_real_start_uses_a_folder_outside_and_refuses_one_in_a_yard() {
     assert!(err.starts_with(REFUSED), "{err}");
     assert_eq!(before, snapshot(&owner.base));
     assert_eq!(names(&logs).len(), 1);
+
+    // The same for `sandyard test`: outside it runs and records the test, and with the wrong
+    // folder it refuses before touching that old record or writing anything.
+    let (code, _, err) = end(owner.sandyard().env(STATE, owner.base.join("link")).args([
+        "test",
+        "--yard",
+        "yard-1",
+        "--",
+        "/usr/bin/true",
+    ]));
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(names(&logs).len(), 2);
+    let yard = owner.paths().yards_dir.join("yard-1");
+    let note = names(&yard)
+        .into_iter()
+        .find(|name| name.starts_with("copy-") && name.ends_with(".tested"))
+        .expect("the real test wrote its record");
+    let saved = fs::read_to_string(yard.join(&note)).unwrap();
+    assert!(saved.contains("\"exited-zero\""), "{saved}");
+
+    let before = snapshot(&owner.base);
+    let wrong = owner.home("yard-1").join("state");
+    for var in ["HOME", CONFIG, DATA, STATE, RUNTIME] {
+        let mut command = owner.sandyard();
+        let (code, out, err) =
+            end(command
+                .env(var, &wrong)
+                .args(["test", "--yard", "yard-1", "--", "/usr/bin/true"]));
+        assert_eq!((code, &*out), (Some(12), ""), "{var}: {err}");
+        assert!(err.starts_with(REFUSED), "{var}: {err}");
+        assert_eq!(before, snapshot(&owner.base), "{var}");
+
+        let mut command = owner.sandyard();
+        let (code, out, err) = end(command.env(var, &wrong).args([
+            "test",
+            "--yard",
+            "yard-1",
+            "--json",
+            "--",
+            "/usr/bin/true",
+        ]));
+        assert_eq!(code, Some(12), "{var}: {out}{err}");
+        assert_eq!(err, "sandyard: refused: unsafe-folder\n", "{var}");
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(report["end"], "not-started", "{var}: {out}");
+        assert_eq!(before, snapshot(&owner.base), "{var}");
+    }
+    assert_eq!(fs::read_to_string(yard.join(&note)).unwrap(), saved);
+    assert_eq!(names(&logs).len(), 2);
     owner.nothing_is_left();
 }
 

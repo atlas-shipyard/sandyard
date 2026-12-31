@@ -29,6 +29,12 @@ sandyard key add anthropic \
   --path /v1/messages < keyfile
 ```
 
+At the prompt, paste one line. Press Enter only if you did not copy the line ending. Ctrl-C cancels the entry. If the input contains Ctrl-Z or `Ctrl-\`, Sandyard rejects the whole key and discards the rest of the queued input.
+
+On every terminal, Sandyard keeps echo off and waits for one second of quiet after a complete line or cancellation. If the terminal marks the start and end of a paste, Sandyard waits for the end marker before accepting the line. It cancels without storing anything if the paste stalls for three seconds or the prompt otherwise sits idle for a minute. After cancellation it discards incoming bytes for at most three seconds.
+
+On a slow connection, use a pipe from a trusted key manager. Piped input has no one-second wait.
+
 Give the key alone, with nothing before or after it. Blanks and line ends around it are cut off, and a key with a space or a non-ASCII character inside it is refused, because a key route sends a key only as visible ASCII.
 
 Running `sandyard key add` again with the name of an existing scoped key rotates its secret and updates its service binding under one lock on the bindings folder while preserving its existing project grants (any `--project` directories passed during rotation are added to the existing grants), and prints every granted project folder. Updates record a pending-update marker and roll back the previous secret only if staging or renaming the new binding fails before the new binding takes effect; if a failure or crash happens after the atomic rename (such as a failed directory sync), Sandyard never restores the old secret, keeps the pending marker in place, and refuses loads and grant changes until you complete a clean `sandyard key add` or `sandyard key rm`. If only the last sync fails, after the marker is gone, Sandyard says that the update is in effect. An update keeps the grants only while the key still has its secret: a removal that was stopped halfway never hands them to the next key of that name.
@@ -69,9 +75,13 @@ Every key must be bound narrowly:
 sandyard key ls
 ```
 
-`sandyard key ls` displays key names, service bindings, and granted project folder paths (`NAME`, `HOST`, `PORT`, `HEADER`, `METHODS`, `PATHS`, `PROJECTS`, marking `(gone)` or `(another project)` when a folder no longer holds that repository), and diagnostics for any orphaned secret or interrupted update. A missing or empty secret file is marked `(missing secret)`. The listing never reads or prints secret values.
+`sandyard key ls` displays key names, service bindings, and granted project folder paths (`NAME`, `HOST`, `PORT`, `HEADER`, `METHODS`, `PATHS`, `PROJECTS`, marking `(gone)` or `(another project)` when a folder no longer holds that repository), and diagnostics for any orphaned secret or interrupted update.
 
-If the listing says an unassigned key has an empty secret file, have a replacement ready and note the binding before you [remove the key](#remove-a-key). Then add it again with the project and binding you want. When the file is absent, you can add the key again directly.
+For a binding, `(missing secret)` means the file is absent, lacks a recognized Sandyard header or any data after it, or exceeds the reader's size limit. An encrypted file may be at most 192 KiB including the header. A plain key may be at most 64 KiB excluding the header.
+
+The listing never reads, decrypts or prints key values. Even a file that passes the header and size checks can hold an incomplete key. In JSON, `ready` describes the binding and these file checks. `secret_values_checked` is always `false`.
+
+If the listing says an unassigned key has an empty or unusable secret file, have a replacement ready and note the binding before you [remove the key](#remove-a-key). Then add it again with the project and binding you want. When the file is absent, you can add the key again directly.
 
 ## Remove a key
 

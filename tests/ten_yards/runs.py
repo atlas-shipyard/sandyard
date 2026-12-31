@@ -5,6 +5,7 @@
     runs.py list                                            all runs, and how long each one takes
     runs.py next --logs FOLDER --commit SHA --minutes 180   the runs that are missing and fit into this time
     runs.py show --logs FOLDER --commit SHA                 what is finished
+                            --archive FILE                  with `next` and `show`: only the runs with this archive count
     runs.py unpack LOG FOLDER                               the evidence of the runs out of a log
 
 Each run is finished by itself: it starts its own yards, is judged at once, and its result and its
@@ -16,6 +17,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import functools
+import hashlib
+import importlib.util
 import io
 import json
 import lzma
@@ -29,6 +33,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import urllib.request
 from pathlib import Path
 
@@ -146,12 +151,41 @@ def not_as_listed(plan: dict) -> str | None:
     return None
 
 
-def read_results(folder: Path, commit: str | None) -> tuple[dict[str, list[dict]], list[dict]]:
+def evidence_rule() -> types.ModuleType:
+    """packaging/evidence.py, which says for which commit a result counts."""
+    spec = importlib.util.spec_from_file_location("sandyard_evidence", REPO / "packaging" / "evidence.py")
+    evidence = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(evidence)
+    return evidence
+
+
+@functools.lru_cache(maxsize=None)
+def counts_for(ran: object, tree: object, commit: str) -> bool:
+    """Whether a run of one commit counts for another one, by the rule of packaging/evidence.py.
+
+    The machine may not know the commit that it was told, so only here the files that were there are compared with it.
+    """
+    if not isinstance(ran, str) or not re.fullmatch(r"[0-9a-f]{40}", ran):
+        return False
+    evidence = evidence_rule()
+    try:
+        if evidence.tree_of(REPO, ran) != tree:
+            return False
+    except evidence.Unknown:
+        return False
+    return ran == commit or not evidence.again(REPO, ran, commit).why("ten_yards")
+
+
+# What a run says about the program. Its evidence and its result must say the same.
+OF_THE_PROGRAM = ("commit", "tree", "archive_sha256")
+
+
+def read_results(folder: Path, commit: str | None, archive_sha256: str | None = None) -> tuple[dict[str, list[dict]], list[dict]]:
     """All results of each run in these logs, none left out, and all quiet times. The judge of now judges the evidence
     again. A run that passed counts only between two quiet times of the same log that passed."""
     every: dict[str, list[dict]] = {}
     quiet: list[dict] = []
-    for log in sorted(folder.glob("*.log"), key=lambda path: path.stat().st_mtime):
+    for log in sorted(folder.glob("*.log"), key=lambda path: (path.stat().st_mtime_ns, path.name)):
         told: list[dict] = []
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             if not line.startswith("RESULT "):
@@ -161,7 +195,9 @@ def read_results(folder: Path, commit: str | None) -> tuple[dict[str, list[dict]
                 result["name"], result["verdict"]
             except (ValueError, KeyError, TypeError):
                 continue  # The line was cut off, so the run is not finished.
-            if commit and result.get("commit") != commit:
+            if commit and not counts_for(result.get("commit"), result.get("tree"), commit):
+                continue
+            if archive_sha256 and result.get("archive_sha256") != archive_sha256:
                 continue
             told.append(result)
         if told:
@@ -190,11 +226,11 @@ def judge_again(log: Path, told: list[dict]) -> list[dict]:
                 plan = json.loads((Path(top) / result["name"] / "plan.json").read_text(encoding="utf-8")) if result["name"] in there else {}
             except (OSError, ValueError):
                 plan = {}
-            if not plan or plan.get("commit") != result.get("commit"):
+            if not plan or any(plan.get(name) != result.get(name) for name in OF_THE_PROGRAM):
                 results.append({**result, "verdict": "invalid", "why": [
                     f"the log has no whole evidence of this run and its commit. When it ended, it was {result['verdict']}", *result.get("why", [])]})
                 continue
-            kept = {name: result[name] for name in ("commit", "scripts", "machine", "took_min", "when", "trial") if name in result}
+            kept = {name: result[name] for name in (*OF_THE_PROGRAM, "scripts", "machine", "took_min", "when", "trial") if name in result}
             results.append({**judged(Path(top) / result["name"]), **kept})
             if plan["kind"] == "quiet":
                 results[-1]["quiet_s"] = plan["seconds"]
@@ -506,8 +542,11 @@ class Desktop(threading.Thread):
 class Machine:
     """What the runs share: the installed program, the project, and the names of the folders."""
 
-    def __init__(self, commit: str, downloads: Path | None, repo: Path, scripts: str | None) -> None:
-        self.commit, self.downloads, self.repo, self.scripts = commit, downloads, repo, scripts
+    def __init__(self, commit: str, downloads: Path | None, repo: Path, scripts: str | None, tree: str | None = None) -> None:
+        """With a `tree`, only a program from exactly these files is installed. Without it no run counts."""
+        self.commit, self.downloads, self.repo, self.scripts, self.tree = commit, downloads, repo, scripts, tree
+        # The archive that users get. The control with the switches is built from the same files.
+        self.archive_sha256: str | None = None
         self.size = {"memory_mib": meminfo()["MemTotal"], "processors": os.cpu_count(), "linux": os.uname().release}
         self.top = Path.home() / "ten-yards"
         self.top.mkdir(exist_ok=True)
@@ -515,14 +554,29 @@ class Machine:
         self.data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "sandyard/yards"
         self.sandyard = Path.home() / ".local/bin/sandyard"
         self.has: str | None = None
+        self.programs: dict[str, str] = {}  # the checksums of the two programs that belong to it
         total = meminfo()["MemTotal"]
         self.shared = min(total / 2, 12288)
         self.line, self.part = self.shared * 0.9, min(self.shared / 10, 768)
 
+    def installed(self, name: str) -> str | None:
+        """The checksum of an installed program, or None when it cannot be read."""
+        try:
+            return hashlib.sha256((self.sandyard.resolve().parent / name).read_bytes()).hexdigest()
+        except OSError:
+            return None
+
     def install(self, kind: str) -> None:
         """`release` is what users get. `switches` is the same with the switches of the test build."""
         if self.has == kind:
-            return
+            if all(self.installed(name) == checksum for name, checksum in self.programs.items()):
+                return
+            say(f"the installed programs are not those of the archive any more ({kind})")
+        # What goes wrong from here on leaves nothing that counts as installed.
+        self.has = None
+        if kind == "release":
+            self.archive_sha256 = None
+        self.same_files()
         begin, out = time.monotonic(), self.repo / "target/ten-yards" / kind
         arch = os.uname().machine
         say(f"building the archive ({kind})")
@@ -542,6 +596,8 @@ class Machine:
             subprocess.run(archive, cwd=self.repo, check=True)
             installer = "packaging/install.sh"
             files = [str(out / "sandyard-x86_64-linux.tar.gz")]
+        self.same_files()
+        packed = Path(files[0]).read_bytes()
         if self.downloads:
             files += [str(next(self.downloads.glob(name))) for name in ("nono-*.tar.gz", "pixi-*.tar.gz")]
         subprocess.run(["sh", installer, *files], cwd=self.repo, check=True)
@@ -549,9 +605,26 @@ class Machine:
         check = call([str(self.sandyard), "check"])
         if check.returncode:
             raise SystemExit(f"sandyard check failed:\n{check.stdout}{check.stderr}")
-        version = call([str(self.sandyard), "--version"]).stdout.strip()
+        with tarfile.open(fileobj=io.BytesIO(packed)) as tar:
+            self.programs = {name: hashlib.sha256(tar.extractfile(name).read()).hexdigest() for name in ("sandyard", "sandyard-wall")}
+        for name, checksum in self.programs.items():
+            if self.installed(name) != checksum:
+                raise SystemExit(f"the installed {name} is not the one of the archive")
+        said = call([str(self.sandyard), "--version"])
+        version = said.stdout.strip()
+        if said.returncode:
+            raise SystemExit(f"the installed program does not say its version: exit code {said.returncode}")
+        # A build from changed files has one word more behind the same number.
+        if self.tree and kind == "release" and not version.endswith(f" (source {evidence_rule().source_digest(self.repo, self.tree)[:12]})"):
+            raise SystemExit(f"the installed {version!r} is not the program of {self.tree}")
         self.has = kind
+        if kind == "release":
+            self.archive_sha256 = hashlib.sha256(packed).hexdigest()
         say(f"installed {version!r} ({kind}) after {time.monotonic() - begin:.0f} s")
+
+    def same_files(self) -> None:
+        if self.tree and clean_tree(self.repo) != self.tree:
+            raise SystemExit(f"the files in {self.repo} are not those of {self.tree}")
 
     def new_project(self, tapes: list) -> None:
         shutil.rmtree(self.project, ignore_errors=True)
@@ -563,9 +636,8 @@ class Machine:
         (self.project / ".gitignore").write_text("/build/\n__pycache__/\n", encoding="utf-8")
         git = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=owner",
                "-c", "user.email=owner@example.invalid"]
-        subprocess.run([*git, "init", "-q", "-b", "main"], cwd=self.project, check=True)
-        subprocess.run([*git, "add", "-A"], cwd=self.project, check=True)
-        subprocess.run([*git, "commit", "-q", "-m", "start"], cwd=self.project, check=True)
+        for words in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "start"]):
+            subprocess.run([*git, *words], cwd=self.project, env=evidence_rule().git_env(), check=True)
 
 
 class Yard:
@@ -1081,11 +1153,11 @@ class Run:
         finally:
             switch.unlink(missing_ok=True)
             self.clean()
-        plan.update(trouble=trouble, commit=self.machine.commit, scripts=self.machine.scripts, machine=self.machine.size)
+        plan.update(trouble=trouble, **{name: getattr(self.machine, name) for name in OF_THE_PROGRAM}, scripts=self.machine.scripts, machine=self.machine.size)
         plan["line_mib"], plan["part_mib"] = round(self.machine.line), round(self.machine.part)
         (self.folder / "plan.json").write_text(json.dumps(plan, indent=1), encoding="utf-8")
         result = judged(self.folder)
-        result.update(commit=self.machine.commit, scripts=self.machine.scripts, machine=self.machine.size, took_min=round((time.monotonic() - begin) / 60, 1),
+        result.update(**{name: plan[name] for name in OF_THE_PROGRAM}, scripts=self.machine.scripts, machine=self.machine.size, took_min=round((time.monotonic() - begin) / 60, 1),
                       when=time.strftime("%F %T"), trial=bool(plan.get("trial")))
         for line in judge_runs.words(result):
             say(f"JUDGE {plan['name']}: {line}")
@@ -1153,9 +1225,14 @@ def desktop_gone() -> list[str]:
     return gone
 
 
+def clean_tree(repo: Path) -> str:
+    """The Git tree of the files there, or nothing when they are not exactly those of a commit."""
+    return evidence_rule().clean_tree(repo)
+
+
 def not_as_promised(args: argparse.Namespace) -> str | None:
     """Why a real run would say nothing here: these are not the files of the commit, or it is another computer."""
-    tree = call(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-C", str(args.repo), "rev-parse", "HEAD^{tree}"]).stdout.strip()
+    tree = clean_tree(args.repo)
     if not args.tree or tree != args.tree:
         return f"the files in {args.repo} are {tree or 'in no commit'}, and those of {args.commit} are {args.tree}"
     if meminfo()["MemTotal"] not in MEMORY_MIB or os.cpu_count() != PROCESSORS:
@@ -1181,7 +1258,7 @@ def do(args: argparse.Namespace) -> int:
     if not observe.stay_in_memory():
         print("the observers cannot stay in memory", file=sys.stderr)
         return 3
-    machine = Machine(args.commit, args.downloads, args.repo, args.scripts)
+    machine = Machine(args.commit, args.downloads, args.repo, args.scripts, args.tree)
     say(f"the computer: {meminfo()['MemTotal']} MiB, {os.cpu_count()} processors, Linux {os.uname().release}; "
         f"all yards {machine.shared:.0f} MiB, the line {machine.line:.0f}, guaranteed {machine.part:.0f}")
     # The builds come first, so that the quiet time is as quiet as the computer can be.
@@ -1246,6 +1323,8 @@ def main() -> int:
         one = orders.add_parser(name)
         one.add_argument("--logs", type=Path, required=True)
         one.add_argument("--commit")
+        one.add_argument("--archive", type=lambda file: hashlib.sha256(Path(file).read_bytes()).hexdigest(), metavar="FILE",
+                         help="the archive of the release. Without it nothing says that the runs had these bytes")
         if name == "next":
             one.add_argument("--minutes", type=float, default=180)
     one = orders.add_parser("unpack")
@@ -1264,9 +1343,9 @@ def main() -> int:
             print(f"{run['name']}\t{run['minutes']:.0f} min")
         print(f"for each start of the machine\t{MINUTES_AROUND} min")
     elif args.order == "next":
-        print(" ".join(missing(read_results(args.logs, args.commit)[0], args.minutes)))
+        print(" ".join(missing(read_results(args.logs, args.commit, args.archive)[0], args.minutes)))
     else:
-        results, quiet = read_results(args.logs, args.commit)
+        results, quiet = read_results(args.logs, args.commit, args.archive)
         for name in dict.fromkeys([*BY_NAME, *results]):
             # All of them, so that a run that failed does not disappear behind one that passed later.
             for done in results.get(name, []):

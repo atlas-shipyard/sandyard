@@ -320,7 +320,7 @@ fn prepare_small_project(owner: &Owner) {
 
 /// A short release-build run for profiling. Never judge percentiles on this sample.
 #[test]
-#[ignore = "three prepared starts for profiling"]
+#[ignore = "not in ci.yml: only by hand, three prepared starts for profiling"]
 fn profile_starts() {
     let owner = Owner::new().expect("yard environment unavailable");
     prepare_small_project(&owner);

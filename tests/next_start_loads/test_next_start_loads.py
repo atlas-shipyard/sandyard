@@ -676,6 +676,60 @@ class NextStartLoadsTests(unittest.TestCase):
             self.assertTrue(status4["endpoint_seen_before_stop"])
             self.assertEqual(status4["stop_reason"], "endpoint_reached")
 
+            # 5. A startup read crosses the marker. Only resume it once the
+            # recorder has actually seen it pending, whatever the host speed.
+            pending = '17 pread64(27</home/yard/.codex/queue_1.sqlite-wal>,  <unfinished ...>\n'
+            resumed = '17 <... pread64 resumed>"X", 1, 0) = 1\n'
+            trace = tmp / "startup.log"
+            seen = tmp / "seen"
+            script = (
+                raw_stdin_setup
+                + f"p = pathlib.Path({str(trace)!r})\n"
+                + f"p.write_text({pending!r})\n"
+                + "print('Yard ready: test Dark mode', flush=True)\n"
+                + f"while not pathlib.Path({str(seen)!r}).exists():\n"
+                + "    if select.select([0], [], [], 0.05)[0]: sys.exit(42)\n"
+                + f"with p.open('a') as f: f.write({resumed!r})\n"
+                + "assert wait_ctrl_c()\n"
+                + f"with p.open('a') as f: f.write({pending!r})\n"
+            )
+
+            def run_trace() -> tuple[int | None, str, dict]:
+                return pc_suite.run_in_pty(
+                    [sys.executable, "-u", "-c", script],
+                    cwd=tmp, env=env, settle_seconds=2.0, max_seconds=10.0,
+                    sandyard_bin=Path("/bin/true"), yard_name="test-yard",
+                    completion_endpoint={"kind": "screen", "marker": "Darkmode"},
+                    trace_log_path=trace, post_marker_settle_seconds=0,
+                )
+
+            parse = strace_parser.parse_strace_log
+
+            def observe(text, **kwargs):
+                parsed = parse(text, **kwargs)
+                if parsed["unfinished_file_syscalls"]:
+                    seen.touch()
+                return parsed
+
+            with mock.patch.object(strace_parser, "parse_strace_log", observe):
+                rc, out, status = run_trace()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(status["stop_reason"], "endpoint_reached")
+            self.assertEqual(trace.read_text(), pending + resumed + pending)
+            self.assertEqual(pc_suite.startup_trace(trace, status), pending + resumed)
+            trace.write_text(pending + resumed.replace("X", "Y"))
+            with self.assertRaisesRegex(RuntimeError, "startup trace changed"):
+                pc_suite.startup_trace(trace, status)
+
+            # 6. Never silently drop the pending read or wait forever.
+            seen.unlink()
+            with mock.patch.object(pc_suite, "TRACE_DRAIN_SECONDS", 0.35):
+                rc, out, status = run_trace()
+            self.assertEqual(rc, 42, out)
+            self.assertEqual(status["stop_reason"], "unfinished_trace")
+            self.assertFalse(status["timed_out"])
+            self.assertEqual(pc_suite.startup_trace(trace, status), pending)
+
     def test_explicit_reset_outcomes_wrong_type_and_strict_lists(self) -> None:
         # 1. Reset file replaced by a directory is NOT "removed" -> red
         d_dir = make_passing_suite("x86_64")

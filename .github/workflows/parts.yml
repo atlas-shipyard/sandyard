@@ -1,0 +1,111 @@
+# The checks of ci.yml in parts that run side by side, because one job takes hours. tests/ci/parts.py reads the
+# steps from ci.yml and says which part runs which of them, so there is only one list of steps. Checkout and
+# cache are here once more, because only GitHub can run them. `python3 tests/ci/parts.py list` shows the parts.
+#
+# A build of a branch starts only when a person asks for it: `gh workflow run parts.yml --ref BRANCH`, once
+# for each finished part, after ci.yml has passed in the Ubuntu machine. With `-f system=ubuntu-26.04` it
+# runs on that release. Its answer has a name of its own, so it never stands for the one of 24.04.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      system:
+        description: The Ubuntu release. A push to main always takes 24.04.
+        type: choice
+        options: [ubuntu-24.04, ubuntu-26.04]
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.system || 'ubuntu-24.04' }}
+  cancel-in-progress: true
+
+jobs:
+  # A merge whose files are exactly those of its second parent, the last commit of the pull request, needs no tests
+  # again when the newest run of all parts for that commit on 24.04 is green. Without a clear answer, everything runs.
+  # The three conditions with `refs/heads/main` keep this to a push there: the files of every other event are only
+  # proposed, so they do not get the token of this job, and its answer could not leave out any part of them.
+  before:
+    name: Are the tests needed?
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # To read the earlier runs.
+      actions: read
+    outputs:
+      unneeded: ${{ steps.look.outputs.unneeded }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # With the parents of a merge.
+          fetch-depth: 2
+
+      - name: Look for the run of the same files
+        id: look
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: /usr/bin/python3 -B tests/ci/parts.py inherit
+
+  part:
+    needs: before
+    if: ${{ !cancelled() && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.before.outputs.unneeded == 'true') }}
+    name: Part ${{ matrix.part }} (${{ inputs.system || 'ubuntu-24.04' }})
+    runs-on: ${{ inputs.system || 'ubuntu-24.04' }}
+    timeout-minutes: 150
+    strategy:
+      # Each part says what is red in it.
+      fail-fast: false
+      matrix:
+        part: [checks, walls, prove, memory, tasks, yards]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache the dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/debug/build/
+          # What one release has built does not have to run on the other.
+          key: ${{ inputs.system || 'ubuntu-24.04' }}-cargo-dependencies-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+
+      - name: Python can read the list of steps
+        run: |
+          /usr/bin/python3 -c 'import yaml' || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends python3-yaml >/dev/null
+          }
+
+      - name: Run the steps of this part
+        run: /usr/bin/python3 -B tests/ci/parts.py run ${{ matrix.part }}
+
+  # One answer for all parts, with the name that the one job had. A rule of the repository can ask for it.
+  check:
+    name: Format, clippy, test, and deny (${{ inputs.system || 'ubuntu-24.04' }})
+    needs: [before, part]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every part has passed
+        env:
+          UNNEEDED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.before.outputs.unneeded == 'true' }}
+          RESULT: ${{ needs.part.result }}
+        run: |
+          echo "All parts together: $RESULT. No tests needed: $UNNEEDED"
+          if [[ "$UNNEEDED" == true ]]; then test "$RESULT" = skipped; else test "$RESULT" = success; fi
