@@ -1248,9 +1248,9 @@ struct Identity {
     needs: Option<u32>,
 }
 
-/// This Sandyard can work with every yard that needs no more than this version: 7 is 0.7, and 1002
+/// This Sandyard can work with every yard that needs no more than this version: 8 is 0.8, and 1002
 /// would be 1.2.
-const KNOWN: u32 = 7;
+const KNOWN: u32 = 8;
 /// The code of the refusal of every other yard.
 pub(crate) const NEEDS_NEWER: &str = "newer-version-needed";
 

@@ -383,12 +383,12 @@ impl Inventory {
                 "Socket files work in yards here (only sockets made inside this yard)."
             } else if self.sockets_blocked_by_agent {
                 if full_workarounds {
-                    "Socket files: They are blocked here because this yard runs OMP. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx."
+                    "Socket files: They are blocked here because this yard runs OMP. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx and other tools."
                 } else {
                     "Socket files: They are blocked here (OMP). See yard.json for workarounds."
                 }
             } else if full_workarounds {
-                "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx."
+                "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx and other tools."
             } else {
                 "Socket files: They are blocked here. See yard.json for workarounds."
             };

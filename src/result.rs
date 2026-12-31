@@ -186,7 +186,8 @@ fn facts(
                 files_more: report.more_uncommitted,
                 hidden: report.left.hidden,
                 nested: report.left.nested,
-                unfinished: report.left.unfinished,
+                unfinished: report.left.unfinished
+                    || crate::work::has_more_to_do(&layout.copy_dir).unwrap_or(true),
                 ignored: report.left.ignored,
             }),
         },
@@ -491,7 +492,10 @@ impl Stamp {
             facts: siblings::Facts::of(layout).ok()?,
             tip: owner_tip(&meta).ok()?,
             cut: siblings::Cut::of(&meta.place.common_dir).ok(),
-            shown: shown.ok().map(|shown| shown.stdout),
+            shown: shown
+                .ok()
+                .filter(|git| git.status_code == 0)
+                .map(|git| git.stdout),
             test: record::read(layout).ok(),
             meta,
         })
@@ -954,6 +958,7 @@ pub(crate) mod tests {
             time: Timestamp::from_unix_ms(9_000),
             reason,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code,
             nono_audit,
         }
@@ -1174,6 +1179,30 @@ pub(crate) mod tests {
         let said = text(&result);
         assert!(said.contains("  blocked  2 (connections)\n"), "{said}");
         assert!(!said.contains(crate::work::UNFINISHED_LINE), "{said}");
+    }
+
+    #[test]
+    fn a_copy_lost_after_counting_never_looks_finished() {
+        let case = Case::new();
+        let mut layout = case.layout.clone();
+        let limits = YardLimits::default();
+        let counted = lend(&layout, &case.lock, &limits, &no_walls(), true, count).unwrap();
+        let unfinished = |layout: &YardLayout| {
+            facts(&case.paths, &case.project, layout, counted.clone())
+                .unwrap()
+                .not_committed
+                .unwrap()
+                .unfinished
+        };
+        assert!(!unfinished(&layout));
+        layout.copy_dir.push("missing");
+        assert_eq!(
+            crate::work::has_more_to_do(&layout.copy_dir)
+                .unwrap_err()
+                .kind,
+            RefusalKind::UnsafeFolder
+        );
+        assert!(unfinished(&layout));
     }
 
     /// `diff`, `result` and `delete` must never say different things about what goes with the yard.
@@ -1796,6 +1825,7 @@ pub(crate) mod tests {
             time: Timestamp::from_unix_ms(9_000),
             reason: EndReason::MemoryLimitExceeded,
             memory_cause: Some(MemoryCause::ForOtherYards),
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         };
@@ -1851,6 +1881,7 @@ pub(crate) mod tests {
                         time: Timestamp::from_unix_ms(2_000),
                         reason,
                         memory_cause: Some(MemoryCause::OwnLimit),
+                        memory_unwritten: None,
                         exit_code: None,
                         nono_audit: NonoAuditStatus::Intact,
                     },
@@ -2814,6 +2845,27 @@ pub(crate) mod tests {
             assert_eq!((result.commits, result.on_your_branch), (1, Some(false)));
             assert_eq!(looks, LOOKS.min(moves + 1), "{moves}");
         }
+    }
+
+    #[test]
+    fn a_failed_git_query_leaves_no_review_in_the_stamp() {
+        let case = Case::new();
+        let tip = case.agent("one");
+        review(&case.layout, &case.lock);
+        let base = case.git.head(&case.git.owner);
+        let shown = || Stamp::of(&case.layout).unwrap().shown;
+        assert_eq!(shown(), Some(format!("{base}\n{tip}\n").into_bytes()));
+
+        let repo = &case.layout.review_repo_dir;
+        case.git
+            .must(repo, &["update-ref", "-d", "refs/heads/review"]);
+        let failed = SafeGit::own(repo)
+            .args(["rev-parse", "refs/heads/base", "refs/heads/review"])
+            .run()
+            .unwrap();
+        assert_eq!(failed.status_code, 128);
+        assert!(failed.stdout.starts_with(format!("{base}\n").as_bytes()));
+        assert_eq!(shown(), None);
     }
 
     /// The stamp has the two commits of the review, so nobody asks for them again.

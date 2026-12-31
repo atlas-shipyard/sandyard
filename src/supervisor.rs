@@ -35,6 +35,7 @@ pub mod closed;
 pub mod delivery;
 use delivery::{Delivery, Next, Source};
 
+use crate::conda::{OpenPixi, PixiStart};
 use crate::control::{ControlListener, ControlRequest, ControlResponse};
 use crate::copy::create_initial_copy;
 use crate::doorway::{
@@ -49,8 +50,8 @@ use crate::folders::{
     remove_child, remove_dir_no_follow,
 };
 use crate::hints::{
-    MAX_HINTS, Moment, blocked_hint, format_owner_hint_at, is_about, same_server,
-    write_agent_blocked_file_at,
+    MAX_HINTS, Moment, blocked_hint, format_owner_hint_at, is_about, is_no_refusal,
+    is_npm_registry, npm_apt_hint, same_server, write_agent_blocked_file_at,
 };
 use crate::keys::{KeysHold, hold_key_metadata};
 use crate::log::{LogWriter, note_first_reason, open_run_log, record_event};
@@ -80,6 +81,7 @@ use crate::run::texts::{
 };
 
 use crate::presets::codex::{is_release, open_release, release_to_show};
+use crate::presets::refuse_program_in_the_project;
 use crate::run::throwaway::note_left;
 use crate::service::{
     forget_yard_service, read_start_spec, service_result, stop_yard_service, unit_name_for_run,
@@ -95,7 +97,7 @@ use crate::terminal::{
     TerminalSession, YardEnd, create_supervisor_io, has_reader, wait, wait_in_time, watch,
     write_port_opened, write_refusal_best_effort,
 };
-use crate::tools::{Owner, validate_tool_dirs};
+use crate::tools::{Owner, refuse_tools_in_the_project, validate_tool_dirs};
 use crate::types::{
     AgentStatus, AllowedServer, BlockedHint, CheckedDir, CheckedFile, CheckedHandle, ClosedReason,
     ConnectionDecision, DeliveryStatus, EndReason, EventSource, FilterSpec,
@@ -1097,6 +1099,18 @@ fn guide_error(_: io::Error) -> Refusal {
     internal("Could not refresh the yard guide.")
 }
 
+/// What the owner sees after a step has failed while the answer about `pixi` was still missing: that
+/// `pixi` is wrong, or else what the step has said. The step may have set another `end` than a refusal.
+fn pixi_first(proven: SandyardResult<()>, later: Refusal, end: &mut EndReason) -> Refusal {
+    match proven {
+        Err(refusal) if refusal.kind == RefusalKind::PixiVerificationFailed => {
+            *end = EndReason::StartRefused;
+            refusal
+        }
+        _ => later,
+    }
+}
+
 struct Supervisor<'a> {
     /// A program of the yard was still there after the last wait for it. See [`wait_until_alone`].
     left_behind: bool,
@@ -1262,6 +1276,7 @@ impl Supervisor<'_> {
                     time: Timestamp::now(),
                     reason: self.start_failure,
                     memory_cause: None,
+                    memory_unwritten: None,
                     exit_code: None,
                     nono_audit: NonoAuditStatus::Unavailable { detail },
                 });
@@ -1270,6 +1285,7 @@ impl Supervisor<'_> {
                         reason: self.start_failure,
                         memory_cause: None,
                         memory_held: None,
+                        memory_unwritten: None,
                         exit_code: None,
                         signal: None,
                         nono_audit: NonoAuditStatus::Unavailable {
@@ -1412,7 +1428,26 @@ impl Supervisor<'_> {
     /// check `nono`'s record, and end as `SupervisorError`. In a yard that already exists, a
     /// finished copy stays on `Err` and the next start uses it; only a new yard is removed as a
     /// whole.
+    ///
+    /// The checksum of `pixi` is computed beside these steps. A step can fail before the answer is
+    /// there, and which refusal the owner sees must not depend on which was faster. So the answer
+    /// still counts first, as if it had been there before the step.
     fn start(&mut self) -> SandyardResult<Yard> {
+        let mut pixi = None;
+        let later = match self.start_beside_pixi(&mut pixi) {
+            Ok(yard) => return Ok(yard),
+            // The parts of the yard were dropped with it, so nothing of it waits here.
+            Err(later) => later,
+        };
+        let Some(pixi) = pixi else {
+            return Err(later);
+        };
+        let proven = self.interruptible(|| pixi.proven());
+        Err(pixi_first(proven, later, &mut self.start_failure))
+    }
+
+    /// `unproven` holds `pixi` from the moment when its answer counts until that answer is there.
+    fn start_beside_pixi(&mut self, unproven: &mut Option<OpenPixi>) -> SandyardResult<Yard> {
         let rules = &self.spec.effective_rules.rules;
         verify_membership(
             &self.spec.run_id,
@@ -1476,9 +1511,9 @@ impl Supervisor<'_> {
         if let Some(why) = self.agent.as_ref().and_then(|agent| agent.left_out) {
             let _ = self.session.send_test_notice(&closed::without_env(why));
         }
-        let (copy_result, nono_result, pixi_result) = thread::scope(|scope| {
+        let pixi_result = PixiStart::begin();
+        let (copy_result, nono_result) = thread::scope(|scope| {
             let nono_check = scope.spawn(locate_and_verify_nono);
-            let pixi_check = scope.spawn(crate::conda::locate_and_verify_pixi);
             let copy = during_start(Some(watch), || {
                 if self.agent.is_some() {
                     // The duplicate is the one that is tested. Nothing new comes into it.
@@ -1489,17 +1524,18 @@ impl Supervisor<'_> {
             let nono = nono_check
                 .join()
                 .unwrap_or_else(|_| Err(internal("nono check stopped unexpectedly.")));
-            let pixi = pixi_check
-                .join()
-                .unwrap_or_else(|_| Err(internal("pixi check stopped unexpectedly.")));
-            (copy, nono, pixi)
+            (copy, nono)
         });
         drop(shown);
         copy_result?;
         self.prepared(Step::Copy)?;
 
         let nono = nono_result?;
-        let pixi = pixi_result?;
+        // Open, with the right owner and rights. Its checksum may still be missing, and nothing below
+        // runs it or reads it. The wall mounts this open file, and the starter compares the mount
+        // with it.
+        let pixi = self.interruptible(|| pixi_result?.opened())?;
+        let pixi = unproven.insert(pixi);
         if self.spec.mode == RunMode::WaitedFor {
             let tips =
                 self.interruptible(|| start_tips_of_the_copy(&self.spec, &nono, &self.run_dir));
@@ -1514,8 +1550,12 @@ impl Supervisor<'_> {
         }
         self.handle_pending_control(None)?;
         self.sync_denied_from_disk(None, false)?;
-        let (plan, sockets) =
-            self.plan(&nono, &pixi, &programs_dir()?, crate::socket_wall::decide)?;
+        let (plan, sockets) = self.plan(
+            &nono,
+            pixi.file(),
+            &programs_dir()?,
+            crate::socket_wall::decide,
+        )?;
         let guide = LiveGuide::new(
             &self.spec,
             &plan,
@@ -1586,6 +1626,14 @@ impl Supervisor<'_> {
         let state = File::from(link.open_record_folder(wall.pid())?);
         let record = NonoRecord::new(state.try_clone().map_err(error)?.into());
         self.prepared(Step::Record)?;
+
+        // The command waits for this. The yard is complete, but in it only nono and the starter run,
+        // and the starter starts nothing before `start_command_proven`. All looks that must come
+        // last still come after it.
+        let pixi = unproven
+            .take()
+            .ok_or_else(|| internal("Nobody has checked pixi."))?;
+        self.interruptible(|| pixi.proven())?;
 
         // Nothing else would notice this before the command runs. The starter outlives bubblewrap
         // only for a moment, but that is enough to start the command.
@@ -1920,12 +1968,16 @@ impl Supervisor<'_> {
         let (tool_dirs, shown_dirs) = if shows_nothing {
             (Vec::new(), Vec::new())
         } else {
-            let owner = Owner::from_env(paths)?;
+            let owner = Owner::from_env(paths)?.starting_in(project);
             // Each folder of `--read-only` is opened here once, and the yard gets that handle.
             let open = |folder: &PathBuf| owner.open_read_only(folder, project);
             let mut tool_dirs = validate_tool_dirs(&rules.tool_dirs, &owner)?;
+            refuse_tools_in_the_project(&tool_dirs, &owner)?;
             if let Some(release) = &release {
                 tool_dirs.push(open_release(&owner, release)?);
+            }
+            if let (Some(preset), Some(program)) = (preset, self.spec.command.first()) {
+                refuse_program_in_the_project(preset, program.as_ref(), &tool_dirs, &owner)?;
             }
             // The wall mounts outer folders first. Keep the owner's search order in the rules.
             tool_dirs.sort_by(|a, b| a.path().cmp(b.path()));
@@ -3854,6 +3906,7 @@ impl Supervisor<'_> {
             time: Timestamp::now(),
             reason,
             memory_cause,
+            memory_unwritten: None,
             exit_code,
             nono_audit: nono_audit.clone(),
         });
@@ -3863,6 +3916,7 @@ impl Supervisor<'_> {
             reason,
             memory_cause,
             memory_held,
+            memory_unwritten: None,
             exit_code,
             signal: None,
             nono_audit,
@@ -4382,6 +4436,10 @@ struct Journal {
     errors: Option<File>,
     /// Events that wait in memory between [`Self::hold`] and [`Self::release`].
     held: Option<Vec<LogEvent>>,
+    /// A request to the npm registry came without the proxy sign-in.
+    npm_no_sign_in: bool,
+    /// The npm registry later got past that sign-in: it was allowed, or refused for another reason.
+    npm_got_through: bool,
 }
 
 impl Journal {
@@ -4451,6 +4509,7 @@ impl Journal {
 
     fn write(&mut self, mut event: LogEvent) -> SandyardResult<()> {
         self.name_the_route(&mut event);
+        self.note_npm(&event);
         let hint = blocked_hint(&event, &self.servers);
         let from_nono = matches!(
             event,
@@ -4630,7 +4689,41 @@ impl Journal {
         // The filter has ended, and all its events are read.
         let nameless = self.tell_nameless();
         let told = self.tell_waiting();
-        read.and(nameless).and(told)
+        let npm = self.tell_npm_hint();
+        read.and(nameless).and(told).and(npm)
+    }
+
+    /// Remembers whether the npm registry stopped at the proxy sign-in, or got past it.
+    fn note_npm(&mut self, event: &LogEvent) {
+        let LogEvent::Connection {
+            host,
+            port: 443,
+            decision,
+            rule,
+            source,
+            ..
+        } = event
+        else {
+            return;
+        };
+        if !is_npm_registry(host) {
+            return;
+        }
+        match decision {
+            ConnectionDecision::Allowed => self.npm_got_through = true,
+            ConnectionDecision::Blocked if is_no_refusal(*source, rule) => {
+                self.npm_no_sign_in = true;
+            }
+            ConnectionDecision::Blocked => self.npm_got_through = true,
+        }
+    }
+
+    /// One hint, and only when nothing later showed that a program signed in.
+    fn tell_npm_hint(&mut self) -> SandyardResult<()> {
+        if self.npm_no_sign_in && !self.npm_got_through {
+            self.tell(npm_apt_hint())?;
+        }
+        Ok(())
     }
 }
 
@@ -5654,6 +5747,25 @@ mod tests {
         assert!(Route::from_name("bad/name").is_none());
         assert!(ReadOnlyFolder::from_place(Path::new("/var/ro/..")).is_none());
         assert!(crate::guidance::SyncedRef::new("refs/sandyard/yours/../hidden").is_none());
+    }
+
+    /// A guide that cannot be made ends the run as a fault of the supervisor. A wrong `pixi` was
+    /// checked before it, so it is a refusal all the same.
+    #[test]
+    fn a_wrong_pixi_is_a_refusal_whatever_end_a_later_step_has_set() {
+        let refusal = |kind| Refusal::new(kind, "planted");
+        let later = || guide_error(invalid_guide());
+        let wrong = refusal(RefusalKind::PixiVerificationFailed);
+        let stopped = refusal(RefusalKind::InternalError);
+        for (proven, seen, reason) in [
+            (Err(wrong.clone()), wrong, EndReason::StartRefused),
+            (Err(stopped), later(), EndReason::SupervisorError),
+            (Ok(()), later(), EndReason::SupervisorError),
+        ] {
+            let mut end = EndReason::SupervisorError;
+            assert_eq!(pixi_first(proven, later(), &mut end), seen);
+            assert_eq!(end, reason);
+        }
     }
 
     /// The yard was the only one of its project at the start. Another yard can come while it runs,
@@ -7540,6 +7652,109 @@ mod tests {
         }
     }
 
+    fn connection(host: &str, decision: ConnectionDecision, rule: &str) -> LogEvent {
+        LogEvent::Connection {
+            time: Timestamp::from_unix_ms(0),
+            source: EventSource::Nono,
+            host: host.to_owned(),
+            port: 443,
+            decision,
+            rule: rule.to_owned(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
+        }
+    }
+
+    /// npm 9.2 never signs in, so the run ends with one hint. A later request that got through, or
+    /// another server, or another refusal, keeps today's hints.
+    #[test]
+    fn npm_registry_sign_in_gives_one_hint_unless_a_later_request_got_through() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let npm = |journal: &mut Journal| {
+            journal.tell_waiting().unwrap();
+            journal.tell_npm_hint().unwrap();
+        };
+
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut once = journal(dir.path());
+        once.add(connection(
+            "registry.npmjs.org",
+            ConnectionDecision::Blocked,
+            "no-sign-in",
+        ))
+        .unwrap();
+        once.add(connection(
+            "Registry.npmjs.org.",
+            ConnectionDecision::Blocked,
+            "no-sign-in",
+        ))
+        .unwrap();
+        npm(&mut once);
+        assert_eq!(once.hints.len(), 1, "{:?}", once.hints);
+        assert!(once.hints[0].reason.contains("npm 9.2"), "{:?}", once.hints);
+        assert!(
+            once.hints[0].reason.contains("sudo npm install -g npm@10"),
+            "{:?}",
+            once.hints
+        );
+        once.tell_npm_hint().unwrap();
+        assert_eq!(once.hints.len(), 1, "{:?}", once.hints);
+
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut other = journal(dir.path());
+        other
+            .add(connection(
+                "shop.example",
+                ConnectionDecision::Blocked,
+                "no-sign-in",
+            ))
+            .unwrap();
+        npm(&mut other);
+        assert!(other.hints.is_empty(), "{:?}", other.hints);
+
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut allowed = journal(dir.path());
+        allowed
+            .add(connection(
+                "registry.npmjs.org",
+                ConnectionDecision::Blocked,
+                "no-sign-in",
+            ))
+            .unwrap();
+        allowed
+            .add(connection(
+                "registry.npmjs.org",
+                ConnectionDecision::Allowed,
+                "on-list",
+            ))
+            .unwrap();
+        npm(&mut allowed);
+        assert!(allowed.hints.is_empty(), "{:?}", allowed.hints);
+
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut listed = journal(dir.path());
+        listed
+            .add(connection(
+                "registry.npmjs.org",
+                ConnectionDecision::Blocked,
+                "no-sign-in",
+            ))
+            .unwrap();
+        listed
+            .add(connection(
+                "registry.npmjs.org",
+                ConnectionDecision::Blocked,
+                "nono",
+            ))
+            .unwrap();
+        npm(&mut listed);
+        assert_eq!(listed.hints.len(), 1, "{:?}", listed.hints);
+        assert_eq!(listed.hints[0].reason, "Not on the list.");
+        assert!(!listed.hints[0].reason.contains("npm 9.2"));
+    }
+
     /// The filter reports some refusals before it knows the server, and only nono's record has the
     /// name. Whichever comes first, each is in the log once, and none is missing.
     #[test]
@@ -8489,6 +8704,7 @@ mod tests {
             time: Timestamp::from_unix_ms(0),
             reason,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Truncated { detail },
         };
@@ -10252,6 +10468,7 @@ mod tests {
                     reason: s.start_failure,
                     memory_cause: None,
                     memory_held: None,
+                    memory_unwritten: None,
                     exit_code: None,
                     signal: None,
                     nono_audit: NonoAuditStatus::Unavailable { detail: err.code },

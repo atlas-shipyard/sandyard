@@ -1056,7 +1056,7 @@ fn internal(e: impl std::fmt::Display) -> Refusal {
 struct RawDoc {
     allowed_servers: Option<Spanned<Vec<Spanned<String>>>>,
     own_addresses: Option<Vec<String>>,
-    tool_dirs: Option<Vec<String>>,
+    tool_dirs: Option<Spanned<Vec<Spanned<String>>>>,
     limits: Option<Table>,
     shared: Option<Table>,
 }
@@ -1131,6 +1131,11 @@ fn apply_toml(rules: &mut Rules, text: &str, is_yard: bool) -> SandyardResult<Op
         rules.own_addresses.push(ip);
     }
     if let Some(list) = raw.tool_dirs {
+        let list: Vec<String> = list
+            .into_inner()
+            .into_iter()
+            .map(Spanned::into_inner)
+            .collect();
         for entry in &list {
             let up = Path::new(entry)
                 .components()
@@ -1371,45 +1376,65 @@ fn add_server(
 
     let quote = |s: &AllowedServer| format!("\"{}\"", s.to_string().trim_end_matches(":443"));
     let new = quote(server);
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = text.to_owned();
-    if let Some(ListPlace { list, entries }) = place {
+    let out = if let Some(ListPlace { list, entries }) = place {
         let last = entries.last().map(|(span, _)| span.clone());
-        let close = list.end - 1;
-        let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let line = line_start(close);
-        if line > list.start && text[line..close].trim().is_empty() {
-            // The closing bracket has its own line. The new entry gets one too, above it.
-            let (mut indent, mut missing_comma) = ("  ", None);
-            if let Some(last) = last {
-                let entry_line = &text[line_start(last.start)..last.start];
-                indent = &entry_line[..entry_line.len() - entry_line.trim_start().len()];
-                let mut after = text[last.end..close].lines();
-                let comma = after.any(|l| l.split('#').next().is_some_and(|l| l.contains(',')));
-                missing_comma = (!comma).then_some(last.end);
-            }
-            out.insert_str(line, &format!("{indent}{new},{newline}"));
-            if let Some(at) = missing_comma {
-                out.insert(at, ',');
-            }
-        } else {
-            let before = text[..close].trim_end();
-            let separator = match before.as_bytes().last() {
-                Some(b'[') => "",
-                Some(b',') => " ",
-                _ => ", ",
-            };
-            out.insert_str(before.len(), &format!("{separator}{new}"));
-        }
+        insert_into_list(text, list, last, &new)
     } else {
-        // The top is the one place that is never inside a table. A byte order mark stays first.
-        let top = if text.starts_with('\u{feff}') { 3 } else { 0 };
         let all: Vec<_> = old.allowed_servers.iter().map(quote).collect();
-        let line = format!("allowed_servers = [{}]{newline}", all.join(", "));
-        out.insert_str(top, &line);
-    }
+        insert_at_top(text, &format!("allowed_servers = [{}]", all.join(", ")))
+    };
     check_edit(text, &out, &old.allowed_servers, is_yard)?;
     Ok((out, is_new_list))
+}
+
+fn newline_of(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// Puts a line at the top, the one place that is never inside a table. A byte order mark stays first.
+fn insert_at_top(text: &str, line: &str) -> String {
+    let top = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let mut out = text.to_owned();
+    out.insert_str(top, &format!("{line}{}", newline_of(text)));
+    out
+}
+
+/// Puts `new` behind the last entry of a list. `list` is the place of the list with its brackets,
+/// and `last` the one of its last entry.
+fn insert_into_list(
+    text: &str,
+    list: Range<usize>,
+    last: Option<Range<usize>>,
+    new: &str,
+) -> String {
+    let mut out = text.to_owned();
+    let close = list.end - 1;
+    let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line = line_start(close);
+    if line > list.start && text[line..close].trim().is_empty() {
+        // The closing bracket has its own line. The new entry gets one too, above it.
+        let (mut indent, mut missing_comma) = ("  ", None);
+        if let Some(last) = last {
+            let entry_line = &text[line_start(last.start)..last.start];
+            indent = &entry_line[..entry_line.len() - entry_line.trim_start().len()];
+            let mut after = text[last.end..close].lines();
+            let comma = after.any(|l| l.split('#').next().is_some_and(|l| l.contains(',')));
+            missing_comma = (!comma).then_some(last.end);
+        }
+        out.insert_str(line, &format!("{indent}{new},{}", newline_of(text)));
+        if let Some(at) = missing_comma {
+            out.insert(at, ',');
+        }
+    } else {
+        let before = text[..close].trim_end();
+        let separator = match before.as_bytes().last() {
+            Some(b'[') => "",
+            Some(b',') => " ",
+            _ => ", ",
+        };
+        out.insert_str(before.len(), &format!("{separator}{new}"));
+    }
+    out
 }
 
 /// Finds the byte offset of the first comma outside `#` comments within `text[range]`.
@@ -1558,17 +1583,22 @@ fn check_edit(
 ) -> SandyardResult<()> {
     let mut rules = Rules::default();
     apply_toml(&mut rules, new, is_yard)?;
-    let others = |text: &str| -> SandyardResult<Table> {
-        let mut table: Table = text.parse().map_err(internal)?;
-        table.remove("allowed_servers");
-        Ok(table)
-    };
-    if rules.allowed_servers != servers || others(old)? != others(new)? {
+    if rules.allowed_servers != servers || !same_besides(old, new, "allowed_servers")? {
         return Err(internal(
             "The server list could not be updated. The rules file is unchanged.",
         ));
     }
     Ok(())
+}
+
+/// Whether both texts have the same settings, apart from the one with this name at the top.
+fn same_besides(old: &str, new: &str, name: &str) -> SandyardResult<bool> {
+    let others = |text: &str| -> SandyardResult<Table> {
+        let mut table: Table = text.parse().map_err(internal)?;
+        table.remove(name);
+        Ok(table)
+    };
+    Ok(others(old)? == others(new)?)
 }
 
 fn yard_note_subject(yard: Option<&YardId>) -> String {
@@ -1799,8 +1829,8 @@ fn kept_warning(file: &Path) -> Option<String> {
     };
     if meta.is_file() {
         Some(format!(
-            "{place:?} exists beside {file:?}. It may be a leftover version from an `allow` or \
-             `deny` that did not finish, and it can hold another edit. Compare it with {file:?}, \
+            "{place:?} exists beside {file:?}. It may be a leftover version from an `allow`, \
+             `deny` or `tools add` that did not finish, and it can hold another edit. Compare it with {file:?}, \
              if that file is there, put what you need into {file:?}, and move {place:?} away."
         ))
     } else {
@@ -1838,8 +1868,8 @@ fn refuse_kept(dir: &File, file: &Path) -> SandyardResult<()> {
         Ok(_) => {
             let place = file.with_file_name(name);
             let what = format!(
-                "{place:?} is another version of {file:?}. It is from an `allow` or `deny` that did not \
-                 come to its end, and it can hold what somebody else saved at that moment."
+                "{place:?} is another version of {file:?}. It is from an `allow`, `deny` or `tools add` that \
+                 did not come to its end, and it can hold what somebody else saved at that moment."
             );
             Err(refuse(what).with_hint(format!(
                 "Compare it with {file:?}, if that file is there, and put what you need into that one. \
@@ -1932,24 +1962,57 @@ fn write_allowed_locked(
     after_half: impl FnOnce() -> std::io::Result<()>,
 ) -> SandyardResult<()> {
     let is_yard = inherited.is_some();
-
-    let name = file.file_name().unwrap_or_default();
-    let mut temp_name = OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(".tmp");
-    let temp = pinned(dir).join(&temp_name);
-    remove_leftover(file, &temp_name, &temp)?;
-    refuse_kept(dir, file)?;
-    let old = read_rules(dir, file, is_yard).map_err(at(file))?;
-    let mode = kept_mode(dir, name);
+    let old = read_to_change(dir, file, is_yard)?;
     let (new, is_new_list) = add_server(old.as_deref().unwrap_or_default(), server, inherited)
-        .map_err(|e| {
-            e.with_hint(format!(
-                "Correct {}, then run the command again.",
-                shown_path(file)
-            ))
-        })?;
+        .map_err(|e| to_correct(file, e))?;
+    replace_rules(dir, file, old.as_deref(), &new, after_half)?;
+    if is_yard && is_new_list {
+        eprintln!(
+            "sandyard: note: {} now has its own allowed_servers list, so a later `sandyard allow --global SERVER` will not add servers to it.",
+            yard_note_subject(yard)
+        );
+    }
+    Ok(())
+}
 
+/// The rules file `file` as it is now, for a command that changes it. The caller holds the lock of
+/// its folder `dir`.
+fn read_to_change(dir: &File, file: &Path, is_yard: bool) -> SandyardResult<Option<String>> {
+    let temp_name = unfinished_name(file);
+    remove_leftover(file, &temp_name, &pinned(dir).join(&temp_name))?;
+    refuse_kept(dir, file)?;
+    read_rules(dir, file, is_yard).map_err(at(file))
+}
+
+/// The name of the new version until it is whole.
+fn unfinished_name(file: &Path) -> OsString {
+    let mut name = OsString::from(".");
+    name.push(file.file_name().unwrap_or_default());
+    name.push(".tmp");
+    name
+}
+
+/// A rules file with a mistake is never changed.
+fn to_correct(file: &Path, e: Refusal) -> Refusal {
+    e.with_hint(format!(
+        "Correct {}, then run the command again.",
+        shown_path(file)
+    ))
+}
+
+/// Puts the text `new` in the place of `old`, which [`read_to_change`] has read. The caller still
+/// holds the lock of the folder.
+fn replace_rules(
+    dir: &File,
+    file: &Path,
+    old: Option<&str>,
+    new: &str,
+    after_half: impl FnOnce() -> std::io::Result<()>,
+) -> SandyardResult<()> {
+    let name = file.file_name().unwrap_or_default();
+    let temp_name = unfinished_name(file);
+    let temp = pinned(dir).join(&temp_name);
+    let mode = kept_mode(dir, name);
     let mut staged = None;
     let replace = || {
         let mut options = OpenOptions::new();
@@ -1966,23 +2029,96 @@ fn write_allowed_locked(
         f.write_all(second)?;
         f.sync_all()?;
         // Without a file there is nothing to displace, and the name stays the same.
-        let from = old.as_ref().map_or(temp_name.clone(), |_| kept_name(name));
+        let from = old.map_or(temp_name, |_| kept_name(name));
         fs::rename(&temp, pinned(dir).join(&from))?;
-        put_in_place(dir, &from, name, old.as_deref(), &new, staged.insert(f))
+        put_in_place(dir, &from, name, old, new, staged.insert(f))
     };
     let placed = replace();
     let _ = fs::remove_file(&temp);
-    end_exchange(dir, file, placed, old.as_deref(), &new, staged.as_ref())?;
+    end_exchange(dir, file, placed, old, new, staged.as_ref())?;
     if let Err(e) = dir.sync_all() {
         eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
     }
-    if is_yard && is_new_list {
-        eprintln!(
-            "sandyard: note: {} now has its own allowed_servers list, so a later `sandyard allow --global SERVER` will not add servers to it.",
-            yard_note_subject(yard)
-        );
-    }
     Ok(())
+}
+
+/// Adds `dirs` to `tool_dirs` in the owner's global settings. `shown` is the list that the owner has
+/// seen with the question. `check` runs under the lock, as the last step before the change.
+pub(crate) fn add_global_tool_dirs(
+    paths: &SandyardPaths,
+    dirs: &[PathBuf],
+    shown: &[PathBuf],
+    check: impl FnOnce() -> SandyardResult<()>,
+) -> SandyardResult<()> {
+    let _edit = lock_for_allow(paths, true)?;
+    let file = &paths.config_file;
+    let dir = open_dir(file, false, true).map_err(at(file))?;
+    let dir = dir.ok_or_else(|| internal("The folder of the rules is missing."))?;
+    let dir = File::open(pinned(&dir)).map_err(error)?;
+    dir.lock().map_err(error)?;
+    let old = read_to_change(&dir, file, false)?;
+    let text = old.as_deref().unwrap_or_default();
+    let mut now = Rules::default();
+    apply_toml(&mut now, text, false).map_err(|e| to_correct(file, e))?;
+    if now.tool_dirs != shown {
+        return Err(Refusal::new(
+            RefusalKind::YardBusy,
+            format!(
+                "`tool_dirs` in {} has changed since the question. Nothing was added.",
+                shown_path(file)
+            ),
+        )
+        .with_hint("Run the command again: it starts from the list that is there now."));
+    }
+    let new = add_tool_dirs(text, dirs)?;
+    check()?;
+    replace_rules(&dir, file, old.as_deref(), &new, || Ok(()))
+}
+
+/// Adds `dirs` at the end of `tool_dirs` in the text of the global settings. As with
+/// [`add_server`], every other byte stays.
+fn add_tool_dirs(text: &str, dirs: &[PathBuf]) -> SandyardResult<String> {
+    let mut rules = Rules::default();
+    apply_toml(&mut rules, text, false)?;
+    let mut all = rules.tool_dirs;
+    let mut out = text.to_owned();
+    for dir in dirs {
+        if all.contains(dir) {
+            continue;
+        }
+        let name = dir
+            .to_str()
+            .ok_or_else(|| refuse(format!("The name of {dir:?} is no plain text.")))?;
+        // TOML's own writer knows what a quote or a backslash in a name needs.
+        let new = Value::from(name).to_string();
+        let raw: RawDoc = toml::from_str(&out).map_err(internal)?;
+        out = match raw.tool_dirs {
+            Some(list) => {
+                let last = list.get_ref().last().map(Spanned::span);
+                insert_into_list(&out, list.span(), last, &new)
+            }
+            None => insert_at_top(&out, &format!("tool_dirs = [{new}]")),
+        };
+        all.push(dir.clone());
+    }
+    let mut rules = Rules::default();
+    apply_toml(&mut rules, &out, false)?;
+    if rules.tool_dirs != all || !same_besides(text, &out, "tool_dirs")? {
+        return Err(internal(
+            "The list of tool folders could not be updated. The rules file is unchanged.",
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether this rules file of a yard has a `tool_dirs` list, which takes the place of the global one.
+pub(crate) fn has_tool_dirs(yard_rules_file: &Path) -> SandyardResult<bool> {
+    let Some(dir) = open_dir(yard_rules_file, true, false).map_err(at(yard_rules_file))? else {
+        return Ok(false);
+    };
+    let text = read_rules(&dir, yard_rules_file, true).map_err(at(yard_rules_file))?;
+    let raw: RawDoc = toml::from_str(text.as_deref().unwrap_or_default()).map_err(internal)?;
+    Ok(raw.tool_dirs.is_some())
 }
 
 /// Replaces `file`, which lies in the opened folder `dir`, with a version that denies `server`.
@@ -2010,55 +2146,17 @@ fn write_denied_locked(
     after_half: impl FnOnce() -> std::io::Result<()>,
 ) -> SandyardResult<bool> {
     let is_yard = inherited.is_some();
-
-    let name = file.file_name().unwrap_or_default();
-    let mut temp_name = OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(".tmp");
-    let temp = pinned(dir).join(&temp_name);
-    remove_leftover(file, &temp_name, &temp)?;
-    refuse_kept(dir, file)?;
-    let old = read_rules(dir, file, is_yard).map_err(at(file))?;
+    let old = read_to_change(dir, file, is_yard)?;
     if !is_yard && old.is_none() {
         return Ok(false);
     }
-    let mode = kept_mode(dir, name);
     let (new, changed, is_new_list) =
-        remove_server(old.as_deref().unwrap_or_default(), server, inherited).map_err(|e| {
-            e.with_hint(format!(
-                "Correct {}, then run the command again.",
-                shown_path(file)
-            ))
-        })?;
+        remove_server(old.as_deref().unwrap_or_default(), server, inherited)
+            .map_err(|e| to_correct(file, e))?;
     if !changed {
         return Ok(false);
     }
-
-    let mut staged = None;
-    let replace = || {
-        let mut options = OpenOptions::new();
-        let mut f = options
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        f.set_permissions(Permissions::from_mode(mode))?;
-        let (first, second) = new.as_bytes().split_at(new.len() / 2);
-        f.write_all(first)?;
-        after_half()?;
-        f.write_all(second)?;
-        f.sync_all()?;
-        // Without a file there is nothing to displace, and the name stays the same.
-        let from = old.as_ref().map_or(temp_name.clone(), |_| kept_name(name));
-        fs::rename(&temp, pinned(dir).join(&from))?;
-        put_in_place(dir, &from, name, old.as_deref(), &new, staged.insert(f))
-    };
-    let placed = replace();
-    let _ = fs::remove_file(&temp);
-    end_exchange(dir, file, placed, old.as_deref(), &new, staged.as_ref())?;
-    if let Err(e) = dir.sync_all() {
-        eprintln!("sandyard: warning: {file:?} is changed, but a power loss now may undo it: {e}");
-    }
+    replace_rules(dir, file, old.as_deref(), &new, after_half)?;
     if is_yard && is_new_list {
         eprintln!(
             "sandyard: note: {} now has its own allowed_servers list, so a later `sandyard allow --global SERVER` will not add servers to it.",
@@ -2693,7 +2791,7 @@ fn lock_for_allow(paths: &SandyardPaths, create: bool) -> SandyardResult<RulesEd
     match lock_rules_edit(paths, create, DENIALS_LOCK_WAIT)? {
         RulesEdit::Busy => Err(Refusal::new(
             RefusalKind::YardBusy,
-            "Another `sandyard allow` or `sandyard deny` still changes the rules.",
+            "Another `sandyard allow`, `sandyard deny` or `sandyard tools add` still changes the rules.",
         )
         .with_hint("Try again in a moment, or stop the other command of Sandyard.")),
         edit => Ok(edit),
@@ -3326,6 +3424,106 @@ mod unit_tests {
             let err = check_edit(old, &bad, &servers, true).expect_err(what);
             assert_eq!(err.kind, RefusalKind::InternalError, "{what}");
         }
+    }
+
+    /// Only the list changes, whatever else stands in the file, and each name comes back as it is.
+    #[test]
+    fn tool_folders_are_added_at_the_end_and_nothing_else_changes() {
+        let added = |text: &str, dirs: &[&str]| {
+            let dirs: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+            add_tool_dirs(text, &dirs)
+        };
+        for (old, new) in [
+            ("", "tool_dirs = [\"/n\"]\n"),
+            (
+                "# mine\n[limits]\ncpus = 1.5 # few\n",
+                "tool_dirs = [\"/n\"]\n# mine\n[limits]\ncpus = 1.5 # few\n",
+            ),
+            (
+                "\u{feff}own_addresses = []\r\n",
+                "\u{feff}tool_dirs = [\"/n\"]\r\nown_addresses = []\r\n",
+            ),
+            ("tool_dirs = []\n", "tool_dirs = [\"/n\"]\n"),
+            (
+                "allowed_servers = ['a.org']\ntool_dirs = ['/z', \"/a\"] # both\n",
+                "allowed_servers = ['a.org']\ntool_dirs = ['/z', \"/a\", \"/n\"] # both\n",
+            ),
+            ("tool_dirs = ['/z', ]", "tool_dirs = ['/z', \"/n\" ]"),
+            (
+                "tool_dirs = [\r\n    '/z', # one, two\r\n    '/a' # no comma\r\n]\r\n",
+                "tool_dirs = [\r\n    '/z', # one, two\r\n    '/a', # no comma\r\n    \"/n\",\r\n]\r\n",
+            ),
+            // The same folder in another spelling.
+            ("tool_dirs = ['//n/.']\n", "tool_dirs = ['//n/.']\n"),
+        ] {
+            assert_eq!(added(old, &["/n"]).unwrap(), new, "{old:?}");
+        }
+        let names = [
+            "/a b",
+            "/it's",
+            "/\"q\"",
+            "/back\\slash\\",
+            "/'''",
+            "/\"\"\"'",
+            "/#",
+            "/[x], ]",
+            "/漢字",
+        ];
+        for text in ["", "tool_dirs = [\n]\n[shared]\ncpus = 4\n"] {
+            let new = added(text, &names).unwrap();
+            let rules = parse_rules_toml(&new).unwrap();
+            assert_eq!(rules.tool_dirs, names.map(PathBuf::from), "{new}");
+            // The control: one that is there already is not added again.
+            assert_eq!(added(&new, &names).unwrap(), new);
+        }
+        // Nothing is added to a file with a mistake, and nothing that the rules do not take.
+        assert!(added("tool_dirs = '/a'\n", &["/n"]).is_err());
+        assert!(added("[limits]\nother = 1\n", &["/n"]).is_err());
+        assert!(added("", &["relative"]).is_err());
+        assert!(added("", &["/a/../b"]).is_err());
+    }
+
+    /// Between the look at the file and the change, the owner saves a list of their own.
+    #[test]
+    fn a_hand_edit_beside_the_new_tool_folder_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        // Nobody else can write above it, as they can in `/tmp`.
+        fs::set_permissions(&base, Permissions::from_mode(0o700)).unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let file = &paths.config_file;
+        let save = |text: &str| {
+            fs::write(file, text).unwrap();
+            fs::set_permissions(file, Permissions::from_mode(0o600)).unwrap();
+        };
+        let dir = [PathBuf::from("/home/you/tools")];
+        add_global_tool_dirs(&paths, &dir, &[], || Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(file).unwrap(),
+            "tool_dirs = [\"/home/you/tools\"]\n"
+        );
+
+        let (first, edited) = ("# mine\n", "# mine, edited\ntool_dirs = []\n");
+        save(first);
+        let refused = add_global_tool_dirs(&paths, &dir, &[], || {
+            save(edited);
+            Ok(())
+        });
+        assert_eq!(refused.unwrap_err().kind, RefusalKind::YardBusy);
+        assert_eq!(fs::read_to_string(file).unwrap(), edited);
+
+        // The last look at the folders refuses, or the list is not the one of the question.
+        save(first);
+        let refused = add_global_tool_dirs(&paths, &dir, &[], || Err(refuse("another folder")));
+        assert_eq!(refused.unwrap_err().message, "another folder");
+        let refused = add_global_tool_dirs(&paths, &dir, &["/other".into()], || Ok(()));
+        assert!(
+            refused
+                .unwrap_err()
+                .message
+                .contains("has changed since the question")
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), first);
     }
 
     /// A hand edit that the owner saves while `allow` or `deny` writes the file stays, also when

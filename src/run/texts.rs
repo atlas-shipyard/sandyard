@@ -511,12 +511,14 @@ pub fn end(
     };
     let mut text = format!("\n{reason}\n");
     if end.reason == EndReason::MemoryLimitExceeded {
+        let sentence = match end.memory_unwritten {
+            Some(_) if end.memory_cause == Some(MemoryCause::OwnLimit) => {
+                unwritten_sentence(limits, shared)
+            }
+            _ => memory_cause_sentence_for(end.memory_cause, limits, shared, end.memory_held),
+        };
         // Not in the sentence itself: a new yard that ends before it confirms its start is not kept.
-        let _ = writeln!(
-            text,
-            "{} {WORK_STAYS}",
-            memory_cause_sentence_for(end.memory_cause, limits, shared, end.memory_held)
-        );
+        let _ = writeln!(text, "{sentence} {WORK_STAYS}");
     }
     // nono finishes its record only when it ends by itself.
     let is_early = end.exit_code.is_none()
@@ -742,6 +744,29 @@ pub(crate) fn advice_limit(rules: &Rules) -> Option<u64> {
     Some(crate::types::most_of_one_yard(shared).min(host))
 }
 
+/// What helps a yard that needs more memory than its own limit.
+fn more_memory(limits: Option<&YardLimits>, shared: Option<u64>) -> &'static str {
+    const SIX_GIB: u64 = 6 * 1024 * 1024 * 1024;
+    match (limits.map(|l| l.memory_bytes), shared) {
+        (Some(own), Some(all)) if own >= all => "run fewer build jobs at once.",
+        (Some(own), Some(all)) if own < SIX_GIB && SIX_GIB <= all => {
+            "give it a higher limit, for example with --memory 6G."
+        }
+        _ => "give it a higher limit with --memory.",
+    }
+}
+
+/// For an end at the yard's own limit when more than half of that was file data on its way to the disk
+/// ([`RunEnd::memory_unwritten`]). Linux can end a yard for such data alone.
+fn unwritten_sentence(limits: Option<&YardLimits>, shared: Option<u64>) -> String {
+    format!(
+        "This yard reached its own memory limit. Shortly before, most of its memory was file data \
+         that was not yet written to the disk. If this yard writes large files, let it write them \
+         in parts and wait for the disk after each part, for example with `sync FILE`, or {}",
+        more_memory(limits, shared)
+    )
+}
+
 /// One sentence for each cause of a memory end, telling the owner what happened and what helps,
 /// without suggesting a `--memory` value at or below the yard's current limit or `--guarantee-memory`
 /// when the yard already had its full limit guaranteed.
@@ -754,15 +779,8 @@ pub(crate) fn memory_cause_sentence_for(
     shared: Option<u64>,
     held: Option<MemoryHeld>,
 ) -> String {
-    const SIX_GIB: u64 = 6 * 1024 * 1024 * 1024;
     let already_guaranteed = limits.is_some_and(|l| l.guaranteed_part_mib().is_none());
-    let mem_advice = match (limits.map(|l| l.memory_bytes), shared) {
-        (Some(own), Some(all)) if own >= all => "run fewer build jobs at once.",
-        (Some(own), Some(all)) if own < SIX_GIB && SIX_GIB <= all => {
-            "give it a higher limit, for example with --memory 6G."
-        }
-        _ => "give it a higher limit with --memory.",
-    };
+    let mem_advice = more_memory(limits, shared);
     match cause {
         Some(MemoryCause::OwnLimit) => format!(
             "This yard reached its own memory limit. If this yard alone needs more, {mem_advice}"
@@ -1485,6 +1503,7 @@ mod tests {
             reason,
             memory_cause: None,
             memory_held: None,
+            memory_unwritten: None,
             exit_code,
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -2687,6 +2706,29 @@ mod tests {
             memory_cause_sentence_for(Some(SharedLimit), Some(&default_yard), Some(8 << 30), None)
                 .contains("--guarantee-memory")
         );
+    }
+
+    /// The controls: without the number, and with another cause, the words are the old ones.
+    #[test]
+    fn a_yard_full_of_unwritten_file_data_is_told_so() {
+        let end_with = |cause, unwritten| {
+            let mut run_end = ended(EndReason::MemoryLimitExceeded, None);
+            (run_end.memory_cause, run_end.memory_unwritten) = (Some(cause), unwritten);
+            said(RunMode::Interactive, &run_end)
+        };
+        let old = "This yard reached its own memory limit. If this yard alone needs more, give it a \
+                   higher limit, for example with --memory 6G. Its copy, commits and files stay.\n";
+        let new = "This yard reached its own memory limit. Shortly before, most of its memory was \
+                   file data that was not yet written to the disk. If this yard writes large files, \
+                   let it write them in parts and wait for the disk after each part, for example \
+                   with `sync FILE`, or give it a higher limit, for example with --memory 6G. Its \
+                   copy, commits and files stay.\n";
+        let text = end_with(MemoryCause::OwnLimit, Some(2 << 30));
+        assert!(text.contains(new) && !text.contains(old), "{text}");
+        let text = end_with(MemoryCause::OwnLimit, None);
+        assert!(text.contains(old) && !text.contains("file data"), "{text}");
+        let text = end_with(MemoryCause::SharedLimit, Some(2 << 30));
+        assert!(!text.contains("file data"), "{text}");
     }
 
     /// A yard that held half of what all yards share or more was the big one itself: the end says

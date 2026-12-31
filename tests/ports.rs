@@ -212,11 +212,8 @@ fn ipv6_loopback_available() -> bool {
     TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).is_ok()
 }
 
-fn free_loopback_port_excluding(exclude: &[u16]) -> u16 {
+fn reserve_loopback_port_excluding(exclude: &[u16]) -> helpers::servers::BoundLoopbackPort {
     helpers::servers::bind_non_ephemeral_loopback_excluding(exclude)
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn parse_published_host_port(stdout: &str) -> u16 {
@@ -432,6 +429,41 @@ impl FakeListener {
 
     fn start_tcp(bind_addr: SocketAddr, banner: &'static [u8]) -> (Self, SocketAddr) {
         let listener = TcpListener::bind(bind_addr).unwrap();
+        let local = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let hits_bg = Arc::clone(&hits);
+        let thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(mut s) = incoming {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(banner);
+                }
+            }
+        });
+        let wake_addr = local;
+        (
+            Self {
+                stop,
+                hits,
+                wake: Some(Box::new(move || {
+                    let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(250));
+                })),
+                socket_path: None,
+                thread: Some(thread),
+            },
+            local,
+        )
+    }
+
+    fn start_bound_tcp(
+        listener: helpers::servers::BoundLoopbackPort,
+        banner: &'static [u8],
+    ) -> (Self, SocketAddr) {
         let local = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let hits = Arc::new(AtomicUsize::new(0));
@@ -787,13 +819,13 @@ while True:
     }
 
     // Publish yard-1's port 3000 on an explicit host port, and yard-2's port 3000 automatically.
-    let explicit_host1 = free_loopback_port_excluding(&[3000]);
-    let (c1, out1_pub, err1_pub) = end(owner.sandyard().args([
-        "publish",
-        &format!("{explicit_host1}:3000"),
-        "--yard",
-        "yard-1",
-    ]));
+    let explicit_host1_guard = reserve_loopback_port_excluding(&[3000]);
+    let explicit_host1 = explicit_host1_guard.port();
+    let arg = format!("{explicit_host1}:3000");
+    let mut cmd = owner.sandyard();
+    cmd.args(["publish", &arg, "--yard", "yard-1"]);
+    drop(explicit_host1_guard);
+    let (c1, out1_pub, err1_pub) = end(&mut cmd);
     assert_eq!(c1, Some(0), "{err1_pub}");
     assert_eq!(parse_published_host_port(&out1_pub), explicit_host1);
 
@@ -994,13 +1026,13 @@ while True:
     );
 
     // Also test explicit `HOST_PORT:PORT` form of `unpublish` on yard-1.
-    let explicit_host1_b = free_loopback_port_excluding(&[3000, host2]);
-    let (re_code, _, re_err) = end(owner.sandyard().args([
-        "publish",
-        &format!("{explicit_host1_b}:3000"),
-        "--yard",
-        "yard-1",
-    ]));
+    let explicit_host1_b_guard = reserve_loopback_port_excluding(&[3000, host2]);
+    let explicit_host1_b = explicit_host1_b_guard.port();
+    let arg = format!("{explicit_host1_b}:3000");
+    let mut cmd = owner.sandyard();
+    cmd.args(["publish", &arg, "--yard", "yard-1"]);
+    drop(explicit_host1_b_guard);
+    let (re_code, _, re_err) = end(&mut cmd);
     assert_eq!(re_code, Some(0), "{re_err}");
     assert_eq!(
         http_get_body(
@@ -1168,8 +1200,11 @@ fn a_port_list_that_cannot_be_written_never_names_a_wrong_port() {
         assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
     };
 
-    let first = free_loopback_port_excluding(&[]);
-    let (code, _, err) = publish("publish", &format!("{first}:3000"));
+    let first_guard = reserve_loopback_port_excluding(&[]);
+    let first = first_guard.port();
+    let arg = format!("{first}:3000");
+    drop(first_guard);
+    let (code, _, err) = publish("publish", &arg);
     assert_eq!(code, Some(0), "{err}");
     let one = json!([{"host_port": first, "yard_port": 3000}]);
     assert_eq!(ports(), one);
@@ -1182,8 +1217,11 @@ fn a_port_list_that_cannot_be_written_never_names_a_wrong_port() {
     fs::create_dir(&in_the_way).unwrap();
 
     // The second port is refused and closed, and the list of before is still right.
-    let second = free_loopback_port_excluding(&[first]);
-    let (code, out, err) = publish("publish", &format!("{second}:3001"));
+    let second_guard = reserve_loopback_port_excluding(&[first]);
+    let second = second_guard.port();
+    let arg = format!("{second}:3001");
+    drop(second_guard);
+    let (code, out, err) = publish("publish", &arg);
     assert_eq!((code, out.as_str()), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
     assert!(err.contains("ports.json"), "{err}");
     closed(second);
@@ -1286,7 +1324,8 @@ else:
         ("yard-exit", "EXIT_NOW", EndReason::CommandExited),
         ("yard-stop", "WAIT_FOR_STOP", EndReason::StoppedByOwner),
     ] {
-        let yard_port = free_loopback_port_excluding(&[]);
+        let yard_port_guard = reserve_loopback_port_excluding(&[]);
+        let yard_port = yard_port_guard.port();
         let mut yard = RunningChild::spawn({
             let mut c = small_yard_cmd(
                 &owner,
@@ -1313,10 +1352,11 @@ else:
         yard_out.read_line(&mut ready).unwrap();
         assert_eq!(ready.trim(), "READY-END-ORDER");
 
-        let (pub_code, pub_stdout, pub_stderr) =
-            end(owner
-                .sandyard()
-                .args(["publish", &yard_port.to_string(), "--yard", yard_name]));
+        let yard_port_arg = yard_port.to_string();
+        let mut pub_cmd = owner.sandyard();
+        pub_cmd.args(["publish", &yard_port_arg, "--yard", yard_name]);
+        drop(yard_port_guard);
+        let (pub_code, pub_stdout, pub_stderr) = end(&mut pub_cmd);
         assert_eq!(pub_code, Some(0), "{pub_stderr}");
         let host_port = parse_published_host_port(&pub_stdout);
 
@@ -1490,13 +1530,8 @@ fn f86_only_published_port_opens_inward_starter_ignores_yard_addresses_and_f28_h
     }
 
     // Host listeners that the yard must NEVER be able to reach, even while a yard port is published.
-    let (host_v4, host_v4_addr) = FakeListener::start_tcp(
-        SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            free_loopback_port_excluding(&[]),
-        ),
-        b"HOST-SECRET-V4\n",
-    );
+    let v4 = reserve_loopback_port_excluding(&[]);
+    let (host_v4, host_v4_addr) = FakeListener::start_bound_tcp(v4, b"HOST-SECRET-V4\n");
     let (host_v6, host_v6_addr) = FakeListener::start_tcp(
         SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)),
         b"HOST-SECRET-V6\n",
@@ -1526,16 +1561,18 @@ fn f86_only_published_port_opens_inward_starter_ignores_yard_addresses_and_f28_h
     }
 
     // Pick ports confirmed free on the host so the test never collides with a developer's server
-    // on 3000 or 3001.
-    let yard_pub_port = free_loopback_port_excluding(&[host_v4_addr.port(), host_v6_addr.port()]);
-    let yard_unpub_port =
-        free_loopback_port_excluding(&[host_v4_addr.port(), host_v6_addr.port(), yard_pub_port]);
-    let pub_host_port = free_loopback_port_excluding(&[
-        host_v4_addr.port(),
-        host_v6_addr.port(),
-        yard_pub_port,
-        yard_unpub_port,
-    ]);
+    // on 3000 or 3001. Release the two yard-side ports before the yard starts so a fault that
+    // mirrors or publishes them on the host is never blocked by our own reservation.
+    let (v4_port, v6_port) = (host_v4_addr.port(), host_v6_addr.port());
+    let yard_pub_guard = reserve_loopback_port_excluding(&[v4_port, v6_port]);
+    let yard_pub_port = yard_pub_guard.port();
+    let yard_unpub_guard = reserve_loopback_port_excluding(&[v4_port, v6_port, yard_pub_port]);
+    let yard_unpub_port = yard_unpub_guard.port();
+    let pub_host_guard =
+        reserve_loopback_port_excluding(&[v4_port, v6_port, yard_pub_port, yard_unpub_port]);
+    let pub_host_port = pub_host_guard.port();
+    drop(yard_unpub_guard);
+    drop(yard_pub_guard);
 
     let yard_script = r#"
 import base64, json, os, socket, sys, threading, urllib.parse
@@ -1674,9 +1711,11 @@ print(json.dumps({"final_unpublished_hits": unpublished_hits}), flush=True)
     assert_eq!(ready_line.trim(), "READY-BOTH-PORTS");
 
     // Publish ONLY `yard_pub_port` on `pub_host_port`; leave `yard_unpub_port` unpublished.
-    let (pub_code, _, pub_err) = end(owner
-        .sandyard()
-        .args(["publish", &format!("{pub_host_port}:{yard_pub_port}")]));
+    let pub_arg = format!("{pub_host_port}:{yard_pub_port}");
+    let mut pub_cmd = owner.sandyard();
+    pub_cmd.args(["publish", &pub_arg]);
+    drop(pub_host_guard);
+    let (pub_code, _, pub_err) = end(&mut pub_cmd);
     assert_eq!(pub_code, Some(0), "{pub_err}");
 
     // Unpublished `yard_unpub_port` (and raw `yard_pub_port` on host loopback) must refuse from
@@ -1881,13 +1920,8 @@ fn f91_orca_env_sockets_and_loopback_stay_isolated_while_port_is_published() {
     let abs_listener = FakeListener::start_unix_abstract(abs_name.clone(), b"ORCA-UNIX-ABS-W01\n");
 
     // Not a number that nono's proxy can get in the yard: it would answer there in its place.
-    let (tcp_listener, tcp_addr) = FakeListener::start_tcp(
-        SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            free_loopback_port_excluding(&[3000]),
-        ),
-        b"ORCA-TCP-W01\n",
-    );
+    let tcp = reserve_loopback_port_excluding(&[3000]);
+    let (tcp_listener, tcp_addr) = FakeListener::start_bound_tcp(tcp, b"ORCA-TCP-W01\n");
     let orca_tcp_port = tcp_addr.port();
 
     let orca_env = [
@@ -3148,7 +3182,8 @@ with socket.socket() as srv:
 #[test]
 fn run_opens_its_ports_before_the_command() {
     let Some(owner) = Owner::new() else { return };
-    let fixed = free_loopback_port_excluding(&[3000, 3001]);
+    let fixed_guard = reserve_loopback_port_excluding(&[3000, 3001]);
+    let fixed = fixed_guard.port();
     let server_py = r#"
 import socket, sys, threading
 
@@ -3192,6 +3227,7 @@ while True:
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    drop(fixed_guard);
     let mut yard = RunningChild::spawn(cmd);
 
     // Wait until the fixed port answers from outside, so both servers are up inside.
@@ -3354,7 +3390,8 @@ fn a_start_whose_second_port_is_taken_opens_nothing() {
     let Some(owner) = Owner::new() else { return };
     let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let busy = blocker.local_addr().unwrap().port();
-    let port_a = free_loopback_port_excluding(&[3000, 3001, busy]);
+    let port_a_guard = reserve_loopback_port_excluding(&[3000, 3001, busy]);
+    let port_a = port_a_guard.port();
     let mut cmd = small_yard_cmd(
         &owner,
         &[
@@ -3365,6 +3402,7 @@ fn a_start_whose_second_port_is_taken_opens_nothing() {
         ],
         &["sh", "-c", "echo RAN"],
     );
+    drop(port_a_guard);
     let (code, stdout, stderr) = end(&mut cmd);
     assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{stdout} {stderr}");
     assert!(
@@ -3425,11 +3463,14 @@ fn a_start_that_fails_later_closes_its_ports_and_logs_it() {
     let Some(owner) = Owner::with_patience(60) else {
         return;
     };
-    let port = free_loopback_port_excluding(&[3000]);
+    let port_guard = reserve_loopback_port_excluding(&[3000]);
+    let port = port_guard.port();
     let asked = format!("{port}:3000");
     let mut start = small_yard_cmd(&owner, &["-p", &asked], &["sh", "-c", "echo RAN"]);
+    let mut port_guard = Some(port_guard);
     for step in ["Copy", "Folders", "Record"] {
         owner.fail(&format!("fail {step}"));
+        drop(port_guard.take());
         let (code, stdout, stderr) = end(&mut start);
         assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{step}: {stderr}");
         assert!(stderr.contains("a planted error"), "{step}: {stderr}");
@@ -3440,10 +3481,15 @@ fn a_start_that_fails_later_closes_its_ports_and_logs_it() {
         assert!(!stdout.contains("RAN"), "{step}: {stdout}");
         // A sibling test's child can hold a copy of the closed socket until it has started.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while let Err(e) = TcpListener::bind(("127.0.0.1", port)) {
-            assert!(Instant::now() < deadline, "{step}: 127.0.0.1:{port}: {e}");
-            thread::sleep(Duration::from_millis(10));
-        }
+        let rebound = loop {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => break listener,
+                Err(_) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{step}: 127.0.0.1:{port}: {e}"),
+            }
+        };
         let run = owner.runs().pop().expect("the log of the run");
         let log = read_run_log(&owner.paths().logs_dir.join(format!("{run}.jsonl"))).unwrap();
         assert!(log.problems.is_empty(), "{step}: {:?}", log.problems);
@@ -3464,6 +3510,7 @@ fn a_start_that_fails_later_closes_its_ports_and_logs_it() {
         ];
         assert_eq!(told, expected, "{step}");
         owner.nothing_is_left();
+        helpers::servers::shutdown_listener(&rebound);
     }
     // The control: without a failure the same start runs its command.
     owner.fail("");

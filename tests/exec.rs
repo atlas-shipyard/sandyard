@@ -238,6 +238,46 @@ fn exec_starts_the_words_as_they_are_with_only_the_listed_variables() {
     run.ends(&owner);
 }
 
+/// The names of what nono has left in `/tmp`, and the files of the agent that have the name of nono's
+/// copy of itself.
+const NONO_COPIES: &str = "for file in /home/yard/nono-browser-*/* /work/shop/nono-browser-*/* \
+     /tmp/nono-browser-*/*; do case $file in \
+     */nono-browser-agent1/*) echo \"$file $(cat \"$file\")\";; \
+     *) echo \"nono: ${file##*/}\";; esac; done";
+
+/// Each start deletes the one copy that nono has just made of itself. A file of the agent with the same
+/// name stays: beside the running agent, and in the next start of the yard.
+#[test]
+fn only_the_copy_that_nono_has_made_goes_and_files_of_the_agent_with_its_name_stay() {
+    let Some(owner) = Owner::new() else { return };
+    let plant = "for place in /home/yard /work/shop /tmp; do mkdir $place/nono-browser-agent1; \
+         echo mine > $place/nono-browser-agent1/nono-open-url-helper; done";
+    let lines = |out: &str| {
+        let mut lines: Vec<_> = out.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    let kept = |place: &str| format!("{place}/nono-browser-agent1/nono-open-url-helper mine");
+    let nono = "nono: nono-browser".to_owned();
+
+    let run = Running::of(&mut owner.script(&format!("{plant}; {WAIT}")));
+    let (code, out, err) = ran(&owner, &["/bin/sh", "-c", NONO_COPIES]);
+    assert_eq!((code, &*err), (Some(0), ""), "{out}");
+    let places = ["/home/yard", "/tmp", "/work/shop"];
+    let mut wanted: Vec<_> = places.map(kept).into();
+    wanted.push(nono.clone());
+    assert_eq!(lines(&out), wanted);
+    run.ends(&owner);
+
+    // `/tmp` is new in each start, and the two other places are the same as before.
+    let (code, out, err) = end(&mut owner.script(NONO_COPIES));
+    assert_eq!(code, Some(0), "{err}");
+    let mut wanted: Vec<_> = ["/home/yard", "/work/shop"].map(kept).into();
+    wanted.push(nono);
+    assert_eq!(lines(&out), wanted, "{err}");
+    owner.nothing_is_left();
+}
+
 /// An input that cannot be read is no end of input. The command that waits for the end of its
 /// input to replace a file is stopped, and the file stays. The control is an empty file, whose end
 /// is a real one.

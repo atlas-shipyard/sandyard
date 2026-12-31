@@ -988,10 +988,32 @@
             "unknown"
           ]
         },
+        "memory_unwritten": {
+          "$ref": "#/$defs/u64"
+        },
         "nono_audit": {
           "$ref": "#/$defs/nono_audit"
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "memory_unwritten"
+            ]
+          },
+          "then": {
+            "required": [
+              "memory_cause"
+            ],
+            "properties": {
+              "memory_cause": {
+                "const": "own-limit"
+              }
+            }
+          }
+        }
+      ],
       "if": {
         "required": [
           "memory_cause"

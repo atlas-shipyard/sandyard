@@ -18,6 +18,10 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   suggested remedy. Apart from `data.checks`, `data.socket_files` reports whether yards on
   this computer allow their own socket files (`allowed`, `summary`, `reason` and nullable
   `help` for blocked systems), without failing `check` when sockets are blocked.
+  Only with `--agent NAME` there is `data.agent`. It has `name`, `passed`, `program` (the path
+  that a new yard starts, or null), `detail`, `advice` when `passed` is false, and `note` when
+  your `PATH` has another program of that name first. If `passed` is false, the error code is
+  `failed-check`, also when every entry of `data.checks` passed. The agent is not started.
 * `prove --json` lists every promise in `data.promises`. `result` is `held`, `not held`,
   `not tested` or `invalid`, and `reason` says why. `control` says where the attempt had to
   work: `outside`, `inside` for one that is only in a yard, or null for `not tested`.

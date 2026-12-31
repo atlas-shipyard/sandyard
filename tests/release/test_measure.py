@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import errno
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -907,6 +909,157 @@ class CommandLine(Files):
             self.assertEqual(code, 3, said)
             self.assertIn(f"the archive was not built from commit {self.commit}", said)
 
+    def test_the_measured_archive_has_every_byte_of_the_release(self) -> None:
+        program = self.program(self.commit)
+        release = self.pack("release.tar.gz", 1_700_000_000, b"one\n")
+        shutil.copyfile(self.archive, release)  # gzip writes the name and the time of the file into another one
+        code, said = self.judge("--release", str(release))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said.count(f"  Note: {measure.RELEASE['the same']}\n"), 2, said)  # with each verdict
+        # The program names the right commit in all of these, and only a comparison finds them.
+        packed = self.top / "packed.tar.gz"
+        packed.write_bytes(gzip.compress(gzip.decompress(self.archive.read_bytes()), 1, mtime=7))
+        for archive, words in (
+                (self.pack("wall.tar.gz", 1_700_000_000, b"one\n", program, b"another wall"), "other in: sandyard-wall"),
+                (self.pack("program.tar.gz", 1_700_000_000, b"one\n", program + b"!"), "other in: sandyard"),
+                (packed, "other in: the way it was packed")):
+            with self.subTest(archive.name):
+                code, said = self.judge(archive=archive)  # as before: it passes, and says what it did not look at
+                self.assertEqual(code, 0, said)
+                self.assertEqual(said.count(f"  Note: {measure.RELEASE['not compared']}\n"), 2, said)
+                code, said = self.judge("--release", str(release), archive=archive)
+                self.assertEqual(code, 3, said)
+                self.assertRegex(said, f"(?m)the measured archive is not the one of the release, {words}$")
+                with (mock.patch.object(measure, "load_run", side_effect=AssertionError("it goes on")),
+                      contextlib.redirect_stderr(io.StringIO()) as refused):
+                    code = measure.main(["measure", "--commit", self.commit, "--archive", str(archive), "--release", str(release),
+                                         "--this-computer-may-be-changed"])
+                self.assertEqual(code, 2)
+                self.assertIn(words, refused.getvalue())
+        link, second = self.top / "link", self.top / "second"
+        link.symlink_to(self.archive)
+        second.hardlink_to(self.archive)
+        for same in (self.archive, link, second):
+            code, said = self.judge("--release", str(same))
+            self.assertEqual(code, 3, said)
+            self.assertIn("the measured file itself", said)
+            code, said = self.measure_command("--release", str(same))
+            self.assertEqual(code, 2, said)
+            self.assertIn("the measured file itself", said)
+        code, said = self.judge("--release", str(self.top / "not-there"))
+        self.assertEqual(code, 3, said)
+
+    def measure_command(self, *words: str) -> tuple[int, str]:
+        with (mock.patch.object(measure, "load_run", side_effect=AssertionError("it goes on")),
+              contextlib.redirect_stderr(io.StringIO()) as said):
+            code = measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), *words, "--this-computer-may-be-changed"])
+        return code, said.getvalue()
+
+    def test_the_result_says_if_the_archive_was_compared_with_the_release(self) -> None:
+        release, out = self.top / "release.tar.gz", self.top / "target/result.json"
+        shutil.copyfile(self.archive, release)
+        for words, said_there in (((), "not compared"), (("--release", str(release)), "the same"),
+                                  (("--release", str(self.old_archive)), "another")):
+            code, said = self.judge("--out", str(out), *words)
+            self.assertEqual(code, 3 if said_there == "another" else 0, said)
+            result = json.loads(out.read_text())
+            self.assertEqual([result["release"], *(one["release"] for one in result["results"].values())], [said_there] * 3)
+
+    def test_one_reading_of_an_archive_serves_everything(self) -> None:
+        """Another file comes to the same place just when the reading has ended."""
+        release, good, wall = self.top / "release.tar.gz", self.archive.read_bytes(), self.pack("wall.tar.gz", 1_700_000_000, b"one\n", None, b"another wall")
+        bad, real = wall.read_bytes(), measure.identities_of
+        release.write_bytes(good)
+
+        def swapped(versions: dict) -> dict:
+            found = real(versions)
+            wall.write_bytes(good)
+            return found
+        with mock.patch.object(measure, "identities_of", side_effect=swapped):
+            code, said = self.judge("--release", str(release), archive=wall)
+        self.assertEqual(code, 3, said)
+        self.assertIn("other in: sandyard-wall", said)
+
+        # The one that is measured and installed is the one that was compared.
+        run, given = mock.Mock(), []
+        run.detect_system.return_value = ("Ubuntu", "ubuntu", "24.04", "6.8", "x86_64")
+        run._install_signal_handlers.side_effect = lambda: self.archive.write_bytes(bad)
+        (self.top / "good.tar.gz.build-info").write_text("beside")
+        (self.top / "install.sh").write_text("the installer")
+
+        def bench(_run, _os_id, versions, _plant):
+            archive = versions["new"][1]
+            given.append((archive.name, archive.read_bytes(), *(archive.with_name(name).read_text() for name in ("good.tar.gz.build-info", "install.sh"))))
+            raise SystemExit("far enough")
+        with (mock.patch.object(measure, "load_run", return_value=run), mock.patch.object(measure, "Bench", side_effect=bench),
+              mock.patch.object(measure, "clean_tree", return_value="c" * 40),
+              mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "far enough")):
+            measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--release", str(release), "--this-computer-may-be-changed"])
+        self.assertEqual(self.archive.read_bytes(), bad)
+        self.assertEqual(given, [("good.tar.gz", good, "beside", "the installer")])
+
+    def test_only_a_regular_file_is_read_as_an_archive(self) -> None:
+        pipe = self.top / "pipe"
+        os.mkfifo(pipe)
+
+        def waited(*_signal: object) -> None:
+            raise TimeoutError("it waits for somebody who writes")
+        before = signal.signal(signal.SIGALRM, waited)
+        self.addCleanup(signal.signal, signal.SIGALRM, before)
+        self.addCleanup(signal.alarm, 0)
+        for words in (("--release", str(pipe)), ("--old-commit", self.old_commit, "--old-archive", str(pipe))):
+            for command, wanted in ((self.judge, 3), (self.measure_command, 2)):
+                with self.subTest(words=words, wanted=wanted):
+                    signal.alarm(10)
+                    code, said = command(*words)
+                    self.assertEqual(code, wanted, said)
+                    self.assertIn("is no regular file", said)
+        log_pipe, watch_pipe, log = self.top / "log-pipe", self.top / "watch-pipe", self.top / "log"
+        os.mkfifo(log_pipe)
+        os.mkfifo(watch_pipe)
+        log.write_text("begin\n")
+        for words in ((str(log_pipe),), ("--watch", str(watch_pipe), str(log))):
+            with self.subTest(words=words):
+                signal.alarm(10)
+                said = io.StringIO()
+                with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+                    code = measure.main(["judge", "--system", "arch", "--commit", self.commit, "--archive",
+                                         str(self.archive), *words])
+                self.assertEqual(code, 3, said.getvalue())
+                self.assertIn("is no regular file", said.getvalue())
+
+    def test_the_verdict_replaces_no_file_that_was_read(self) -> None:
+        release, watch = self.top / "target/release.tar.gz", self.top / "target/watch"
+        shutil.copyfile(self.archive, release)
+        watch.write_text("")
+        link, second = self.top / "target/link", self.top / "target/second"
+        link.symlink_to(release)
+        second.hardlink_to(release)
+        for out, words in ((release, ("--release", str(release))), (link, ("--release", str(release))), (second, ("--release", str(release))),
+                           (release, ("--old-commit", self.old_commit, "--old-archive", str(link))), (watch, ("--watch", str(watch)))):
+            with self.subTest(out=out, words=words):
+                before = out.read_bytes()
+                with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit) as end:
+                    measure.main(["judge", "--system", "arch", "--commit", self.commit, "--archive", str(self.archive), "--out", str(out), *words, "log"])
+                self.assertEqual((end.exception.code, out.read_bytes()), (2, before), said.getvalue())
+                self.assertIn("which the judge reads", said.getvalue())
+        self.assertTrue(link.is_symlink())
+
+    def test_an_earlier_verdict_is_gone_when_a_call_gives_none(self) -> None:
+        out, kept = self.top / "target/result.json", self.top / "target/kept.json"
+        for words in (("--release", str(self.top / "not-there")), ("--watch", str(self.top / "not-there"))):
+            self.assertEqual(self.judge("--out", str(out))[0], 0)
+            code, said = self.judge("--out", str(out), *words)
+            self.assertEqual((code, out.exists()), (3, False), said)
+        self.assertEqual(self.judge("--out", str(kept))[0], 0)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.judge("--out", str(kept), "--old-commit", self.old_commit)  # half of a version before
+        self.assertFalse(kept.exists())
+        with contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit):
+            measure.main(["judge", "--system", "arch", "--commit", self.commit, "--archive", str(self.archive), "--out", str(self.top / "target"), "log"])
+        self.assertIn("is no regular file", said.getvalue())
+
     def test_a_git_setting_of_the_caller_leads_to_no_other_files(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             other = Path(folder) / "other"
@@ -1040,15 +1193,27 @@ class CommandLine(Files):
         broken.write_bytes(self.old_archive.read_bytes()[:-60])
         run = mock.Mock()
         run.detect_system.return_value = ("Ubuntu", "ubuntu", "24.04", "6.8", "x86_64")
-        for archive, error in ((self.top / "missing.tar.gz", FileNotFoundError), (broken, (EOFError, tarfile.ReadError))):
-            said = io.StringIO()
-            with (mock.patch.object(measure, "load_run", return_value=run),
-                  mock.patch.object(measure, "git", return_value=b"c" * 40), mock.patch.object(measure, "clean_tree", return_value="c" * 40),
-                  mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
-                  contextlib.redirect_stdout(said), self.assertRaises(error)):
-                measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--old-commit",
-                              self.old_commit, "--old-archive", str(archive), "--this-computer-may-be-changed"])
-            self.assertEqual(said.getvalue(), "")  # neither a line of a run nor that nothing is compared
+        missing = self.top / "missing.tar.gz"
+        said, refused = io.StringIO(), io.StringIO()
+        with (mock.patch.object(measure, "load_run", return_value=run),
+              mock.patch.object(measure, "git", return_value=b"c" * 40), mock.patch.object(measure, "clean_tree", return_value="c" * 40),
+              mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
+              contextlib.redirect_stdout(said), contextlib.redirect_stderr(refused)):
+            code = measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--old-commit",
+                                 self.old_commit, "--old-archive", str(missing), "--this-computer-may-be-changed"])
+        self.assertEqual(code, 2)
+        self.assertEqual(said.getvalue(), "")  # neither a line of a run nor that nothing is compared
+        self.assertIn("cannot be read", refused.getvalue())
+        run.start_user_session.assert_not_called()
+        run.run.assert_not_called()
+        said = io.StringIO()
+        with (mock.patch.object(measure, "load_run", return_value=run),
+              mock.patch.object(measure, "git", return_value=b"c" * 40), mock.patch.object(measure, "clean_tree", return_value="c" * 40),
+              mock.patch.object(measure.subprocess, "run", return_value=mock.Mock(stdout="kvm\n")),
+              contextlib.redirect_stdout(said), self.assertRaises((EOFError, tarfile.ReadError))):
+            measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--old-commit",
+                          self.old_commit, "--old-archive", str(broken), "--this-computer-may-be-changed"])
+        self.assertEqual(said.getvalue(), "")
         run.start_user_session.assert_not_called()
         run.run.assert_not_called()
 
@@ -1646,7 +1811,7 @@ class Printed(unittest.TestCase):
               mock.patch.object(measure.time, "sleep"), contextlib.redirect_stdout(said)):
             bench.return_value.series = series
             try:
-                measure.main(["measure", "--commit", "a" * 40, "--archive", "new", "--trial", "--this-computer-may-be-changed"])
+                measure.main(["measure", "--commit", "a" * 40, "--archive", str(SCRIPT), "--trial", "--this-computer-may-be-changed"])
             except BaseException as error:
                 failure = error
         run.stop_user_session.assert_called_once()

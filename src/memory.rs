@@ -498,8 +498,12 @@ pub(crate) fn taken_order_for_a_test(look: &Path, orders: &Path, carried_out: bo
 
 /// Fixed byte length of the first line of `RUN.look`: four 20-digit unsigned integers separated by
 /// spaces plus `\n`. The second line never changes: the inode number of the group of the yard, as in the
-/// orders, and the number of the last order from before this yard.
+/// orders, and the number of the last order from before this yard. The third line is
+/// [`format_unwritten`], and an earlier version does not write it.
 const LOOK_BYTES: usize = 84;
+
+/// Fixed byte length of the third line of `RUN.look`: two such integers.
+const UNWRITTEN_BYTES: usize = 42;
 
 /// What a run's watch last saw of the slice and own local `oom` counters, kept in `RUN.look`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,6 +543,26 @@ fn format_look(look: SliceLook) -> [u8; LOOK_BYTES] {
     buf
 }
 
+/// The file data of the yard that was not on the disk yet at the last look, and when that was. Both are
+/// zero unless it was more than half of the yard's own limit.
+fn format_unwritten(bytes: u64, at_ms: u64) -> [u8; UNWRITTEN_BYTES] {
+    let mut buf = [b' '; UNWRITTEN_BYTES];
+    let mut cursor = &mut buf[..];
+    let _ = writeln!(cursor, "{bytes:020} {at_ms:020}");
+    buf
+}
+
+/// How much file data of a yard was not on the disk yet when it ended, if that was more than half of its
+/// limit. `None` also when nobody knows: the file is from an earlier version or cannot be read, or its
+/// watch had not looked for longer than `window_ms`.
+pub(crate) fn unwritten_at_the_end(path: &Path, exit_ms: u64, window_ms: u64) -> Option<u64> {
+    let (text, len) = read_look_file(path)?;
+    let text = std::str::from_utf8(&text[..len]).ok()?;
+    let (bytes, at_ms) = text.strip_suffix('\n')?.lines().nth(2)?.split_once(' ')?;
+    let (bytes, at_ms) = (bytes.parse::<u64>().ok()?, at_ms.parse::<u64>().ok()?);
+    (bytes > 0 && exit_ms.saturating_sub(at_ms) <= window_ms).then_some(bytes)
+}
+
 fn parse_look(text: &[u8]) -> Option<SliceLook> {
     let s = std::str::from_utf8(text).ok()?.lines().next()?;
     let mut parts = s.split_ascii_whitespace();
@@ -576,6 +600,7 @@ fn create_look_file(path: &Path, initial: SliceLook, yard: u32, before: u64) -> 
     }
     let mut bytes = format_look(initial).to_vec();
     writeln!(bytes, "{yard} {before}")?;
+    bytes.extend(format_unwritten(0, 0));
     file.write_all_at(&bytes, 0)?;
     file.set_len(bytes.len() as u64)?;
     Ok(file)
@@ -1236,9 +1261,16 @@ struct Watch {
     events: File,
     /// How often the kernel met this yard's own limit, if readable.
     own_events: Option<File>,
-    /// `RUN.look`, written in place only when either local `oom` counter moves.
+    /// `RUN.look`. Its first line is written in place only when either local `oom` counter moves.
     look_file: Option<File>,
     look_state: SliceLook,
+    /// Where its third line begins, and whether that one names file data now.
+    unwritten_at: u64,
+    is_unwritten: bool,
+    /// `memory.max` of the own yard, if it has one.
+    own_limit: Option<u64>,
+    /// What all yards together had at this look, with their files.
+    all_have: u64,
     computer: File,
     /// How long all programs of the user waited for memory, and since when the computer is stuck. This
     /// is also known without a guard of the system.
@@ -1315,12 +1347,18 @@ impl Watch {
             own_oom: initial_own_oom,
             own_changed_ms: None,
         };
+        let own_limit = File::open(own.join("memory.max")).ok();
+        let own_limit = own_limit.and_then(|file| read(&file, &mut text).ok().and_then(number));
         let own = fs::metadata(own)?.ino() as u32;
         let orders = Orders::map(orders)?;
         let before = orders.last().0.map_or(0, |order| order.number);
         let look_file = look_path
             .map(|path| create_look_file(path, look_state, own, before))
             .transpose()?;
+        let unwritten_at = match &look_file {
+            Some(file) => file.metadata()?.len() - UNWRITTEN_BYTES as u64,
+            None => 0,
+        };
         let open = |group: &Path, name| {
             let file = File::open(group.join(name)).ok()?;
             read(&file, &mut [0; _]).ok().map(|_| file)
@@ -1332,6 +1370,10 @@ impl Watch {
             own_events,
             look_file,
             look_state,
+            unwritten_at,
+            is_unwritten: false,
+            own_limit,
+            all_have: u64::MAX,
             slice: Folder::open(slice)?,
             computer: File::open(computer)?,
             session: (assumed.as_ref()).and_then(|user| open(&user.group, "memory.pressure")),
@@ -1434,6 +1476,7 @@ impl Watch {
         let memory = memory.ok();
         let own = yards.iter().find(|yard| yard.id == self.own);
         self.own_held = memory.and(own).map(|yard| yard.held);
+        self.note_unwritten();
         self.needy = needy(&yards);
         let duty = last.map_or(Duty::Over, |order| {
             if self.known.is_none_or(|known| known.number != order.number) {
@@ -1536,6 +1579,37 @@ impl Watch {
         }
     }
 
+    /// Notes how much file data of the own yard is not on the disk yet, when that is more than half of its
+    /// limit. Linux can end a yard at its own limit for such data alone, and only this look still knows
+    /// it afterwards. What cannot be read counts as nothing, so nobody hears a guess.
+    ///
+    /// A quiet yard costs nothing here: no yard has more than all yards together, and that number is
+    /// known. The long file is read only when the yard itself has more than half of its limit.
+    fn note_unwritten(&mut self) {
+        let (Some(file), Some(limit)) = (&self.look_file, self.own_limit) else {
+            return;
+        };
+        let text = &mut self.text;
+        let mut groups = self.groups.iter().flatten();
+        let group = match self.all_have > limit / 2 {
+            true => groups.find(|group| group.id == self.own),
+            false => None,
+        };
+        let unwritten = group.and_then(|group| {
+            let has = number(read(&group.current, text).ok()?).filter(|has| *has > limit / 2)?;
+            let stat = read(&group.stat, text).ok()?;
+            let waits = entry(stat, b"file_dirty")?.checked_add(entry(stat, b"file_writeback")?)?;
+            // A page that is being written can have been changed again. Then it is in both numbers.
+            Some(waits.min(has)).filter(|waits| *waits > limit / 2)
+        });
+        if unwritten.is_some() || self.is_unwritten {
+            let at = unwritten.map_or(0, |_| (self.mono)());
+            let line = format_unwritten(unwritten.unwrap_or(0), at);
+            let _ = file.write_all_at(&line, self.unwritten_at);
+        }
+        self.is_unwritten = unwritten.is_some();
+    }
+
     fn forget(&mut self) {
         self.began = None;
         self.stuck_since = None;
@@ -1548,7 +1622,9 @@ impl Watch {
     /// numbers.
     fn memory(&mut self, now: u64, yards: &mut [Yard; MOST_YARDS]) -> io::Result<Memory> {
         let wrong = || io::Error::from(io::ErrorKind::InvalidData);
+        self.all_have = u64::MAX;
         let all = number(read(&self.current, &mut self.text)?).ok_or_else(wrong)?;
+        self.all_have = all;
         let kernel = read(&self.events, &mut self.text)?;
         let kernel = entry(kernel, b"oom").ok_or_else(wrong)?;
         let own_oom = self.own_events.as_ref().and_then(|file| {
@@ -5809,9 +5885,10 @@ mod tests {
         assert_eq!(cause(), Some((MemoryCause::ForComputer, false)));
         assert!(orders.killed(taken));
         assert_eq!(cause(), Some((MemoryCause::ForComputer, true)));
-        // The kernel's counters are written into the first line only.
+        // The kernel's counters are written into the first line only, and file data into the third.
         let text = fs::read_to_string(&look).unwrap();
-        assert_eq!(text[LOOK_BYTES..], format!("{} 0\n", slice.id(0)));
+        let rest = format!("{} 0\n{:020} {:020}\n", slice.id(0), 0, 0);
+        assert_eq!(text[LOOK_BYTES..], rest);
 
         // A line without its end can miss digits, and then an older order would count.
         let counters = read_look(&look).unwrap();
@@ -6091,6 +6168,125 @@ mod tests {
         let link = slice.path("link.look");
         std::os::unix::fs::symlink(&look_path, &link).unwrap();
         assert_eq!(read_look(&link), None);
+    }
+
+    /// Linux can end a yard for file data that still waits for the disk. Every look notes it, also far
+    /// below the limit of all yards, where the numbers of all yards are read once a second.
+    #[test]
+    fn every_look_notes_file_data_that_is_not_on_the_disk_yet() {
+        let slice = Slice::with(2, 100);
+        let unit = slice.unit(0);
+        let start = |name: &str| {
+            let look = slice.path(name);
+            let (clock, mono) = (Arc::clone(&slice.clock), Arc::new(AtomicU64::new(50_000)));
+            let mono_copy = Arc::clone(&mono);
+            let mut watch = Watch::new(
+                &slice.path("slice"),
+                &unit,
+                &slice.path("meminfo"),
+                &open_orders(&slice.path("orders")).unwrap(),
+                Some(&look),
+                Box::new(move || clock.load(SeqCst)),
+            )
+            .unwrap();
+            watch.mono = Box::new(move || mono_copy.load(SeqCst));
+            (watch, look, mono)
+        };
+        // All in MiB: what the yard has, and which of it was changed or is being written.
+        let has = |all: u64, dirty: u64, writeback: u64| {
+            slice.holds(0, all, 0, 0);
+            let (dirty, writeback) = (dirty * MIB, writeback * MIB);
+            let text = fs::read_to_string(unit.join("main/memory.stat")).unwrap();
+            let text = format!("{text}file_dirty {dirty}\nfile_writeback {writeback}\n");
+            put(&unit.join("main/memory.stat"), &text);
+        };
+        put(&unit.join("memory.max"), &format!("{}\n", 512 * MIB));
+        let (mut watch, look, mono) = start("run-1.look");
+        // Only what this very look has noted counts with a window of nothing.
+        let mut seen = |window_ms| {
+            slice.wait(100);
+            let now = mono.fetch_add(100, SeqCst) + 100;
+            assert_eq!(watch.look(), None);
+            unwritten_at_the_end(&look, now, window_ms)
+        };
+        assert_eq!(seen(0), None);
+        for _ in 0..2 * QUIET_LOOKS {
+            has(300, 200, 57);
+            assert_eq!(seen(0), Some(257 * MIB));
+        }
+        for (all, dirty, writeback, noted) in [
+            // Exactly the half is not more than the half.
+            (500, 256, 0, None),
+            (500, 256, 1, Some(257)),
+            // Real memory, and only a little file data. The note of the look before must go.
+            (510, 100, 100, None),
+            // The same page can be in both numbers. It is still one page.
+            (400, 390, 300, Some(400)),
+            (200, 200, 0, None),
+            (500, 0, 480, Some(480)),
+        ] {
+            has(all, dirty, writeback);
+            let noted = noted.map(|mib: u64| mib * MIB);
+            // No earlier look explains an end, however long ago it may have been.
+            assert_eq!(seen(u64::MAX), noted, "{all} {dirty} {writeback}");
+        }
+
+        // A watch that has stood still for longer says nothing about the end.
+        let last = mono.load(SeqCst);
+        let at = |exit_ms| unwritten_at_the_end(&look, exit_ms, 2_000);
+        assert_eq!(at(last + 2_000), Some(480 * MIB));
+        assert_eq!(at(last + 2_001), None);
+        // The other two lines are as before.
+        assert_eq!(yard_in_look(&look), Some((slice.id(0), 0)));
+        let counters = read_look(&look);
+        assert!(counters.is_some());
+        // A file of an earlier version ends after the second line. A line without its end can miss digits.
+        let text = fs::read_to_string(&look).unwrap();
+        let earlier = &text[..text.len() - UNWRITTEN_BYTES];
+        for old in [text.trim_end(), earlier] {
+            fs::write(&look, old).unwrap();
+            assert_eq!(at(last), None, "{old:?}");
+            assert_eq!(read_look(&look), counters);
+        }
+        assert_eq!(yard_in_look(&look), Some((slice.id(0), 0)));
+
+        // What one look reads for the note. The last thing that was read stands in the buffer.
+        put(&unit.join("memory.max"), &format!("{}\n", 512 * MIB));
+        let (mut watch, _look, _) = start("run-4.look");
+        for (own, other, read_last) in [
+            // All yards together have too little for it: not one number more than without the note.
+            (100, 100, "####"),
+            (156, 100, "####"),
+            // Only this yard has too little: one short number.
+            (200, 3000, "2097"),
+            (256, 3000, "2684"),
+            // It has more than half of its limit.
+            (257, 0, "anon"),
+            (400, 3000, "anon"),
+        ] {
+            slice.holds(1, other, 0, 0);
+            has(own, own, 0);
+            slice.wait(100);
+            assert_eq!(watch.look(), None);
+            watch.text.fill(b'#');
+            watch.note_unwritten();
+            let last = std::str::from_utf8(&watch.text[..4]).unwrap();
+            assert_eq!(last, read_last, "{own} {other}");
+        }
+        slice.holds(1, 100, 0, 0);
+
+        // Without a limit of its own, or without the numbers, nobody knows.
+        put(&unit.join("memory.max"), "max\n");
+        let (mut watch, look, _) = start("run-2.look");
+        slice.wait(100);
+        assert_eq!(watch.look(), None);
+        assert_eq!(unwritten_at_the_end(&look, 0, u64::MAX), None);
+        put(&unit.join("memory.max"), &format!("{}\n", 512 * MIB));
+        let (mut watch, look, _) = start("run-3.look");
+        slice.holds(0, 500, 0, 0);
+        slice.wait(100);
+        assert_eq!(watch.look(), None);
+        assert_eq!(unwritten_at_the_end(&look, 0, u64::MAX), None);
     }
 
     #[test]

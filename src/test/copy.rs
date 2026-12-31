@@ -2129,4 +2129,80 @@ open(place + '.idx', 'wb').write(index)
         assert!(lost_json["build_files"].is_null(), "{lost_json}");
         assert!(lost_json["changed_ignores"].is_null(), "{lost_json}");
     }
+
+    #[test]
+    fn a_readonly_folder_inside_git_is_cleaned_without_following_links() {
+        let case = Case::new();
+        let copy = case.copy();
+        let head = commit(copy, "src/lib", "good\n");
+
+        // Read-only directories outside the copy: symlinks inside `.git` must never change
+        // their permissions or delete their contents.
+        let outside_a = case.spec.paths.yards_dir.join("outside-a");
+        let outside_b = case.spec.paths.yards_dir.join("outside-b");
+        write(outside_a.join("stay"), "stay-a\n");
+        write(outside_b.join("stay"), "stay-b\n");
+        fs::set_permissions(&outside_a, Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&outside_b, Permissions::from_mode(0o500)).unwrap();
+
+        // Plant nested read-only directories (including hidden and dash-prefixed names) and
+        // symlinks inside `.git`.
+        let hooks = copy.join(".git/hooks");
+        write(hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
+        fs::set_permissions(hooks.join("pre-commit"), Permissions::from_mode(0o400)).unwrap();
+        let deep = copy.join(".git/deep");
+        let nested = deep.join("nested");
+        write(nested.join("file"), "nested\n");
+        fs::set_permissions(nested.join("file"), Permissions::from_mode(0o400)).unwrap();
+        symlink(&outside_a, nested.join("escape")).unwrap();
+        let hidden = copy.join(".git/.hidden");
+        write(hidden.join("file"), "hidden\n");
+        let dash = copy.join(".git/-dash");
+        write(dash.join("file"), "dash\n");
+        symlink(&outside_b, copy.join(".git/link-outside")).unwrap();
+
+        for dir in [&hooks, &nested, &deep, &hidden, &dash] {
+            fs::set_permissions(dir, Permissions::from_mode(0o500)).unwrap();
+        }
+        let before = state(&case);
+
+        let result = make_until(&case, &mut |_| Ok(()));
+        // Restore write permissions before asserting so tempdir cleanup always succeeds.
+        for dir in [&deep, &nested, &hooks, &hidden, &dash] {
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).unwrap();
+        }
+        let outside_a_mode = fs::metadata(&outside_a).unwrap().permissions().mode() & 0o777;
+        let outside_b_mode = fs::metadata(&outside_b).unwrap().permissions().mode() & 0o777;
+        let outside_a_text = fs::read_to_string(outside_a.join("stay")).unwrap();
+        let outside_b_text = fs::read_to_string(outside_b.join("stay")).unwrap();
+        fs::set_permissions(&outside_a, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&outside_b, Permissions::from_mode(0o700)).unwrap();
+
+        let test = result.expect("read-only folders inside .git must not refuse the test");
+        assert_eq!(test.commit, head);
+        let duplicate = folder(&case).join(COPY);
+        assert_eq!(git(&duplicate, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&duplicate, &["status", "--porcelain"]), "");
+        for gone in [
+            ".git/hooks/pre-commit",
+            ".git/deep",
+            ".git/.hidden",
+            ".git/-dash",
+            ".git/link-outside",
+        ] {
+            assert!(!duplicate.join(gone).exists(), "{gone} must be removed");
+        }
+        assert_eq!(
+            outside_a_mode, 0o500,
+            "symlink inside .git/deep was followed"
+        );
+        assert_eq!(
+            outside_b_mode, 0o500,
+            "symlink at .git/link-outside was followed"
+        );
+        assert_eq!(outside_a_text, "stay-a\n");
+        assert_eq!(outside_b_text, "stay-b\n");
+        // Check agent copy files stayed untouched (ignoring our restored permissions above).
+        assert_eq!(before.len(), state(&case).len());
+    }
 }

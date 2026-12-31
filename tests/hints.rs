@@ -113,6 +113,18 @@ fn no_sign_in_from_nono_gives_no_hint() {
                 "{host}:{port} from the filter"
             );
         }
+        // The first request of a working program also comes without the sign-in.
+        assert_eq!(
+            blocked_hint(
+                &with_source("registry.npmjs.org", 443, "no-sign-in", EventSource::Nono),
+                servers
+            ),
+            None
+        );
+        let listed = hint("registry.npmjs.org", 443, "not-on-list");
+        assert_eq!(listed.reason, "Not on the list.");
+        assert_eq!(listed.allow_command, "sandyard allow registry.npmjs.org");
+        assert!(!listed.reason.contains("npm 9.2"));
     }
 }
 

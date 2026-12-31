@@ -1633,6 +1633,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
         time: ts(16),
         reason: EndReason::CommandExited,
         memory_cause: None,
+        memory_unwritten: None,
         exit_code: Some(0),
         nono_audit: NonoAuditStatus::Intact,
     };
@@ -1827,6 +1828,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             time: ts(20),
             reason,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -1867,6 +1869,7 @@ fn all_three_json_commands_match_schemas_golden_fixtures_and_reject_drift() {
             time: ts(21),
             reason: EndReason::NonoRecordBroken,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: audit.clone(),
         })

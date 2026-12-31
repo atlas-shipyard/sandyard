@@ -73,6 +73,7 @@ fn end(reason: EndReason) -> LogEvent {
         time: Timestamp::from_unix_ms(9),
         reason,
         memory_cause: None,
+        memory_unwritten: None,
         exit_code: None,
         nono_audit: NonoAuditStatus::Intact,
     }
@@ -305,6 +306,7 @@ fn also_an_equal_name_and_the_last_line_have_their_place_in_a_full_log() {
         time: Timestamp::from_unix_ms(0),
         reason: EndReason::LogLimitExceeded,
         memory_cause: None,
+        memory_unwritten: None,
         exit_code: Some(i32::MIN),
         nono_audit: NonoAuditStatus::Unavailable { detail },
     };
@@ -771,6 +773,7 @@ fn the_command_shows_the_newest_run_of_a_yard_and_how_to_allow_a_name() {
             time: Timestamp::from_unix_ms(0),
             reason: EndReason::CommandExited,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: Some(42),
             nono_audit: changed,
         };

@@ -8,7 +8,7 @@ use crate::{
     service::manager,
     types::{
         ProbeKind, ProbeReport, ProbeStatus, Refusal, RefusalKind, Rules, SandyardResult,
-        SharedLimits, YardLimits,
+        SharedLimits,
     },
 };
 use std::{
@@ -1020,39 +1020,60 @@ pub(crate) fn verify(dir: &Path, l: &SharedLimits) -> SandyardResult<()> {
     verify_weight(dir)
 }
 
-/// `rules` are those of the owner, because the slice of a running yard has their limits.
-pub fn probe(rules: &Rules) -> ProbeReport {
-    let said = std::cell::RefCell::new(String::new());
-    let look = |group: &Path, _: &YardLimits| {
+/// The probe of the shared limit, seen from the group of one service in the slice. `rules` are those
+/// of the owner, because the slice of a running yard has their limits.
+pub(crate) struct SliceProbe<'a> {
+    rules: &'a Rules,
+    /// What `check` says when the slice is right.
+    said: std::cell::RefCell<String>,
+}
+
+impl<'a> SliceProbe<'a> {
+    pub(crate) fn new(rules: &'a Rules) -> Self {
+        Self {
+            rules,
+            said: Default::default(),
+        }
+    }
+
+    pub(crate) fn look(&self, group: &Path) -> SandyardResult<()> {
         let slice = group.parent().ok_or_else(|| failed("No parent slice."))?;
-        let limits = limits(rules)?;
+        let mut limits = limits(self.rules)?;
+        // With this, a debug test shows that a start really makes this look.
+        limits.max_memory_bytes +=
+            u64::from(crate::check::planted(ProbeKind::SharedLimit, "differs")) << 20;
         verify(slice, &limits)?;
         let has_cpu_limit = limits.cpu_quota_percent.is_some();
         let missing = crate::memory::missing_numbers(slice, Path::new("/proc/meminfo"));
-        *said.borrow_mut() = verified(
+        *self.said.borrow_mut() = verified(
             has_cpu_limit,
             limit_above(slice).as_ref(),
             missing.as_deref(),
         );
         Ok(())
-    };
-    ProbeReport {
-        kind: ProbeKind::SharedLimit,
-        status: match crate::service::probe_service(ProbeKind::SharedLimit, rules, look) {
-            Ok(()) => ProbeStatus::Pass {
-                detail: said.take(),
+    }
+
+    pub(crate) fn report(&self, looked: SandyardResult<()>) -> ProbeReport {
+        ProbeReport {
+            kind: ProbeKind::SharedLimit,
+            status: match looked {
+                Ok(()) => ProbeStatus::Pass {
+                    detail: self.said.take(),
+                },
+                Err(e) => ProbeStatus::Fail {
+                    reason: e.message,
+                    hint: e.hint,
+                },
             },
-            Err(e) => ProbeStatus::Fail {
-                reason: e.message,
-                hint: e.hint,
-            },
-        },
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::YardLimits;
+
     #[test]
     fn parent_must_have_all_three_limits() {
         let root =
@@ -1324,8 +1345,11 @@ mod tests {
         };
         let (plain, advice) = crate::check::explanation(&report.probes[0]);
         assert_eq!(advice, None);
-        let json =
-            crate::json_commands::check_data(&report, crate::socket_wall::SocketWall::OwnOnly);
+        let json = crate::json_commands::check_data(
+            &report,
+            crate::socket_wall::SocketWall::OwnOnly,
+            None,
+        );
         assert_eq!(json["checks"][0]["detail"], plain);
         assert!(plain.starts_with(&warning), "{plain}");
         for words in [

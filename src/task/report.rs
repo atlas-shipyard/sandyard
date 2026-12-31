@@ -334,6 +334,7 @@ impl VerifiedLogFacts {
                 time,
                 reason,
                 memory_cause,
+                memory_unwritten: _,
                 exit_code,
                 nono_audit,
             } = event
@@ -831,6 +832,7 @@ mod tests {
             reason,
             memory_cause: None,
             memory_held: None,
+            memory_unwritten: None,
             exit_code,
             signal,
             nono_audit: NonoAuditStatus::Intact,
@@ -1448,6 +1450,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(2_000),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(137),
                 nono_audit: NonoAuditStatus::Intact,
             };

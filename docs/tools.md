@@ -51,6 +51,7 @@ Because both `PIXI_HOME` and `PIXI_CACHE_DIR` live on the yard's disk (not the m
 A yard runs programs from its `PATH` (`/run/pixi:/usr/local/bin:/usr/bin:/bin:/home/yard/env/bin`). Sandyard does not read `.nvmrc`, `.python-version`, `rust-toolchain.toml` or `go.mod`.
 
 - `node` ignores `.nvmrc`, and `python3` ignores `.python-version`.
+- On Ubuntu 24.04 and Debian 13, `apt` `npm` 9.2 can end `npm install` with `E407`: [the repair](problems.md#npm-install-ends-with-e407).
 - A Rust toolchain mounted from `~/.rustup/toolchains/...` ignores `rust-toolchain.toml`. The yard does not show `~/.cargo/bin` unless that folder is in `tool_dirs`. If you mount it, its `cargo` is rustup: it reads `rust-toolchain.toml`, then looks for toolchains under `/home/yard`, so it does not find yours.
 - `go` reads the `go` and `toolchain` lines in `go.mod`. If `GOTOOLCHAIN` is `auto` and those lines ask for a newer version than the yard has, `go` tries to download it from `proxy.golang.org` and checks it with `sum.golang.org`. Allow these two servers, show the yard a newer `go`, or set `GOTOOLCHAIN=local` inside the command. `-e GOTOOLCHAIN=...` is refused.
 
@@ -70,10 +71,10 @@ pixi global install python
 
 If the computer already has a program of the same name, that one comes first on the `PATH`, so call the new one with its full path, `/home/yard/env/bin/python3`.
 
-3. **A folder from your computer** with `tool_dirs` at the top of `~/.config/sandyard/config.toml`. The yard sees it read-only at the same path. It is not on the `PATH`, so put its `bin` folder on the `PATH` inside the command.
+3. **A folder from your computer** with [`sandyard tools add`](commands.md#sandyard-tools), or with `tool_dirs` at the top of `~/.config/sandyard/config.toml`. The yard sees it read-only at the same path. It is not on the `PATH`, so put its `bin` folder on the `PATH` inside the command.
 
-```toml
-tool_dirs = ["/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"]
+```sh
+sandyard tools add -- /home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu
 ```
 
 ```sh

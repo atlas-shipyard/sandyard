@@ -182,6 +182,7 @@ fn written(events: &[LogEvent]) -> (tempfile::TempDir, RunLog, String) {
         time: Timestamp::from_unix_ms(99),
         reason: EndReason::CommandExited,
         memory_cause: None,
+        memory_unwritten: None,
         exit_code: Some(0),
         nono_audit: NonoAuditStatus::Intact,
     };
@@ -507,6 +508,36 @@ fn server_allowed_json_forms_match_the_log_schema() {
     let mut extra = marked_value;
     extra["extra"] = json!(1);
     assert!(!validator.is_valid(&extra));
+}
+
+/// The end at the yard's own limit with file data that was not written yet, and one of 0.7 without it.
+#[test]
+fn an_end_with_unwritten_file_data_matches_the_log_schema() {
+    let validator = log_schema();
+    let end = |memory_cause, memory_unwritten| {
+        let end = LogEvent::End {
+            time: Timestamp::from_unix_ms(1),
+            reason: EndReason::MemoryLimitExceeded,
+            memory_cause,
+            memory_unwritten,
+            exit_code: None,
+            nono_audit: NonoAuditStatus::Intact,
+        };
+        serde_json::from_str::<Value>(&sandyard::json::to_line(&end).unwrap()).unwrap()
+    };
+    let with = end(Some(MemoryCause::OwnLimit), Some(5 << 20));
+    assert_eq!(with["memory_unwritten"], json!(5 << 20));
+    assert!(validator.is_valid(&with), "{with}");
+    let without = end(Some(MemoryCause::OwnLimit), None);
+    assert!(without.get("memory_unwritten").is_none(), "{without}");
+    assert!(validator.is_valid(&without), "{without}");
+    for cause in [Some(MemoryCause::SharedLimit), None] {
+        assert!(validator.is_valid(&end(cause, None)), "{cause:?}");
+        assert!(!validator.is_valid(&end(cause, Some(5))), "{cause:?}");
+    }
+    let mut retyped = with;
+    retyped["memory_unwritten"] = json!("5");
+    assert!(!validator.is_valid(&retyped));
 }
 
 /// The JSON form of a `deny` of the owner and of a closing by Sandyard itself, checked against

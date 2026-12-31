@@ -720,11 +720,53 @@ pub fn certificate(files: &std::path::Path, name: &str) -> (PathBuf, PathBuf) {
     (ca, server)
 }
 
+/// A reserved non-ephemeral loopback port held on `127.0.0.1` and (when available) `[::1]`.
+/// Dropping shuts both listeners down first so a sibling test's concurrent `fork` cannot keep
+/// the address occupied until it runs its program.
+pub struct BoundLoopbackPort {
+    v4: TcpListener,
+    v6: Option<TcpListener>,
+}
+
+impl BoundLoopbackPort {
+    pub fn port(&self) -> u16 {
+        self.v4.local_addr().unwrap().port()
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.v4.local_addr()
+    }
+
+    pub fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        self.v4.accept()
+    }
+
+    pub fn incoming(&self) -> std::net::Incoming<'_> {
+        self.v4.incoming()
+    }
+}
+
+impl Drop for BoundLoopbackPort {
+    fn drop(&mut self) {
+        shutdown_listener(&self.v4);
+        if let Some(v6) = &self.v6 {
+            shutdown_listener(v6);
+        }
+    }
+}
+
+/// Shuts a listening socket down so any `fork`-inherited copy cannot hold the address open.
+pub fn shutdown_listener(listener: &TcpListener) {
+    // SAFETY: `listener` owns an open socket fd, and `shutdown` takes plain integers.
+    let _ = unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+}
+
 /// Binds a free loopback port outside Linux's ephemeral port range (`ip_local_port_range`) so
 /// concurrent `bind(0)` or `connect()` calls in other processes cannot steal the port after the
-/// returned listener is dropped. Also checks `[::1]:port` when IPv6 loopback is available.
+/// returned reservation is dropped. Holds `[::1]:port` alongside `127.0.0.1:port` when IPv6
+/// loopback is available, and prefers ports outside `src/prove.rs`'s `16_384..32_768` range.
 /// Do not give the same number to two tests in this process between probing and publishing.
-pub fn bind_non_ephemeral_loopback_excluding(exclude: &[u16]) -> TcpListener {
+pub fn bind_non_ephemeral_loopback_excluding(exclude: &[u16]) -> BoundLoopbackPort {
     use std::collections::BTreeSet;
     use std::hash::{BuildHasher, RandomState};
     use std::net::{Ipv6Addr, SocketAddrV6};
@@ -734,22 +776,46 @@ pub fn bind_non_ephemeral_loopback_excluding(exclude: &[u16]) -> TcpListener {
     let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
     let mut limits = range.split_whitespace().map(|s| s.parse::<u16>().unwrap());
     let ephemeral = limits.next().unwrap()..=limits.next().unwrap();
+    let prove_range = 16_384..32_768;
 
-    let low = 10_000;
-    let random = RandomState::new().hash_one(std::process::id());
-    let span = ephemeral.start().saturating_sub(low).max(1);
-    let start = low + (random % u64::from(span)) as u16;
+    let low: u16 = 10_000;
+    let mut ports: Vec<u16> = (low..=u16::MAX)
+        .filter(|p| !ephemeral.contains(p) && !prove_range.contains(p))
+        .collect();
+    let mut fallback: Vec<u16> = (low..=u16::MAX)
+        .filter(|p| !ephemeral.contains(p) && prove_range.contains(p))
+        .collect();
+    let seed = RandomState::new().hash_one(std::process::id());
+    if !ports.is_empty() {
+        let by = (seed % ports.len() as u64) as usize;
+        ports.rotate_left(by);
+    }
+    if !fallback.is_empty() {
+        let by = (seed % fallback.len() as u64) as usize;
+        fallback.rotate_left(by);
+    }
+    ports.extend(fallback);
+
     let mut claimed = CLAIMED.lock().unwrap();
-    for port in (start..=u16::MAX).chain(low..start) {
-        if ephemeral.contains(&port) || exclude.contains(&port) || claimed.contains(&port) {
+    for port in ports {
+        if exclude.contains(&port) || claimed.contains(&port) {
             continue;
         }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port))
-            && (!check_v6
-                || TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)).is_ok())
-        {
+        if let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) {
+            let v6 = if check_v6 {
+                let addr = SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0);
+                match TcpListener::bind(addr) {
+                    Ok(listener) => Some(listener),
+                    Err(_) => {
+                        shutdown_listener(&v4);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             claimed.insert(port);
-            return listener;
+            return BoundLoopbackPort { v4, v6 };
         }
     }
     panic!("no free loopback port outside {ephemeral:?}");

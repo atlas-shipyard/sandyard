@@ -166,15 +166,12 @@ fn add_key(owner: &Owner, project: &PathBuf, host: &str) -> &'static str {
     key
 }
 
-fn free_port_excluding(exclude: &[u16]) -> u16 {
+fn reserve_port_excluding(exclude: &[u16]) -> helpers::servers::BoundLoopbackPort {
     helpers::servers::bind_non_ephemeral_loopback_excluding(exclude)
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
-fn free_port() -> u16 {
-    free_port_excluding(&[])
+fn reserve_port() -> helpers::servers::BoundLoopbackPort {
+    reserve_port_excluding(&[])
 }
 
 fn signal(pid: i32, signal: i32) {
@@ -411,18 +408,24 @@ fn the_command_line_wins_over_the_settings_of_the_project() {
 fn ports_of_the_settings_open_unless_the_command_line_says_otherwise() {
     let Some(owner) = new_owner() else { return };
     let project = owner.base.join("project");
-    let of_settings = free_port();
-    let typed = free_port_excluding(&[of_settings]);
+    let of_settings_guard = reserve_port();
+    let of_settings = of_settings_guard.port();
+    let typed_guard = reserve_port_excluding(&[of_settings]);
+    let typed = typed_guard.port();
     approved(
         &owner,
         &project,
         &format!("publish = [\"{of_settings}:3000\"]\n"),
     );
     let line = |host: u16, yard: u16| format!("Published: 127.0.0.1:{host} -> port {yard} of yard");
-    let (_, err) = works(run(&owner, &project, &script(&[], "true")));
+    let first = run(&owner, &project, &script(&[], "true"));
+    drop(of_settings_guard);
+    let (_, err) = works(first);
     assert!(err.contains(&line(of_settings, 3000)), "{err}");
     let pair = format!("{typed}:4000");
-    let (_, err) = works(run(&owner, &project, &script(&["-p", &pair], "true")));
+    let second = run(&owner, &project, &script(&["-p", &pair], "true"));
+    drop(typed_guard);
+    let (_, err) = works(second);
     assert!(
         err.contains(&line(typed, 4000)) && err.matches("Published:").count() == 1,
         "{err}"
@@ -575,12 +578,13 @@ fn every_account_of_a_start_names_the_same_access() {
     // run so the message, note, log, `.invalid`, and key-route checks still run everywhere.
     let has_outside = outside();
     let project = owner.base.join("project");
-    let port = free_port();
     let value = "marker-value-of-the-test";
     for (live, with_key) in [(false, false), (false, true), (true, true)] {
         if with_key && !live {
             add_key(&owner, &project, "shop.example");
         }
+        let port_guard = reserve_port();
+        let port = port_guard.port();
         let text = format!(
             "live = {live}\nallowed_servers = [\"shop.example\", \"two.invalid\"]\npublish = \
              [\"{port}:3000\"]\n[env]\nWHICH = \"{value}\"\n"
@@ -593,7 +597,9 @@ fn every_account_of_a_start_names_the_same_access() {
         } else {
             ASKS_LOCAL
         };
-        let (note, err) = works(run(&owner, &project, &script(&["-e", &typed], asks)));
+        let command = run(&owner, &project, &script(&["-e", &typed], asks));
+        drop(port_guard);
+        let (note, err) = works(command);
         let expected = Access {
             live,
             servers: match with_key {

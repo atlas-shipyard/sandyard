@@ -23,6 +23,16 @@ Add `:PORT` for ports other than 443 (for example `sandyard allow example.com:84
 
 In an ordinary yard, the change takes effect at the next start. In a yard started with [`--live`](commands.md#sandyard-run), the server opens right away (within two seconds). To remove a server from every running yard of this project (with `--global`, of every project) and cut open connections at once, run `sandyard deny` with its name, for example `sandyard deny registry.npmjs.org`. It does not close key routes or the push route (see [Limits](limits.md#16-checkpoints-and-live-server-rules)). Keep the list short: some servers host many sites, and data can leave through any server you allow (see [Limits](limits.md#4-data-can-leave-through-an-allowed-server)).
 
+## npm install ends with E407
+
+If `npm install` ends with `E407`, the program may be `npm` 9.2 from `apt` on Ubuntu 24.04 or Debian 13. That `npm` does not sign in at the yard's proxy, and no setting repairs it. Outside the yard, once, the owner of the computer runs:
+
+```sh
+sudo npm install -g npm@10
+```
+
+Then allow `registry.npmjs.org` if it is not on the list, and start again.
+
 ## A file is missing in the yard
 
 A yard receives only what is committed on your current branch, with the [whole history](limits.md#4-data-can-leave-through-an-allowed-server) of that branch. Local changes, untracked files and ignored files stay in your project folder.
@@ -100,7 +110,14 @@ Some pipes are not found: one that is made after the look, one behind a link, on
 
 ## Your branch moved while `sandyard land` ran
 
-Do not move or change your branch while `sandyard land` runs: a commit that you take away in these moments, for example with `git reset`, can come back with the landing, and `git log` then shows it again below the landed commits. Nothing is lost by this. `git revert COMMIT` takes the changes of that commit out again; the commit itself stays in the history. If later commits changed the same lines, the revert stops with a conflict that you have to solve. If COMMIT is a merge, Git also needs to know which parent stays: `git revert -m 1 COMMIT` keeps the first one, which is the branch that was merged into.
+Do not move or change your branch while `sandyard land` runs. If you did, read what `land` said. It depends on when the change happened.
+
+- **Before Git began.** For example, you took a commit away with `git reset`, or you made a new commit. `land` refuses with `branch-moved` and says `Nothing was changed in your project.` A commit that you took away stays away. Do what the message says.
+- **You went to another branch, or to none, at the same commit.** Git can then put the commits there. `land` says where they are, `and not on your branch`, and gives the two commands that bring them to your branch.
+- **While Git was writing files.** If `land` says `Git stopped in the middle.`, your branch is as you left it, but Git has already written or removed some files. Repair what Git reports, and run the `sandyard land` command that the message gives you. It says how to go on.
+- **After Git landed the commits.** You may see `Git has landed the commits, and right after that the branch of your project was moved or changed.` If you took the commits away on purpose, stop here. Running `land` again can put them back. Otherwise, return to the branch named in the message and repeat the `sandyard land` command it gives you. If you saw `Landed` instead, the commits reached the branch that the message names. A switch or reset can still happen before you see that message. Check that branch with `git log BRANCH` to see what it has now.
+
+Look at your branch with `git log` before you take anything back. `git log BRANCH` does not switch to that branch, so go to it first with `git switch BRANCH`. Only when it has a commit that you do not want, `git revert COMMIT` takes the changes of that commit out again. The commit itself stays in the history. If later commits changed the same lines, the revert stops with a conflict that you have to solve. If COMMIT is a merge, Git also needs to know which parent stays: `git revert -m 1 COMMIT` keeps the first one, which is the branch that was merged into.
 
 ## A tool that installs Git hooks
 

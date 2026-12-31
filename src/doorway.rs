@@ -548,6 +548,11 @@ fn probe_yard(programs: &Path, base: &Path) -> SandyardResult<&'static str> {
     // socket ends the helper.
     let port = receive_and_verify_doorway(&handoff, wall.pid());
     if port.is_ok() {
+        if crate::check::planted(ProbeKind::Bubblewrap, "hangs") {
+            // The helper waits for the answer, so nothing of the yard has begun.
+            // SAFETY: it is not waited for yet, so its group still has this number.
+            unsafe { libc::kill(-(wall.pid() as i32), libc::SIGSTOP) };
+        }
         let _ = accept_doorway(handoff);
     } else {
         drop(handoff);

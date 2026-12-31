@@ -268,6 +268,34 @@ fn only_one_of_two_landed_commits_is_missing() {
     owner.nothing_is_left();
 }
 
+/// The count is of commits that the branch does not have. The list cannot tell whether the branch had one
+/// of them before, so it says that one can be such a commit.
+#[test]
+fn a_counted_commit_can_be_one_that_the_branch_had_before() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let told = "With commits\n  Your branch does not have these commits now. \
+                Some may be commits that it had before.\n  work  ";
+    let says_so = || {
+        let text = works(owner.sandyard().args(["ls", "--waiting"]));
+        assert!(text.starts_with(told), "{text}");
+        assert!(text.contains("  1 commit, "), "{text}");
+        assert_eq!(data(&owner)["with_commits"][0]["commits"], 1);
+    };
+    git(&project, &["commit", "--allow-empty", "-qm", "owner"]);
+    works(&mut run(&owner, "work", "true"));
+    nothing_waits(&owner);
+    // The agent has made no commit. The one that counts is the one that the owner takes back.
+    git(&project, &["reset", "-q", "--hard", "HEAD~1"]);
+    says_so();
+    git(&project, &["reset", "-q", "--hard", "ORIG_HEAD"]);
+    nothing_waits(&owner);
+    // An ordinary new commit of the agent gets the same words.
+    works(&mut run(&owner, "work", COMMIT));
+    says_so();
+    owner.nothing_is_left();
+}
+
 /// Exactly these files of `other`, from the row of `name`, which counts so many commits.
 #[track_caller]
 fn row(list: &Value, name: &str, commits: u64, moved: bool, other: &str, files: &[&str]) {
@@ -728,6 +756,13 @@ fn the_oldest_end_comes_first_and_the_list_grants_no_review() {
         "{text}"
     );
     assert!(!text.contains("not for the list"));
+    // Said once, above the commits, and not above the uncommitted work.
+    let told = "does not have these commits now";
+    assert_eq!(text.matches(told).count(), 1, "{text}");
+    assert!(
+        text.find(told) < text.find("Uncommitted work only"),
+        "{text}"
+    );
     assert!(text.contains(r"a\x1bb"), "{text}");
     assert!(!text.contains('\x1b'));
     works(owner.sandyard().args(["stop", "--yard", "live"]));

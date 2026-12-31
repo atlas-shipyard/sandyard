@@ -949,6 +949,56 @@ fn a_stop_overtakes_a_long_text_that_nobody_reads() {
     owner.nothing_is_left();
 }
 
+#[test]
+fn task_and_result_agree_on_unfinished_git_work() {
+    let Some(owner) = Owner::new() else { return };
+    let cases = [
+        ("clean", "true", None),
+        ("picking", "mkdir .git/sequencer", None),
+        ("aside", "git rev-parse HEAD > .git/MERGE_AUTOSTASH", None),
+        (
+            "looped-autostash",
+            "ln -s MERGE_AUTOSTASH .git/MERGE_AUTOSTASH",
+            Some("MERGE_AUTOSTASH"),
+        ),
+        // Git warns when it cannot open sequencer/todo. Both reports then lose the counts.
+        (
+            "looped-sequencer",
+            "ln -s sequencer .git/sequencer",
+            Some("sequencer"),
+        ),
+    ];
+    let seen = cases.map(|(yard, script, looped)| {
+        let words = ["--yard", yard, "--", "/bin/sh", "-c", script];
+        let (code, out, err) = end(&mut task(&owner, "120s", &words));
+        assert_eq!(code, Some(EXIT_WITHOUT_COMMITS), "{out}{err}");
+        let task = report(&out);
+        if let Some(name) = looped {
+            let path = copy_of(&owner, yard).join(".git").join(name);
+            assert_eq!(
+                fs::metadata(path).unwrap_err().raw_os_error(),
+                Some(libc::ELOOP)
+            );
+        }
+        let (code, out, err) = end(owner.sandyard().args(["result", "--json", "--yard", yard]));
+        assert_eq!(code, Some(0), "{out}{err}");
+        let result: Value = serde_json::from_str(&out).unwrap();
+        let data = &result["data"];
+        assert_eq!(data["run"]["id"], task.run.unwrap().as_str());
+        let unfinished = match data.get("not_committed").unwrap() {
+            Value::Null => None,
+            counts => Some(counts["unfinished"].as_bool().unwrap()),
+        };
+        (
+            task.not_committed.map(|counts| counts.unfinished),
+            unfinished,
+        )
+    });
+    owner.nothing_is_left();
+    let expected = [Some(false), Some(true), Some(true), Some(true), None];
+    assert_eq!(seen, expected.map(|flag| (flag, flag)));
+}
+
 /// Compared with plain Git: each task counts only the new commit added after the copy's HEAD before
 /// that task began, and commits with a non-zero exit code still report `command-failed`.
 #[test]

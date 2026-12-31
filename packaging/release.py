@@ -16,6 +16,8 @@ until these lines fit together.
 
 Pass `--auto` once per tested system (default: one file, `<repo>/target/release-results.json`),
 and `--session` for JSON result files written by `tests/release/debian_session.py after-restart`.
+An ordinary release needs the results of every supported system and both Debian 13 session checks.
+Only a rehearsal gives a page with fewer. A fast release may leave the session checks out, and then its page says so.
 
 The results do not have to be from the commit that is released. They count for it as long as the program is
 built from the same files and only pages or single tests have changed since. packaging/evidence.py has this
@@ -126,22 +128,31 @@ FAST_FIRST_TRY_ORDER: tuple[tuple[str, str], ...] = (
 # Every other file in packaging/program-files.txt counts as protected.
 FAST_ORDINARY_PROGRAM_FILES: dict[str, str] = {
     "LICENSE": "notice",
-    "src/prove/curves.txt": "curves",
 }
 
-# Resource-limit and measurement-sensitive files: changing any of these (or a directory split
+# Start-time and idle-memory files: changing any of these (or a directory split
 # under <stem>/) requires judged tests/release/measure.py results for this commit across all five systems.
+# Cargo.toml and Cargo.lock stand here, but a version-only bump does not.
 FAST_MEASURE_PATHS: tuple[str, ...] = (
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "packaging/apparmor/sandyard",
+    "rust-toolchain.toml",
     "src/budget.rs",
+    "src/check.rs",
+    "src/folders.rs",
     "src/memory.rs",
+    "src/nono.rs",
     "src/reserve.rs",
     "src/rules.rs",
     "src/run.rs",
     "src/service.rs",
+    "src/starter.rs",
     "src/supervisor.rs",
-    "src/test.rs",
-    "src/timeout.rs",
     "src/types.rs",
+    "src/wall.rs",
+    "src/yards.rs",
 )
 MEASURE_START_REQ = "A quick start adds at most 0.4s typical and 0.5s at 95th percentile"
 MEASURE_MEMORY_REQ = "Idle memory after 30 seconds is at most 45 MiB"
@@ -505,6 +516,10 @@ class GateCiRun:
     steps: tuple[str, ...]
     # The steps of each part, when the run was split into parts. None for one whole run of ci.yml.
     parts: dict[str, tuple[str, ...]] | None = None
+    # When set, this entry is the whole green check of that earlier commit, and `parts` are of `commit`.
+    from_commit: str = ""
+    # The parts of the earlier six-part check, when that check was split. None for one whole job of M.
+    from_parts: dict[str, tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -604,6 +619,184 @@ def source_of(repo: Path, commit: str) -> str:
         return evidence.source_digest(repo, commit)
     except evidence.Unknown as exc:
         raise ReleaseError(f"It is not known what {commit} is built from: {exc}") from exc
+
+
+# Test files that each kind of release evidence runs. A piece made for an earlier commit counts
+# only when these files are the same. Cargo tests of the installed suite are named by the table.
+SUITE_RUNNER_FILES: tuple[str, ...] = (
+    "tests/release/run.py",
+    "tests/release/starts.py",
+    "tests/release/user_login.py",
+    "tests/release/requirements.tsv",
+    "tests/release/measure.py",
+    "tests/next_start_loads/agents.json",
+    "packaging/evidence.py",
+)
+SESSION_TEST_FILES: tuple[str, ...] = (
+    "tests/release/debian_session.py",
+    "packaging/evidence.py",
+    "packaging/install.sh",
+)
+FIRST_TRY_TEST_FILES: tuple[str, ...] = (
+    "packaging/first_try.py",
+    "packaging/first_try_judge.py",
+    "packaging/evidence.py",
+    "docs/install.md",
+    "docs/going-back.md",
+    "packaging/install.sh",
+)
+MEASURE_TEST_FILES: tuple[str, ...] = (
+    "tests/release/measure.py",
+    "tests/release/run.py",
+    "tests/release/starts.py",
+    "tests/release/user_login.py",
+    "tests/release/requirements.tsv",
+    "tests/next_start_loads/agents.json",
+    "tests/start_time.rs",
+    "tests/memory.rs",
+    "packaging/evidence.py",
+)
+HELPER_PREFIX = "tests/helpers/"
+PUBLIC_RUN_RE = re.compile(r"^[1-9][0-9]{0,19}$")
+gate_ci = _load_sibling("sandyard_gate_ci", "gate_ci.py")
+
+
+def _rev(repo: Path, name: str) -> str:
+    try:
+        return evidence.git(repo, "rev-parse", "--verify", "--end-of-options", name).decode().strip()
+    except evidence.Unknown:
+        return ""
+
+
+def commit_of_tree(repo: Path, tree: str, toward: str) -> str:
+    """The commit whose tree is `tree`, preferring an ancestor of `toward`."""
+    if not COMMIT_RE.fullmatch(tree):
+        return ""
+    if _rev(repo, f"{tree}^{{commit}}") == tree and _rev(repo, f"{tree}^{{tree}}"):
+        return tree
+    try:
+        listed = evidence.git(repo, "log", "--all", "--format=%H %T").decode().splitlines()
+    except evidence.Unknown:
+        return ""
+    found = [line.split()[0] for line in listed if line.endswith(f" {tree}") and COMMIT_RE.fullmatch(line.split()[0])]
+    for commit in found:
+        if commit == toward or _is_ancestor_commit(repo, commit, toward):
+            return commit
+    for commit in found:
+        if related_commits(repo, commit, toward):
+            return commit
+    return found[0] if found else ""
+
+
+def _is_ancestor_commit(repo: Path, ancestor: str, descendant: str) -> bool:
+    try:
+        evidence.git(repo, "merge-base", "--is-ancestor", ancestor, descendant)
+        return True
+    except evidence.Unknown:
+        return False
+
+
+def first_public_parent(repo: Path, commit: str) -> str:
+    """The first parent, which is the parent on the line a release is published from."""
+    return _rev(repo, f"{commit}^1")
+
+
+def related_commits(repo: Path, made: str, released: str) -> bool:
+    if made == released:
+        return True
+    if _is_ancestor_commit(repo, made, released):
+        return True
+    parent = first_public_parent(repo, made)
+    return bool(parent) and parent == first_public_parent(repo, released)
+
+
+def _entry(repo: Path, commit: str, path: str) -> bytes:
+    try:
+        return evidence.git(repo, "ls-tree", "-z", "--full-tree", commit, "--", path)
+    except evidence.Unknown:
+        return b""
+
+
+def first_changed_path(repo: Path, made: str, released: str, paths: Sequence[str], prefixes: Sequence[str] = ()) -> str:
+    for path in paths:
+        if _entry(repo, made, path) != _entry(repo, released, path):
+            return path
+    for prefix in prefixes:
+        try:
+            before = evidence.git(repo, "ls-tree", "-r", "-z", "--full-tree", made, "--", prefix)
+            after = evidence.git(repo, "ls-tree", "-r", "-z", "--full-tree", released, "--", prefix)
+        except evidence.Unknown:
+            return prefix
+        if before != after:
+            names_before = {os.fsdecode(item.split(b"\t", 1)[1]) for item in before.split(b"\0") if item}
+            names_after = {os.fsdecode(item.split(b"\t", 1)[1]) for item in after.split(b"\0") if item}
+            for name in sorted(names_before | names_after):
+                if _entry(repo, made, name) != _entry(repo, released, name):
+                    return name
+            return prefix
+    return ""
+
+
+def suite_test_files(repo: Path, commit: str) -> tuple[str, ...]:
+    """Runner files of the installed suite, and each cargo test file named by the table of `commit`."""
+    names = list(SUITE_RUNNER_FILES)
+    try:
+        text = evidence.git(repo, "show", f"{commit}:{evidence.TABLE}").decode("utf-8")
+    except evidence.Unknown:
+        return tuple(names)
+    seen: set[str] = set()
+    for line in text.splitlines()[1:]:
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or parts[1].startswith("needs a person:"):
+            continue
+        for test in parts[1].split(","):
+            head = test.strip().partition("::")[0]
+            if not head or head == "lib" or head in seen:
+                continue
+            seen.add(head)
+            names.append(f"tests/{head}.rs")
+            names.append(f"tests/{head}")
+    return tuple(names)
+
+
+def carry_refusal(
+    repo: Path,
+    kind: str,
+    made: str,
+    released: str,
+    *,
+    recorded_archive: str = "",
+    built_archive: str = "",
+    test_files: Sequence[str] = (),
+    prefixes: Sequence[str] = (),
+) -> str:
+    """Why evidence made for `made` does not count for `released`, naming the first difference, or nothing."""
+    if not COMMIT_RE.fullmatch(made) or not _rev(repo, f"{made}^{{commit}}"):
+        return f"{kind}: the results do not name the commit they were made for"
+    if made == released:
+        return ""
+    if not related_commits(repo, made, released):
+        return (
+            f"{kind}: commit {made[:12]} is not an ancestor of {released[:12]}, "
+            "and they do not have the same first public parent"
+        )
+    try:
+        digest_made = evidence.source_digest(repo, made)
+        digest_released = evidence.source_digest(repo, released)
+    except evidence.Unknown as exc:
+        return f"{kind}: the program digest is not known ({exc})"
+    if digest_made != digest_released:
+        return (
+            f"{kind}: the program digest differs "
+            f"({digest_made[:12]} at {made[:12]}, {digest_released[:12]} at {released[:12]})"
+        )
+    if recorded_archive and built_archive and recorded_archive != built_archive:
+        return f"{kind}: the archive bytes differ"
+    if changed := first_changed_path(repo, made, released, test_files, prefixes):
+        return f"{kind}: the test files differ: {changed}"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -745,7 +938,7 @@ def check_page_version(page_text: str, version: str, rehearsal: bool) -> None:
 
 
 def source_text(built: "BuiltArchive", version: str, tree: str) -> str:
-    """The small file that publish.py takes: what was built, and from which source."""
+    """The small file beside the archive: what was built, and from which source."""
     values = dict(zip(SOURCE_KEYS, (built.commit, version, built.archive_sha256, tree, built.source)))
     return json.dumps(values, indent=2) + "\n"
 
@@ -1386,6 +1579,7 @@ def check_still_counts(
     requirements: list[Requirement],
     autos: Sequence[AutoResults],
     sessions: Sequence[SessionResults] = (),
+    built_archive: str = "",
 ) -> None:
     """Refuse every result whose tests are other ones in this commit, by the rule of packaging/evidence.py."""
     known: dict[str, object] = {}
@@ -1398,6 +1592,24 @@ def check_still_counts(
 
     problems: list[str] = []
     for auto in autos:
+        made = commit_of_tree(repo, auto.tests_tree, commit) if COMMIT_RE.fullmatch(auto.tests_tree) else ""
+        if why := carry_refusal(
+            repo,
+            f"installed suite ({auto.system})",
+            made,
+            commit,
+            recorded_archive=auto.archive_sha256,
+            built_archive=built_archive,
+            test_files=suite_test_files(repo, made or commit),
+            prefixes=(HELPER_PREFIX,),
+        ):
+            # A changed cargo test of one row is repaired by running that row again. The runner files are not.
+            runner_changed = first_changed_path(
+                repo, made, commit, SUITE_RUNNER_FILES, (HELPER_PREFIX,)
+            ) if made and made != commit and related_commits(repo, made, commit) else ""
+            if runner_changed or not made or made == commit or "test files differ" not in why:
+                problems.append(why)
+                continue
         stale: dict[str, list[str]] = {}
         for req in requirements:
             row = auto.rows.get(req.text)
@@ -1411,24 +1623,19 @@ def check_still_counts(
             shown = "; ".join(names[:3]) + (f"; and {len(names) - 3} more" if len(names) > 3 else "")
             problems.append(f"automated results ({auto.system}): {len(names)} row(s) have to run again, because {why}: {shown}")
     for sess in sessions:
-        if why := since(sess.tests_tree).why():
-            problems.append(f"session results ({sess.kind}) have to run again, because {why}")
+        made = commit_of_tree(repo, sess.tests_tree, commit) if COMMIT_RE.fullmatch(sess.tests_tree) else ""
+        if why := carry_refusal(
+            repo,
+            f"Debian session ({sess.kind})",
+            made,
+            commit,
+            recorded_archive=sess.archive_sha256,
+            built_archive=built_archive,
+            test_files=SESSION_TEST_FILES,
+        ):
+            problems.append(why)
     if problems:
-        raise ReleaseError([*problems, "`python3 packaging/evidence.py OLD` says how."])
-
-
-def _blob_oid(repo: Path, commit: str, rel_path: str) -> str:
-    try:
-        out = evidence.git(repo, "ls-tree", "-z", "--full-tree", commit, "--", rel_path)
-    except evidence.Unknown as exc:
-        raise ReleaseError(f"first-try: could not read {rel_path} at {commit[:12]}: {exc}") from exc
-    entries = [e for e in out.split(b"\0") if e]
-    if len(entries) != 1:
-        raise ReleaseError(f"first-try: {rel_path} is missing at commit {commit[:12]}")
-    header = entries[0].split(b"\t", 1)[0].decode("ascii", errors="replace").split()
-    if len(header) != 3 or header[1] != "blob":
-        raise ReleaseError(f"first-try: {rel_path} at {commit[:12]} is not a regular file")
-    return header[2]
+        raise ReleaseError(problems)
 
 
 def validate_first_try_results(
@@ -1469,7 +1676,7 @@ def validate_first_try_results(
         tc = data.get("first_try_commit")
         if not isinstance(c, str) or not COMMIT_RE.fullmatch(c):
             raise ReleaseError(f"first-try: {path.name} has invalid commit {c!r}")
-        if not isinstance(tc, str) or not COMMIT_RE.fullmatch(tc):
+        if not isinstance(tc, str) or not HEX64_RE.fullmatch(tc):
             raise ReleaseError(f"first-try: {path.name} has invalid first_try_commit {tc!r}")
         commits.add(c)
         tool_commits.add(tc)
@@ -1481,36 +1688,36 @@ def validate_first_try_results(
 
     tested_commit = next(iter(commits))
     tool_commit = next(iter(tool_commits))
+    recorded_archives = {
+        str(json.loads(path.read_text(encoding="utf-8")).get("archive_sha256", ""))
+        for path in files
+    }
+    recorded_archive = next(iter(recorded_archives)) if len(recorded_archives) == 1 else ""
 
     if tested_commit != commit:
-        res = evidence.again(repo, tested_commit, commit)
-        if res.everything:
-            raise ReleaseError(
-                f"first-try: results for {tested_commit[:12]} do not count for {commit[:12]}: {res.everything}"
-            )
-        bad_changes = [
-            name
-            for name in res.changed
-            if name in FIRST_TRY_INVALIDATING_FILES or not evidence.is_page(name)
-        ]
-        if bad_changes:
-            raise ReleaseError(
-                f"first-try: results for {tested_commit[:12]} must run again for {commit[:12]} because "
-                f"{', '.join(bad_changes)} changed"
-            )
+        if why := carry_refusal(
+            repo,
+            "first try",
+            tested_commit,
+            commit,
+            recorded_archive=recorded_archive,
+            built_archive=built.archive_sha256,
+            test_files=FIRST_TRY_TEST_FILES,
+        ):
+            raise ReleaseError(why)
 
-    if tool_commit != commit:
-        for script_rel in ("packaging/first_try.py", "packaging/first_try_judge.py"):
-            if _blob_oid(repo, tool_commit, script_rel) != _blob_oid(repo, commit, script_rel):
-                raise ReleaseError(
-                    f"first-try: {script_rel} changed between {tool_commit[:12]} and {commit[:12]}; run a new first try"
-                )
-
-    for rel in ("docs/install.md", "packaging/install.sh"):
-        if tested_commit != commit and _blob_oid(repo, tested_commit, rel) != _blob_oid(repo, commit, rel):
-            raise ReleaseError(
-                f"first-try: {rel} changed between {tested_commit[:12]} and {commit[:12]}; run a new first try"
-            )
+    try:
+        tool_files = {
+            rel: evidence.git(repo, "show", f"{commit}:{rel}")
+            for rel in first_try_judge.TOOL_FILES
+        }
+    except evidence.Unknown as exc:
+        raise ReleaseError(f"first-try: could not read the tool files at {commit[:12]}: {exc}") from exc
+    if tool_commit != first_try_judge.tool_digest_of(tool_files):
+        raise ReleaseError(
+            "first-try: packaging/first_try.py and packaging/first_try_judge.py are not the files that ran; "
+            "run a new first try"
+        )
 
     green, errors, records = first_try_judge.judge_files(
         [first_try_dir],
@@ -1547,6 +1754,17 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
         return True
     except evidence.Unknown:
         return False
+
+
+def made_in_public(repo: Path, commit: str) -> bool:
+    """Whether `commit` comes after the last full release in the public history, so that everybody can see it."""
+    text = _git_show_optional(repo, commit, LAST_FULL_RELEASE_FILE) or ""
+    entries = [line.split() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if len(entries) != 1 or not COMMIT_RE.fullmatch(entries[0][-1]):
+        return False
+    if run_git(repo, "rev-parse", "--is-shallow-repository").strip() != "false":
+        raise ReleaseError("This clone has only a part of the history. Run git fetch --unshallow --tags first.")
+    return _is_ancestor(repo, entries[0][-1], commit)
 
 
 def read_last_full_release(repo: Path, commit: str, candidate_version: str) -> tuple[str, str, str]:
@@ -1743,6 +1961,7 @@ def classify_fast_changes(
     Returns (protected_files, measure_files). Every file that goes into the archive
     (packaging/program-files.txt at either commit) is protected unless it stands in
     FAST_ORDINARY_PROGRAM_FILES or is a version-only bump in Cargo.toml / Cargo.lock.
+    A Cargo.toml or Cargo.lock change that is not a version-only bump also needs a measurement.
     """
     if not COMMIT_RE.fullmatch(last_full_commit):
         raise ReleaseError(f"Invalid last full commit hash: {last_full_commit!r}.")
@@ -1774,19 +1993,18 @@ def classify_fast_changes(
     for path in changed:
         if not _in_program_files(path, prog_entries):
             continue
-        if path == "Cargo.toml":
-            if not _cargo_toml_only_version_bump(
-                _git_show_optional(repo, last_full_commit, path),
-                _git_show_optional(repo, commit, path),
-            ):
+        if path in ("Cargo.toml", "Cargo.lock"):
+            old_text = _git_show_optional(repo, last_full_commit, path)
+            new_text = _git_show_optional(repo, commit, path)
+            bump = (
+                _cargo_toml_only_version_bump(old_text, new_text)
+                if path == "Cargo.toml"
+                else _cargo_lock_only_version_bump(old_text, new_text)
+            )
+            if not bump:
                 protected.append(path)
-            continue
-        if path == "Cargo.lock":
-            if not _cargo_lock_only_version_bump(
-                _git_show_optional(repo, last_full_commit, path),
-                _git_show_optional(repo, commit, path),
-            ):
-                protected.append(path)
+                if _matches_measure_path(path):
+                    measure.append(path)
             continue
         if path in FAST_ORDINARY_PROGRAM_FILES:
             continue
@@ -1807,6 +2025,11 @@ def _missing_supported_slots(autos: Sequence[AutoResults]) -> list[str]:
         if not present:
             missing.append(label)
     return missing
+
+
+def _missing_debian_sessions(sessions: Sequence[SessionResults]) -> list[str]:
+    seen = {s.kind for s in sessions}
+    return [kind for kind in ("desktop", "server") if kind not in seen]
 
 
 def check_fast_protected_changes(
@@ -2132,7 +2355,10 @@ def parse_gate_results(path: Path) -> GateResults:
         extra_ci = sorted(set(ci_raw.keys()) - set(FAST_UBUNTU_SLOTS))
         if extra_ci:
             problems.append(f"gate file: unknown ci system(s): {', '.join(extra_ci)}")
-        allowed_ci_keys = {"system", "commit", "result", "passed", "failed", "output_sha256", "steps", "parts"}
+        allowed_ci_keys = {
+            "system", "commit", "result", "passed", "failed", "output_sha256", "steps", "parts",
+            "from_commit", "from_parts",
+        }
         for sys_name in FAST_UBUNTU_SLOTS:
             entry = ci_raw.get(sys_name)
             if not isinstance(entry, dict):
@@ -2178,6 +2404,10 @@ def parse_gate_results(path: Path) -> GateResults:
                         row_bad = True
                     else:
                         clean_steps.append(str(s_val).strip())
+            from_raw = entry.get("from_commit", "")
+            if from_raw and (not isinstance(from_raw, str) or not COMMIT_RE.fullmatch(from_raw)):
+                problems.append(f"gate file: ci.{sys_name}.from_commit must be a 40-char commit hash")
+                row_bad = True
             parts_raw = entry.get("parts")
             clean_parts: dict[str, tuple[str, ...]] | None = None
             if "parts" in entry:
@@ -2192,6 +2422,25 @@ def parse_gate_results(path: Path) -> GateResults:
                     row_bad = True
                 else:
                     clean_parts = {part: tuple(name.strip() for name in names) for part, names in parts_raw.items()}
+            from_parts_raw = entry.get("from_parts")
+            clean_from_parts: dict[str, tuple[str, ...]] | None = None
+            if "from_parts" in entry:
+                if not from_raw:
+                    problems.append(f"gate file: ci.{sys_name}.from_parts needs from_commit")
+                    row_bad = True
+                elif (
+                    not isinstance(from_parts_raw, dict)
+                    or not from_parts_raw
+                    or not all(is_single_line(part) for part in from_parts_raw)
+                    or not all(isinstance(names, list) and names for names in from_parts_raw.values())
+                    or not all(is_single_line(name) for names in from_parts_raw.values() for name in names)
+                ):
+                    problems.append(f"gate file: ci.{sys_name}.from_parts must name each part with its passed steps")
+                    row_bad = True
+                else:
+                    clean_from_parts = {
+                        part: tuple(name.strip() for name in names) for part, names in from_parts_raw.items()
+                    }
             if not row_bad:
                 ci_runs[sys_name] = GateCiRun(
                     system=str(entry_sys).strip(),
@@ -2202,6 +2451,8 @@ def parse_gate_results(path: Path) -> GateResults:
                     output_sha256=str(out_sha),
                     steps=tuple(clean_steps),
                     parts=clean_parts,
+                    from_commit=str(from_raw) if from_raw else "",
+                    from_parts=clean_from_parts,
                 )
 
     readings_raw = raw.get("readings")
@@ -2246,16 +2497,201 @@ def parse_gate_results(path: Path) -> GateResults:
     return GateResults(ci=ci_runs, writer_family=writer_family_s, readings=tuple(readings))
 
 
+def _changed_paths(repo: Path, old: str, new: str) -> tuple[str, ...]:
+    try:
+        before = evidence.entries(repo, evidence.tree_of(repo, old))
+        after = evidence.entries(repo, evidence.tree_of(repo, new))
+    except evidence.Unknown:
+        return ()
+    return tuple(sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name)))
+
+
+def _only_tests_or_pages(paths: Sequence[str]) -> bool:
+    return all(path.startswith("tests/") or evidence.is_page(path) for path in paths)
+
+
+def _ci_plan_of(repo: Path, commit: str) -> dict[str, list[dict[str, object]]] | None:
+    """The plan of tests/ci/parts.py for ci.yml at `commit`, or None when that cannot be read."""
+    try:
+        workflow = evidence.git(repo, "show", f"{commit}:.github/workflows/ci.yml")
+        parts_src = evidence.git(repo, "show", f"{commit}:tests/ci/parts.py")
+        evidence_src = evidence.git(repo, "show", f"{commit}:packaging/evidence.py")
+    except evidence.Unknown:
+        return None
+    with tempfile.TemporaryDirectory(prefix="sandyard-ci-plan-") as tmp:
+        root = Path(tmp)
+        (root / ".github" / "workflows").mkdir(parents=True)
+        (root / "tests" / "ci").mkdir(parents=True)
+        (root / "packaging").mkdir()
+        (root / ".github/workflows/ci.yml").write_bytes(workflow)
+        (root / "tests/ci/parts.py").write_bytes(parts_src)
+        (root / "packaging/evidence.py").write_bytes(evidence_src)
+        spec = importlib.util.spec_from_file_location(
+            f"sandyard_ci_parts_{commit[:12]}", root / "tests/ci/parts.py"
+        )
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+            _env, steps = module.the_job(workflow.decode("utf-8"))
+            planned = module.plan(steps)
+        except (Exception, SystemExit):
+            return None
+        if not isinstance(planned, dict):
+            return None
+        return planned
+
+
+def _parts_for_changed_files(repo: Path, commit: str, paths: Sequence[str]) -> tuple[str, ...] | None:
+    """The parts that hold these changed files, or None when that cannot be shown and every part must run."""
+    planned = _ci_plan_of(repo, commit)
+    if planned is None:
+        return None
+    owners: dict[str, set[str]] = {}
+    for part, steps in planned.items():
+        for step in steps:
+            run = str(step.get("run") or "")
+            for name in re.findall(r"--test\s+([A-Za-z0-9_]+)", run):
+                owners.setdefault(name, set()).add(str(part))
+    needed = {"checks"}
+    for path in paths:
+        if evidence.is_page(path):
+            return None
+        if not path.startswith("tests/"):
+            return None
+        if path.startswith(("tests/helpers/", "tests/ci/", "tests/release/")):
+            return None
+        match = re.fullmatch(r"tests/([a-z0-9_]+)(?:\.rs|/.*)", path)
+        if match is None:
+            return None
+        name = match.group(1)
+        held = owners.get(name)
+        if not held:
+            return None
+        needed.update(held)
+    return tuple(part for part in ("checks", "walls", "prove", "memory", "tasks", "yards") if part in needed)
+
+
 def _gate_commit_counts(repo: Path, tested_commit: str, candidate_commit: str) -> str:
-    """Return empty string when tested_commit equals candidate or has identical program & test files."""
+    """Complete checks count only for the commit they ran on."""
     if tested_commit == candidate_commit:
         return ""
-    res = evidence.again(repo, tested_commit, candidate_commit)
-    if res.everything:
-        return res.everything
-    if res.tests:
-        names = ", ".join(sorted(res.tests)[:4])
-        return f"test(s) must run again ({names})"
+    return f"the complete check is for {tested_commit[:12]}, not {candidate_commit[:12]}"
+
+
+def evidence_made_for(
+    repo: Path,
+    commit: str,
+    autos: Sequence[AutoResults],
+    sessions: Sequence[SessionResults],
+    measures: Sequence[MeasureResults],
+    first_try: dict[str, dict] | None,
+    gate: GateResults | None = None,
+    arm64: Arm64Release | None = None,
+) -> list[str]:
+    """Page lines for each piece that was made for a commit other than the one released."""
+    notes: list[str] = []
+    for auto in autos:
+        made = commit_of_tree(repo, auto.tests_tree, commit) if COMMIT_RE.fullmatch(auto.tests_tree) else ""
+        if made and made != commit:
+            notes.append(f"installed suite on {auto.system} was made for commit `{made}`")
+    for sess in sessions:
+        made = commit_of_tree(repo, sess.tests_tree, commit) if COMMIT_RE.fullmatch(sess.tests_tree) else ""
+        if made and made != commit:
+            notes.append(f"Debian session ({sess.kind}) was made for commit `{made}`")
+    for measure in measures:
+        made = commit_of_tree(repo, measure.source_tree, commit) if COMMIT_RE.fullmatch(measure.source_tree) else ""
+        if made and made != commit:
+            notes.append(f"measurement on {measure.system} was made for commit `{made}`")
+    if first_try:
+        made_commits = {str(rec.get("commit", "")) for rec in first_try.values()}
+        for made in sorted(made_commits):
+            if COMMIT_RE.fullmatch(made) and made != commit:
+                notes.append(f"first try was made for commit `{made}`")
+    if gate is not None:
+        for sys_name, run in gate.ci.items():
+            earlier = run.from_commit
+            if COMMIT_RE.fullmatch(earlier) and earlier != commit:
+                notes.append(f"complete check on {sys_name} was made for commit `{earlier}`")
+    if arm64 is not None:
+        auto = arm64.day.auto
+        made = commit_of_tree(repo, auto.tests_tree, commit) if COMMIT_RE.fullmatch(auto.tests_tree) else ""
+        if made and made != commit:
+            notes.append(f"Arm64 installed suite on {auto.system} was made for commit `{made}`")
+    return notes
+
+
+def public_run_refusal(repo: Path, commit: str, version: str, run_number: str, log_path: Path) -> str:
+    """Why this public six-part log does not stand for `commit`. The log file is read here; no server is asked."""
+    if not PUBLIC_RUN_RE.fullmatch(run_number):
+        return f"the public run number {run_number!r} is not a run number"
+    if _rev(repo, f"refs/tags/v{version}"):
+        return f"the public run must be named before the tag v{version}"
+    if not log_path.is_file():
+        return f"the public run log is missing: {log_path}"
+    try:
+        entry = gate_ci.parse_ci_logs([log_path], system="ubuntu-24.04", commit=commit)
+    except (gate_ci.GateCiError, OSError) as exc:
+        return f"public run {run_number}: {exc}"
+    if entry.get("result") != "passed":
+        return f"public run {run_number} is not green"
+    parts = entry.get("parts")
+    if not isinstance(parts, dict) or set(parts) != {"checks", "walls", "prove", "memory", "tasks", "yards"}:
+        return f"public run {run_number} is not the six-part run"
+    run = GateCiRun(
+        system="ubuntu-24.04",
+        commit=commit,
+        result=str(entry.get("result", "")),
+        passed=int(entry.get("passed", 0) or 0),
+        failed=int(entry.get("failed", 0) or 0),
+        output_sha256=str(entry.get("output_sha256", "")),
+        steps=tuple(str(name) for name in entry.get("steps") or ()),
+        parts={str(part): tuple(str(name) for name in names) for part, names in parts.items()},
+    )
+    try:
+        wf_steps = _ci_workflow_steps(repo, commit)
+        p_plans = _ci_parts_step_counts(repo, commit, wf_steps)
+    except ReleaseError as exc:
+        return f"public run {run_number}: {exc.problems[0]}"
+    problems: list[str] = []
+    _validate_ci_step_list("ubuntu-24.04", run, wf_steps, p_plans, problems)
+    if problems:
+        return f"public run {run_number}: {problems[0]}"
+    return ""
+
+
+def gate_exception_refusal(
+    repo: Path,
+    released: str,
+    earlier: str,
+    parts_of_released: dict[str, tuple[str, ...]] | None,
+) -> str:
+    """Why a whole green check of `earlier` plus parts of `released` does not stand for `released`."""
+    if not COMMIT_RE.fullmatch(earlier) or not _rev(repo, f"{earlier}^{{commit}}"):
+        return "the earlier complete check does not name its commit"
+    if not related_commits(repo, earlier, released):
+        return (
+            f"commit {earlier[:12]} is not an ancestor of {released[:12]}, "
+            "and they do not have the same first public parent"
+        )
+    try:
+        if evidence.source_digest(repo, earlier) != evidence.source_digest(repo, released):
+            return "the program digest differs"
+    except evidence.Unknown as exc:
+        return f"the program digest is not known ({exc})"
+    changed = _changed_paths(repo, earlier, released)
+    if not changed or not _only_tests_or_pages(changed):
+        first = next((path for path in changed if not path.startswith("tests/") and not evidence.is_page(path)), changed[0] if changed else "")
+        return f"more than tests or pages differ: {first}" if first else "nothing differs, so the check must be for this commit"
+    wanted = _parts_for_changed_files(repo, released, changed)
+    if wanted is None:
+        wanted = ("checks", "walls", "prove", "memory", "tasks", "yards")
+    if not parts_of_released:
+        return "the parts of this commit are missing"
+    missing = [part for part in wanted if part not in parts_of_released]
+    if missing:
+        return f"missing green part(s) of this commit: {', '.join(missing)}"
     return ""
 
 
@@ -2287,20 +2723,63 @@ def validate_gate_results(
             problems.append(f"gate: ci.{sys_name} has {run.failed} failed test(s)")
         if run.passed != len(run.steps):
             problems.append(f"gate: ci.{sys_name} says {run.passed} passed and names {len(run.steps)} step(s)")
-        if why := _gate_commit_counts(repo, run.commit, commit):
+        if run.from_commit:
+            if run.commit != commit:
+                problems.append(f"gate: ci.{sys_name} commit {run.commit[:12]} is not {commit[:12]}")
+            if why := gate_exception_refusal(repo, commit, run.from_commit, run.parts):
+                problems.append(f"gate: ci.{sys_name} does not count for {commit[:12]}: {why}")
+        elif why := _gate_commit_counts(repo, run.commit, commit):
             problems.append(f"gate: ci.{sys_name} commit {run.commit[:12]} does not count for {commit[:12]}: {why}")
-        if run.commit not in plan_cache:
+        plan_key = run.from_commit or run.commit
+        if plan_key not in plan_cache:
             try:
-                wf_steps = _ci_workflow_steps(repo, run.commit)
+                wf_steps = _ci_workflow_steps(repo, plan_key)
                 p_plans = _ci_parts_step_counts(repo, run.commit, wf_steps)
-                plan_cache[run.commit] = (wf_steps, p_plans)
+                plan_cache[plan_key] = (wf_steps, p_plans)
             except ReleaseError as exc:
                 problems.extend(exc.problems)
-                plan_cache[run.commit] = None
-        cached = plan_cache[run.commit]
+                plan_cache[plan_key] = None
+        cached = plan_cache[plan_key]
         if cached is not None:
             wf_steps, p_plans = cached
-            _validate_ci_step_list(sys_name, run, wf_steps, p_plans, problems)
+            if run.from_commit:
+                if run.from_parts:
+                    earlier = GateCiRun(
+                        system=run.system,
+                        commit=run.from_commit,
+                        result="passed",
+                        passed=run.passed,
+                        failed=0,
+                        output_sha256=run.output_sha256,
+                        steps=run.steps,
+                        parts=run.from_parts,
+                    )
+                    try:
+                        wf_earlier = _ci_workflow_steps(repo, run.from_commit)
+                        plans_earlier = _ci_parts_step_counts(repo, run.from_commit, wf_earlier)
+                    except ReleaseError as exc:
+                        problems.extend(exc.problems)
+                    else:
+                        _validate_ci_step_list(sys_name, earlier, wf_earlier, plans_earlier, problems)
+                else:
+                    given = Counter(run.steps)
+                    if faults := _step_list_faults(given, Counter(name for name, _is_uses in wf_steps)):
+                        problems.append(
+                            f"gate: ci.{sys_name}.steps does not match ci.yml of {run.from_commit[:12]} ({faults})"
+                        )
+                if p_plans is None:
+                    problems.append(f"gate: ci.{sys_name} has parts, and {commit[:12]} has no tests/ci/parts.py")
+                elif run.parts:
+                    for part, steps_of_part in run.parts.items():
+                        if part not in p_plans:
+                            problems.append(f"gate: ci.{sys_name} has unknown part {part}")
+                            continue
+                        with_uses, run_only = p_plans[part]
+                        steps = Counter(steps_of_part)
+                        if steps not in (with_uses, run_only):
+                            problems.append(f"gate: ci.{sys_name} part {part} does not match tests/ci/parts.py")
+            else:
+                _validate_ci_step_list(sys_name, run, wf_steps, p_plans, problems)
 
     if len(gate.ci) == 2:
         r24, r26 = gate.ci.get("ubuntu-24.04"), gate.ci.get("ubuntu-26.04")
@@ -2461,6 +2940,19 @@ def validate_measure_results(
         if m.system in seen_systems:
             problems.append(f"{tag}: duplicate measurement results")
         seen_systems.add(m.system)
+        made = commit_of_tree(repo, m.source_tree, commit) if COMMIT_RE.fullmatch(m.source_tree) else ""
+        if m.source_tree != expected_tree:
+            if why := carry_refusal(
+                repo,
+                tag,
+                made,
+                commit,
+                recorded_archive=m.archive_sha256,
+                built_archive=built.archive_sha256,
+                test_files=MEASURE_TEST_FILES,
+                prefixes=(HELPER_PREFIX,),
+            ):
+                problems.append(why)
         if m.arch != "x86_64":
             problems.append(f"{tag}: architecture is {m.arch!r}, expected 'x86_64'")
         if m.wanted_problems:
@@ -2473,10 +2965,6 @@ def validate_measure_results(
             problems.append(f"{tag}: sandyard_sha256 mismatch ({m.sandyard_sha256} != {built.sandyard_sha256})")
         if m.wall_sha256 != built.sandyard_wall_sha256:
             problems.append(f"{tag}: wall_sha256 mismatch ({m.wall_sha256} != {built.sandyard_wall_sha256})")
-        if m.source_tree != expected_tree:
-            why = evidence.again(repo, m.source_tree, commit).why("start_time", "memory")
-            if why:
-                problems.append(f"{tag}: measurement source_tree {m.source_tree[:12]} is stale for {commit[:12]}: {why}")
         for kind, verdict, nums, exc, probs in (
             ("start", m.start_verdict, m.start_numbers, m.start_exceeded, m.start_problems),
             ("memory", m.memory_verdict, m.memory_numbers, m.memory_exceeded, m.memory_problems),
@@ -3282,8 +3770,13 @@ def fast_release_section(
         lines.append("- **Complete CI runs (`ci.yml`) on Ubuntu 24.04 and Ubuntu 26.04:**")
         for slot_sys, label in (("ubuntu-24.04", "Ubuntu 24.04"), ("ubuntu-26.04", "Ubuntu 26.04")):
             ci_run = gate.ci[slot_sys]
+            earlier = (
+                f", from commit `{ci_run.from_commit[:12]}`"
+                if ci_run.from_commit
+                else ""
+            )
             lines.append(
-                f"  - **{label}:** commit `{ci_run.commit[:12]}`, `{ci_run.result}` "
+                f"  - **{label}:** commit `{ci_run.commit[:12]}`{earlier}, `{ci_run.result}` "
                 f"({ci_run.passed} passed, {ci_run.failed} failed, {len(ci_run.steps)} CI steps), "
                 f"output SHA-256 `{ci_run.output_sha256}`."
             )
@@ -3364,6 +3857,9 @@ def render_page(
     last_full_release: str | None = None,
     gate: GateResults | None = None,
     measures: Sequence[MeasureResults] = (),
+    made_for: Sequence[str] = (),
+    public_run: str = "",
+    public: bool = False,
 ) -> str:
     if not fast and person is None:
         raise ReleaseError("Person results are required to render an ordinary release page.")
@@ -3394,6 +3890,13 @@ def render_page(
         )
     else:
         lines.append(f"# Sandyard {version}")
+    if made_for:
+        lines.append("")
+        lines.append("Evidence made for an earlier commit:")
+        lines.extend(f"- {note}" for note in made_for)
+    if public_run:
+        lines.append("")
+        lines.append(f"Public six-part run `{public_run}` on Ubuntu 24.04 passed for this commit.")
 
     lines.extend(
         [
@@ -3744,7 +4247,9 @@ def render_page(
             f"`sh packaging/archive.sh --source v{version}` prints the same checksum. It covers every file that the program "
             "is built from, and no test and no other page.",
             "",
-            f"The release was made at commit `{built.commit}` of the development history, which is not published. "
+            f"The release was made from the public commit `{built.commit}`, which has the tag `v{version}`."
+            if public
+            else f"The release was made at commit `{built.commit}` of the development history, which is not published. "
             "The public commit names it in its `Sandyard-source` line.",
             "",
             "| File | SHA-256 |",
@@ -3921,6 +4426,8 @@ def run_release(
     previous_sha256: str | None = None,
     gate_path: Path | None = None,
     measure_paths: Sequence[Path] = (),
+    public_run: str | None = None,
+    public_log: Path | None = None,
 ) -> int:
     if auto_path is not None and auto_paths is not None:
         raise ReleaseError("Pass either auto_path or auto_paths, not both.")
@@ -3943,6 +4450,8 @@ def run_release(
         raise ReleaseError("--fast requires --gate FILE.")
     if (fast or first_try_dir is not None) and not previous_sha256:
         raise ReleaseError("--first-try requires --previous-sha256.")
+    if fast and (not public_run or public_log is None):
+        raise ReleaseError("--fast requires --public-run NUMBER and --public-log FILE.")
 
     refuse_arm64_switch_env()
     build_os = detect_os(os_release)
@@ -3971,7 +4480,8 @@ def run_release(
     autos = with_repeated_rows(repo, [auto for auto in given if auto not in again_there])
     sessions = [parse_session_results(p) for p in session_paths]
     measures = [parse_measure_results(p) for p in measure_paths]
-    check_still_counts(repo, commit, requirements, autos, sessions)
+    built = build_archive_twice(repo, commit)
+    check_still_counts(repo, commit, requirements, autos, sessions, built.archive_sha256)
 
     last_full_release: str | None = None
     last_full_sha256: str | None = None
@@ -3995,6 +4505,8 @@ def run_release(
         assert gate_path is not None
         gate = parse_gate_results(gate_path)
         validate_gate_results(repo, commit, gate, protected_changed=bool(protected_files))
+        if why := public_run_refusal(repo, commit, version, public_run or "", public_log or Path()):
+            raise ReleaseError(why)
     elif first_try_dir is not None:
         previous_version, _ = find_previous_release(repo, commit, version, previous_sha256=previous_sha256)
 
@@ -4016,7 +4528,6 @@ def run_release(
             raise ReleaseError(f"The Arm64 server was tested with another {INSTALL_SCRIPT_NAME} ({day.install_sha256}).")
     install_sha256 = sha256_bytes(install_bytes)
 
-    built = build_archive_twice(repo, commit)
     if measures:
         validate_measure_results(repo, commit, built, measures)
     first_try_records: dict[str, dict] | None = None
@@ -4045,6 +4556,9 @@ def run_release(
     arm64 = None
     if day is not None:
         arm64_built = build_archive_twice(repo, commit, arm64_installer=install_bytes)
+        made = commit_of_tree(repo, day.auto.tests_tree, commit) if COMMIT_RE.fullmatch(day.auto.tests_tree) else ""
+        if made and made != commit and day.auto.archive_sha256 and day.auto.archive_sha256 != arm64_built.archive_sha256:
+            raise ReleaseError("Arm64: installed suite: the archive bytes differ")
         try:
             open_there = validate_results(
                 requirements,
@@ -4058,6 +4572,10 @@ def run_release(
         except ReleaseError as exc:
             raise ReleaseError([f"Arm64: {problem}" for problem in exc.problems]) from exc
         arm64 = Arm64Release(arm64_built, day, there, tuple(open_there))
+    if not fast and not rehearsal and (missing_slots := _missing_supported_slots(autos)):
+        raise ReleaseError("missing --auto for " + ", ".join(missing_slots))
+    if not fast and not rehearsal and (missing_sessions := _missing_debian_sessions(sessions)):
+        raise ReleaseError("missing Debian 13 --session for " + ", ".join(missing_sessions))
     page_text = render_page(
         version=version,
         rehearsal=rehearsal,
@@ -4075,6 +4593,11 @@ def run_release(
         last_full_release=last_full_release,
         gate=gate,
         measures=measures,
+        made_for=evidence_made_for(
+            repo, commit, autos, sessions, measures, first_try_records, gate=gate, arm64=arm64
+        ),
+        public_run=public_run or "",
+        public=made_in_public(repo, commit),
     )
     check_page_version(page_text, version, rehearsal)
     privacy_problems = check_no_private_words(page_text, forbidden=forbidden)
@@ -4157,7 +4680,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         help=(
             "JSON results written by tests/release/debian_session.py after-restart; "
-            "repeat for Debian 13 desktop and server."
+            "repeat for Debian 13 desktop and server. An ordinary release needs both."
         ),
     )
     ap.add_argument(
@@ -4219,6 +4742,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--public-run",
+        default=None,
+        help="Run number of the green public six-part run for this commit. Required with --fast, before the tag.",
+    )
+    ap.add_argument(
+        "--public-log",
+        type=Path,
+        default=None,
+        help="Log file of that public run. The tool reads this file and asks no server.",
+    )
+    ap.add_argument(
         "--measure",
         metavar="FILE",
         type=Path,
@@ -4232,7 +4766,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--rehearsal",
         action="store_true",
-        help="Allow running on an OS other than Ubuntu 24.04 and mark the page as a rehearsal.",
+        help="Allow another OS than Ubuntu 24.04 and results of fewer systems, and mark the page as a rehearsal.",
     )
     ap.add_argument(
         "--forbid",
@@ -4295,6 +4829,8 @@ def main(argv: list[str] | None = None) -> int:
             previous_sha256=args.previous_sha256,
             gate_path=args.gate.resolve() if args.gate else None,
             measure_paths=measure_paths,
+            public_run=args.public_run,
+            public_log=args.public_log.resolve() if args.public_log else None,
         )
     except ReleaseError as exc:
         print("release.py refused:", file=sys.stderr)

@@ -11,6 +11,7 @@ mod helpers;
 use helpers::{
     failpoints::*,
     owner::{LET_END, Owner, end, wait, words},
+    terminal::Window,
 };
 use sandyard::{starter::expected_env_names, types::*};
 use std::{
@@ -441,34 +442,54 @@ fn a_harmless_variable_reaches_the_agent_and_is_the_only_change() {
     owner.nothing_is_left();
 }
 
-/// The guide says how a program of a tool folder is started, and its example must work as it stands
-/// there. Only the home of the reader is another one.
+/// The guide says how a program of a tool folder is started: `sandyard tools add` for the folder, then
+/// its `bin` in the `PATH` of the command. The page that it leads to has both as an example, which must
+/// work as it stands there. Only the home of the reader is another one.
 #[test]
 fn the_example_of_the_guide_finds_a_program_in_a_tool_folder() {
     let guide = include_str!("../docs/guide.md");
+    for words in [
+        "Add the folder with [`sandyard tools add`](commands.md#sandyard-tools) and prepend its `bin` to `PATH`",
+        "(tools.md#node-python-rust-and-go)",
+    ] {
+        assert!(guide.contains(words), "the guide does not say {words:?}");
+    }
+    let page = include_str!("../docs/tools.md");
     let line = |start: &str| {
-        let mut lines = guide.lines().filter(|line| line.starts_with(start));
+        let mut lines = page.lines().filter(|line| line.starts_with(start));
         let line = lines.next().unwrap_or_else(|| panic!("no line {start:?}"));
         assert_eq!(lines.next(), None);
         line
     };
-    let rule = line("tool_dirs = [\"/home/you/");
+    let add = line("sandyard tools add -- /home/you/");
     let script = line("sandyard run -- sh -c 'export PATH=");
     let script = script.split('\'').nth(1).unwrap();
     let Some(owner) = Owner::new() else { return };
     let here = |text: &str| text.replace("/home/you", owner.base.to_str().unwrap());
-    let rule = here(rule);
-    let folder = rule.split('"').nth(1).unwrap().to_owned();
+    let add = here(add);
+    let folder = add.strip_prefix("sandyard tools add -- ").unwrap();
     let program = PathBuf::from(folder).join("bin/cargo");
     let name = program.strip_prefix(&owner.base).unwrap().to_str().unwrap();
     owner.program(name, "#!/bin/sh\necho \"planted $1\"\n");
-    owner.rules(&format!("{rule}\n"));
     let said = |script: &str| end(&mut owner.script(script));
+
+    // The control: before the command of the guide, the yard does not have the folder.
+    let whole = format!("{} full", program.display());
+    let (code, out, err) = said(&whole);
+    assert!(code != Some(0) && !out.contains("planted"), "{out}{err}");
+
+    let mut command = owner.sandyard();
+    command.args(["tools", "add", "--", folder]);
+    let mut window = Window::new(60, 400);
+    let mut asks = window.start(&mut command);
+    window.read_to("Type \"yes\" to confirm: ");
+    window.type_in("yes\r");
+    assert_eq!(asks.end().code(), Some(0), "{}", window.shown());
 
     // The control: the folder is there, but the name alone does not lead to it.
     let (_, out, err) = said("command -v cargo; echo \"$PATH\"");
     assert!(!out.contains(owner.base.to_str().unwrap()), "{out}{err}");
-    let (code, out, err) = said(&format!("{} full", program.display()));
+    let (code, out, err) = said(&whole);
     assert_eq!((code, &*out), (Some(0), "planted full\n"), "{err}");
 
     let (code, out, err) = said(&here(script));

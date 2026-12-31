@@ -13,8 +13,13 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::folders::{Position, anchor, euid, open_checked_dir, owned, pinned, refuse, trusted};
-use crate::types::{CheckedDir, ProjectIdentity, Refusal, SandyardPaths, SandyardResult};
+use crate::rules::has_tool_dirs;
+use crate::types::{
+    CheckedDir, ProjectIdentity, Refusal, Rules, SandyardPaths, SandyardResult, shown_path,
+};
 use crate::wall::{own_folders, tool_place};
+
+pub(crate) mod add;
 
 /// The hidden folders of a home that are allowed, with everything below them. The folders above
 /// the last three also hold settings and sign-ins.
@@ -102,6 +107,11 @@ pub struct Owner {
     mixed: Vec<Place>,
     secrets: Vec<Place>,
     pub(crate) paths: SandyardPaths,
+    /// Whether `sandyard tools add` would help the yard that this is about, so that a refusal may
+    /// name it. Only [`owner_with_tools`] knows that.
+    pub(crate) can_add: bool,
+    /// The project of the start that this is about, which can change with landed work.
+    project: Option<ProjectIdentity>,
 }
 
 impl Owner {
@@ -122,6 +132,8 @@ impl Owner {
             mixed: Vec::new(),
             secrets: Vec::new(),
             paths: paths.clone(),
+            can_add: false,
+            project: None,
         };
         let place = |name: &str| {
             let dir = PathBuf::from(var(name).unwrap_or_default());
@@ -462,6 +474,105 @@ fn mount_in(dir: &Path) -> io::Result<Option<String>> {
 /// open folders with their paths again and shows them for reading only.
 pub fn validate_tool_dirs(dirs: &[PathBuf], owner: &Owner) -> SandyardResult<Vec<CheckedDir>> {
     dirs.iter().map(|dir| owner.open(dir)).collect()
+}
+
+/// Where a place really lies.
+fn lies(place: &Path) -> SandyardResult<Position> {
+    Position::of_place(place).map_err(|error| unknown(place, error))
+}
+
+/// The folders of the project of a start, and where they really lie. The home does not count as a
+/// project, also when a Git folder lies in it: the usual tool folders are all there.
+#[derive(Default)]
+pub(crate) struct ProjectFolders(Vec<(Position, PathBuf)>);
+
+impl ProjectFolders {
+    fn of(project: &ProjectIdentity, owner: &Owner) -> SandyardResult<Self> {
+        let home = lies(&owner.home)?;
+        let mut folders = Vec::new();
+        for place in project_places(project)? {
+            let there = lies(&place)?;
+            if !home.is_in(&there) {
+                folders.push((there, place));
+            }
+        }
+        Ok(Self(folders))
+    }
+
+    /// The one that `dir` is or lies in.
+    pub(crate) fn around(&self, dir: &Path) -> SandyardResult<Option<&Path>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let at = lies(dir)?;
+        let found = self.0.iter().find(|(there, _)| at.is_in(there));
+        Ok(found.map(|(_, place)| place.as_path()))
+    }
+}
+
+impl Owner {
+    /// For a start in this project.
+    pub(crate) fn starting_in(mut self, project: &ProjectIdentity) -> Self {
+        self.project = Some(project.clone());
+        self
+    }
+
+    /// The folders of the project that this is about. There are none when it is about no project.
+    pub(crate) fn project_folders(&self) -> SandyardResult<ProjectFolders> {
+        let project = self.project.as_ref();
+        project.map_or_else(
+            || Ok(ProjectFolders::default()),
+            |p| ProjectFolders::of(p, self),
+        )
+    }
+}
+
+/// The message of [`refuse_tools_in_the_project`]. It names no folder, so a preview can know it.
+pub(crate) const TOOLS_IN_THE_PROJECT: &str = "A tool folder may not lie in the project. An agent could \
+     commit another program there, and after `sandyard land` the next yard would start it.";
+
+/// Refuses a tool folder in the project that the owner starts in, if there is one. An agent can commit
+/// a program there, and once it is landed the next yard would start it, also as another agent with
+/// another sign-in. A folder that only holds the project is no such one:
+/// [`crate::presets::find_agent_program`] looks at the program.
+pub(crate) fn refuse_tools_in_the_project(
+    dirs: &[CheckedDir],
+    owner: &Owner,
+) -> SandyardResult<()> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    let folders = owner.project_folders()?;
+    for dir in dirs {
+        if let Some(place) = folders.around(dir.path())? {
+            return Err(refuse(TOOLS_IN_THE_PROJECT).with_hint(format!(
+                "The tool folder {:?} is or lies in {place:?}, which belongs to this project. Delete it \
+                 from `tool_dirs` in {}, or from the rules.toml of this yard if that has a list. \
+                 Install the program in a folder outside the project, and list that one.",
+                dir.path(),
+                shown_path(&owner.paths.config_file)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The owner, and the tool folders of `rules` as a yard shows them. A start and
+/// `sandyard check --agent` both begin with this. `yard_rules_file` is the one of the yard, or
+/// `None` for a new yard. With a list of its own there, the global one means nothing to the yard.
+/// Without a `project`, nothing is compared with one.
+pub(crate) fn owner_with_tools(
+    paths: &SandyardPaths,
+    rules: &Rules,
+    yard_rules_file: Option<&Path>,
+    project: Option<&ProjectIdentity>,
+) -> SandyardResult<(Owner, Vec<CheckedDir>)> {
+    let mut owner = Owner::from_env(paths)?;
+    owner.can_add = yard_rules_file.is_none_or(|file| matches!(has_tool_dirs(file), Ok(false)));
+    owner.project = project.cloned();
+    let tool_dirs = validate_tool_dirs(&rules.tool_dirs, &owner)?;
+    refuse_tools_in_the_project(&tool_dirs, &owner)?;
+    Ok((owner, tool_dirs))
 }
 
 #[cfg(test)]

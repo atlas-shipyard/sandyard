@@ -26,8 +26,12 @@ SMALL = ("python", "typescript", "rust")
 # Half of the yards play the curves of Claude Code, and the others those of Codex. A large build is the same for both.
 AGENTS = ("claude", "codex")
 LARGE = ("big-rust", "big-tests")
-# What a yard has beside the program that plays the tape (nono, its own copy of it, the kernel).
-YARD_ITSELF_MIB = 45
+# What a yard holds beside the program that plays the tape, as `ITSELF_MIB` in `src/prove/ten_play.rs`. It was measured
+# there, with ten yards. One yard with `player.py` alone showed 8 to 9 MiB. A run asks a player for this much less than
+# its yard shall hold, so with too large a number a yard holds a little less than the tape says.
+YARD_ITSELF_MIB = 17
+# The tapes are planned with the older, larger size, as `PLANNED_ITSELF_MIB` there. So they stay as they were.
+PLANNED_ITSELF_MIB = 45
 # The agent of a small task was a short one. A long session holds so much more.
 LONG_SESSION_MIB = 60
 # The sum of all ten stays below this share of the line at which Sandyard acts.
@@ -57,7 +61,7 @@ def make(seconds: int, line_mib: float, seed: int, speed: float = 1.0) -> tuple[
         held.append([p.anon_mib + p.shmem_mib for p in base])
         files.append([p.file_mib for p in base])
         busy.append([False] * length)
-    total = [sum(h[s] for h in held) + YARDS * YARD_ITSELF_MIB for s in range(length)]
+    total = [sum(h[s] for h in held) + YARDS * PLANNED_ITSELF_MIB for s in range(length)]
     free_at = [5 + 3 * yard for yard in range(YARDS)]
     count = {name: 0 for name in tasks}
     large_of = [0] * YARDS

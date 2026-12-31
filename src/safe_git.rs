@@ -18,9 +18,10 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::check::with_probe_dir;
+use crate::check::{planted, with_git_probe_dir};
 use crate::escape::escape_untrusted;
 use crate::folders::{ensure_private_dir, may_start, owned};
+use crate::terminal::asked_to_end;
 use crate::types::{
     ProbeKind, ProbeReport, ProbeStatus, ProjectIdentity, RecordedPlace, Refusal, RefusalKind,
     SafeGitOutput, SandyardResult,
@@ -1193,7 +1194,7 @@ fn watch(child: &Child, mut too_much: impl FnMut() -> io::Result<bool>) -> io::R
 }
 
 /// Sends a signal to the child and everything that it started. The child must not be collected yet.
-fn signal_group(child: &Child, signal: i32) {
+pub(crate) fn signal_group(child: &Child, signal: i32) {
     // SAFETY: the call takes two numbers. The group has the number of the uncollected child.
     // An error only means that nobody is left.
     unsafe { libc::kill(-(child.id() as i32), signal) };
@@ -1204,7 +1205,7 @@ fn signal_group(child: &Child, signal: i32) {
 /// Checks that Git is new enough, and that the safe command keeps a trap in a throwaway project
 /// below `runtime_dir` from running.
 pub fn probe(runtime_dir: &Path) -> ProbeReport {
-    let trap = || with_probe_dir(runtime_dir, probe_trap);
+    let trap = || with_git_probe_dir(runtime_dir, probe_trap);
     let status = match probe_version().and_then(|version| trap().map(|()| version)) {
         Ok(version) => ProbeStatus::Pass { detail: version },
         Err(refusal) => ProbeStatus::Fail {
@@ -1226,9 +1227,21 @@ fn probe_version() -> SandyardResult<String> {
         let reason = format!("{GIT} is missing.");
         return Err(Refusal::new(RefusalKind::MissingProtection, reason).with_hint(hint));
     }
-    let said = SafeGit::own(Path::new("/nonexistent"))
-        .args(["version"])
-        .run();
+    if planted(ProbeKind::Git, "fails") {
+        let reason = "Planted by a test.";
+        return Err(Refusal::new(RefusalKind::MissingProtection, reason));
+    }
+    // This Git gets no Ctrl-C of the terminal, because it has a group of its own.
+    let git = SafeGit::own(Path::new("/nonexistent")).check(&asked_to_end);
+    let git = match planted(ProbeKind::Git, "hangs") {
+        // A Git that stands still. The real limit is minutes, too long for a test.
+        true => git
+            .setting("alias.wait", "!sleep 60")
+            .args(["wait"])
+            .time_limit(Duration::from_secs(4)),
+        false => git.args(["version"]),
+    };
+    let said = git.run();
     let line = version_said(said, &hint)?;
     let line = escape_untrusted(line.trim_ascii(), 100);
     match parse_version(&line) {
@@ -1266,7 +1279,10 @@ fn probe_trap(folder: &Path) -> SandyardResult<()> {
         Some(REPAIR) => e.with_hint(PROBE_REPAIR),
         _ => e,
     };
-    let own = |args: &[&OsStr]| SafeGit::own(&git_dir).args(args).read().map_err(here);
+    let own = |args: &[&OsStr]| {
+        let git = SafeGit::own(&git_dir).check(&asked_to_end).args(args);
+        git.read().map_err(here)
+    };
     own(&[
         "init".as_ref(),
         "-q".as_ref(),
@@ -1275,8 +1291,8 @@ fn probe_trap(folder: &Path) -> SandyardResult<()> {
     ])?;
     own(&["config", "core.fsmonitor", ": > .git/trap-ran #"].map(OsStr::new))?;
     let place = record_place(&identify_project(folder)?)?;
-    let status = SafeGit::owner(&place).args(["status"]).read();
-    status.map_err(here)?;
+    let status = SafeGit::owner(&place).check(&asked_to_end).args(["status"]);
+    status.read().map_err(here)?;
     if git_dir.join("trap-ran").try_exists().map_err(wrong)? {
         return Err(Refusal::new(
             RefusalKind::MissingProtection,
@@ -1411,6 +1427,38 @@ mod tests {
         let refused = probe_trap(&file).unwrap_err();
         assert!(refused.message.contains("git init"), "{refused}");
         assert_eq!(refused.hint.as_deref(), Some(PROBE_REPAIR));
+    }
+
+    /// Ctrl-C during the check of the system stops the trial of Git too. The mark for it belongs to
+    /// the whole process, so this test runs once more in a process of its own.
+    #[test]
+    fn ctrl_c_stops_the_trial_of_git() {
+        const INSIDE: &str = "SANDYARD_TEST_TRIAL_CTRL_C";
+        if std::env::var_os(INSIDE).is_none() {
+            let name = "safe_git::tests::ctrl_c_stops_the_trial_of_git";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(INSIDE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{out:?}");
+            assert!(said.contains("the trial has stopped"), "{said}");
+            return;
+        }
+        std::fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        // A shell starts its background jobs with Ctrl-C ignored, and `hold` leaves that as it is.
+        // SAFETY: takes plain numbers, and nothing else in this process cares about the signal.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        let late = crate::terminal::LateEnd::hold();
+        // SAFETY: takes a plain number. `late` handles the signal.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let refused = probe_trap(&folder).unwrap_err();
+        drop(late);
+        assert_eq!(refused.message, "Interrupted.");
+        println!("the trial has stopped");
     }
 
     #[test]

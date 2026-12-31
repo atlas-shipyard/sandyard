@@ -808,6 +808,33 @@ fn the_command_gets_only_its_three_files_and_the_listed_variables() {
     }
 }
 
+/// nono puts a whole copy of itself into `/tmp`, only to open an address in a browser outside. The
+/// starter gives that memory back. The small program that nono writes after the copy is still there and
+/// shows that there was one.
+#[test]
+fn the_command_finds_no_copy_of_nono_in_the_temporary_folder() {
+    if !can_start() {
+        return;
+    }
+    let mut yard = Yard::new();
+    let look = "for file in /tmp/nono-browser-*/*; do echo \"${file##*/}\"; done; \
+                echo \"[$BROWSER]\"; stat -f -c '%b %f %S' /tmp";
+    // A copy has no room in the second folder. Then nono goes on without one.
+    for (size, name) in [(64 << 20, "nono-browser"), (16 << 20, "*")] {
+        yard.tmp = size;
+        for offline in [false, true] {
+            let run = InYard::start_with(&yard, offline, &["/bin/sh", "-c", look], |_| (), |_| ());
+            let out = success(run.output());
+            let lines: Vec<_> = out.lines().collect();
+            assert_eq!(lines[..2], [name, "[]"], "{out}");
+            let numbers = lines[2].split(' ').map(|n| n.parse::<u64>().unwrap());
+            let [all, free, block]: [u64; 3] = numbers.collect::<Vec<_>>().try_into().unwrap();
+            assert_eq!(all * block, size, "{out}");
+            assert!((all - free) * block < 1 << 20, "{out}");
+        }
+    }
+}
+
 /// The kernel takes the layer for sockets away between the decision and the starter. Here its call
 /// answers as when Landlock is switched off at boot. The command never runs, with the list of the
 /// starter or without it.
@@ -2333,6 +2360,10 @@ def run_flood():
     if sent < len(payload):
         conn.sendall(view[sent:])
     print('done', flush=True)
+    # The end of the main command ends the yard, also with bytes or the end of a connection still on
+    # their way through the starter. So this stays until the reader has everything and hangs up.
+    conn.shutdown(socket.SHUT_WR)
+    conn.recv(1)
     conn.close()
 
 def run_echo():
@@ -2500,7 +2531,7 @@ echo_srv.close()
     });
     let deadline = Instant::now() + PATIENCE;
     while !slow_reader.is_finished() || starter_link.agent_exit().is_none() {
-        // Seen once without a reason, so it says where the bytes are and what the sender waits for.
+        // This says where the bytes are and what the sender waits for.
         assert!(
             Instant::now() < deadline,
             "draining channel 1 timed out: {} of {total_flood_bytes} bytes arrived, {:?} wait here, \

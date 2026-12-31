@@ -1769,8 +1769,10 @@ impl Pump {
                 Ok(Order::Ready(message)) => {
                     self.say(&message);
                     self.begin();
-                    let initial = INPUT_WINDOW.saturating_sub(self.to_command.len());
-                    self.send_input_credit(initial);
+                    if self.mode != RunMode::Test {
+                        let initial = INPUT_WINDOW.saturating_sub(self.to_command.len());
+                        self.send_input_credit(initial);
+                    }
                 }
                 Ok(Order::Rest(ended, done)) => {
                     self.shut_door();
@@ -2274,6 +2276,9 @@ impl Pump {
     }
 
     fn send_input_credit(&mut self, bytes: usize) {
+        if self.mode == RunMode::Test {
+            return;
+        }
         if bytes > 0 && self.launcher.is_some() && !self.over && self.rest.is_none() {
             let grant = bytes.min(INPUT_WINDOW) as u32;
             self.say(&frame(Kind::InputCredit, &grant.to_be_bytes()));
@@ -2327,7 +2332,7 @@ impl Pump {
                 Ok(Some((Kind::Input, bytes))) => {
                     if !self.input_ended && self.input.is_some() {
                         self.to_command.extend(bytes);
-                    } else {
+                    } else if self.mode != RunMode::Test {
                         self.credit_input(bytes.len());
                     }
                 }
@@ -2848,6 +2853,7 @@ impl ExecRelay {
                 reason: EndReason::CommandExited,
                 memory_cause: None,
                 memory_held: None,
+                memory_unwritten: None,
                 exit_code: Some(code),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,
@@ -3270,7 +3276,7 @@ pub(crate) fn wait_for_outcome(
     channel: LauncherChannel,
     hear: &mut dyn FnMut(Heard),
 ) -> SandyardResult<RunOutcome> {
-    wait_for_output(channel, &mut |event| {
+    wait_for_events(channel, true, &mut |event| {
         if let WaitEvent::Message(event) = event {
             hear(event);
         }
@@ -3285,17 +3291,29 @@ pub(crate) enum WaitEvent<'a> {
     Notice(&'a str),
 }
 
-/// The same for whoever cannot take the output without an end.
+/// The same for a test, which reads no standard input of its caller and can pause between pieces of
+/// output.
 pub(crate) fn wait_for_output(
     channel: LauncherChannel,
+    receive: &mut dyn FnMut(WaitEvent),
+) -> SandyardResult<RunOutcome> {
+    wait_for_events(channel, false, receive)
+}
+
+fn wait_for_events(
+    channel: LauncherChannel,
+    read_input: bool,
     receive: &mut dyn FnMut(WaitEvent),
 ) -> SandyardResult<RunOutcome> {
     use WaitEvent::Message;
     let mut socket = channel.socket;
     let setup = failed("prepare the connection");
     socket.set_nonblocking(true).map_err(&setup)?;
-    let (input, separate) = task_input(io::stdin().as_fd()).map_err(&setup)?;
-    let mut reader = separate.as_ref().unwrap_or(&input);
+    let input = if read_input {
+        Some(task_input(io::stdin().as_fd()).map_err(&setup)?)
+    } else {
+        None
+    };
     let mut buffer = vec![0; CHUNK];
     let mut incoming = Incoming::default();
     let mut to_supervisor = Vec::new();
@@ -3311,14 +3329,19 @@ pub(crate) fn wait_for_output(
             true => libc::POLLIN,
             false => libc::POLLIN | libc::POLLOUT,
         };
-        let input_now = reading && credit > 0 && to_supervisor.is_empty();
+        let input_now = read_input && reading && credit > 0 && to_supervisor.is_empty();
+        let input_fd = if input_now {
+            input.as_ref().map(|(file, _)| file)
+        } else {
+            None
+        };
         receive(WaitEvent::BeforeWait(&socket));
-        let mut files = [
-            watch(Some(&socket), talk),
-            watch(input_now.then_some(&input), libc::POLLIN),
-        ];
+        let mut files = [watch(Some(&socket), talk), watch(input_fd, libc::POLLIN)];
         wait(&mut files, None, None)?;
-        if files[1].revents != 0 {
+        if files[1].revents != 0
+            && let Some((file, separate)) = &input
+        {
+            let mut reader = separate.as_ref().unwrap_or(file);
             match reader.read(&mut buffer[..CHUNK.min(credit)]) {
                 Err(e) if later(&e) => (),
                 // An end of the input would make the part that came before look like all of it.
@@ -3371,7 +3394,7 @@ pub(crate) fn wait_for_output(
                     }
                 }
                 Ok(Some((Kind::InputCredit, bytes))) => {
-                    if let Ok(more) = <[u8; 4]>::try_from(bytes.as_slice()) {
+                    if read_input && let Ok(more) = <[u8; 4]>::try_from(bytes.as_slice()) {
                         credit = (credit + u32::from_be_bytes(more) as usize).min(INPUT_WINDOW);
                     }
                 }
@@ -3394,7 +3417,7 @@ pub(crate) fn wait_for_output(
                 Ok(Some((Kind::ModelOff | Kind::SocketWall | Kind::Servers, _))) => {}
                 Ok(Some((kind, content))) => match parse(kind, &content) {
                     Ok(SupervisorMessage::Ready) => {
-                        (ready, reading) = (true, true);
+                        (ready, reading) = (true, read_input);
                         receive(Message(Heard::Started));
                     }
                     Ok(SupervisorMessage::Refused { refusal }) => {
@@ -4023,6 +4046,7 @@ fn cut(reason: EndReason) -> RunOutcome {
         reason,
         memory_cause: None,
         memory_held: None,
+        memory_unwritten: None,
         exit_code: None,
         signal: None,
         nono_audit: NonoAuditStatus::Unavailable {
@@ -6499,6 +6523,7 @@ mod tests {
                 reason: EndReason::CommandExited,
                 memory_cause: None,
                 memory_held: None,
+                memory_unwritten: None,
                 exit_code: Some(3),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,
@@ -6557,6 +6582,7 @@ mod tests {
                 reason: EndReason::CommandExited,
                 memory_cause: None,
                 memory_held: None,
+                memory_unwritten: None,
                 exit_code: Some(3),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,
@@ -8412,6 +8438,71 @@ mod tests {
         let mut files = [watch(Some(&stdin), libc::POLLIN)];
         wait(&mut files, Some(Duration::from_secs(5)), None).unwrap();
         assert_eq!(File::from(stdin).read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    /// A test has no input, so the supervisor never grants input credit for it, neither at `Ready`
+    /// nor after stray `Input` frames, while a waited-for task grants credit as its control.
+    #[test]
+    fn a_test_grants_no_input_credit_and_ignores_input() {
+        for mode in [RunMode::Test, RunMode::WaitedFor] {
+            let dir = tempfile::tempdir().unwrap();
+            let [test, yard] = ["test", "yard"].map(|name| {
+                let place = dir.path().join(name);
+                ensure_private_dir(&place).unwrap();
+                place
+            });
+            let socket = dir.path().join("run/socket");
+            let mut session = create_supervisor_io(&socket, mode, false).unwrap();
+            let place = socket.clone();
+            let (own, agents) = (test.join(".lock"), yard.join(".lock"));
+            let locks = [&test, &yard].map(|place| try_lock_yard(place).unwrap());
+            let launcher = thread::spawn(move || {
+                let [test, yard] = &locks;
+                let (hear, say) = io::pipe().unwrap();
+                let (_lost, warn) = io::pipe().unwrap();
+                let pipes = [hear.as_fd(), warn.as_fd()];
+                let channel = match mode {
+                    RunMode::Test => hand_over(&place, &[test, yard], &pipes).unwrap(),
+                    _ => hand_over(&place, &[test], &pipes).unwrap(),
+                };
+                (channel, say, _lost)
+            });
+            let (_lock, agent) = session
+                .receive_locks(&own, (mode == RunMode::Test).then_some(&agents))
+                .unwrap();
+            let (mut channel, _say, _lost) = launcher.join().unwrap();
+            if let Some(agent) = agent {
+                crate::yards::tests::release(agent);
+            }
+            let (stdin, stdout, stderr) = session.child_stdio().unwrap();
+            drop((stdin, stdout, stderr));
+
+            session.send_message(&SupervisorMessage::Ready).unwrap();
+            channel
+                .socket
+                .write_all(&frame(Kind::Input, b"ignored"))
+                .unwrap();
+            thread::sleep(Duration::from_millis(50));
+            session.send_message(&broken_run()).unwrap();
+
+            let mut all = Incoming::default();
+            channel.socket.read_to_end(&mut all.0).unwrap();
+            let mut credits = 0usize;
+            while let Some((kind, _)) = all.next().unwrap() {
+                if kind == Kind::InputCredit {
+                    credits += 1;
+                }
+            }
+            match mode {
+                RunMode::Test => {
+                    assert_eq!(credits, 0, "test mode must never grant input credit");
+                }
+                RunMode::WaitedFor => {
+                    assert!(credits > 0, "control: waited-for task must grant credit");
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     /// The whole way: the pipe goes along with the lock, the commit comes before the end, and the

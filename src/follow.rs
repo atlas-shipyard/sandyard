@@ -25,8 +25,8 @@ use crate::service::service_result;
 use crate::supervisor::running;
 use crate::types::{
     CheckedFile, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_NAME_MAX_CHARS, EndReason, LogEvent,
-    NonoAuditStatus, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult, Timestamp, YardId,
-    count,
+    MemoryCause, NonoAuditStatus, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult,
+    Timestamp, YardId, count,
 };
 use crate::yards::{find_yard_to_look_at, identify_project, name_in_commands};
 use serde::Serialize;
@@ -480,6 +480,13 @@ fn believed(line: &[u8]) -> Option<LogEvent> {
             memory_cause: Some(_),
             ..
         } if reason != EndReason::MemoryLimitExceeded
+    ) || matches!(
+        event,
+        LogEvent::End {
+            memory_cause,
+            memory_unwritten: Some(_),
+            ..
+        } if memory_cause != Some(MemoryCause::OwnLimit)
     ) {
         return None;
     }
@@ -633,6 +640,7 @@ fn dummy_end() -> LogEvent {
         time: Timestamp::from_unix_ms(0),
         reason: EndReason::CommandExited,
         memory_cause: None,
+        memory_unwritten: None,
         exit_code: None,
         nono_audit: NonoAuditStatus::Intact,
     }
@@ -1366,6 +1374,7 @@ mod tests {
                 time: t(15),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -1373,6 +1382,7 @@ mod tests {
                 time: t(16),
                 reason: EndReason::StartRefused,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: None,
                 nono_audit: NonoAuditStatus::Unavailable {
                     detail: "not-started".to_owned(),
@@ -1567,6 +1577,7 @@ mod tests {
             time: Timestamp::parse_rfc3339("2026-12-15T01:02:04.000Z").unwrap(),
             reason: EndReason::CommandExited,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: Some(0),
             nono_audit: NonoAuditStatus::Intact,
         };
@@ -1766,6 +1777,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(16),
                 reason: EndReason::StartRefused,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: None,
                 nono_audit: NonoAuditStatus::Unavailable {
                     detail: "not-started".to_owned(),
@@ -1906,6 +1918,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -1960,6 +1973,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -2094,6 +2108,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -2284,6 +2299,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -2326,6 +2342,7 @@ mod tests {
                 time: Timestamp::from_unix_ms(20),
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             },
@@ -2512,6 +2529,7 @@ mod tests {
             time: Timestamp::from_unix_ms(30),
             reason: EndReason::CommandExited,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: Some(0),
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -2572,6 +2590,7 @@ mod tests {
             time: Timestamp::from_unix_ms(30),
             reason: EndReason::SupervisorError,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Unavailable {
                 detail: "The supervisor of the yard was killed.".to_owned(),
@@ -2692,6 +2711,7 @@ mod tests {
                             time: Timestamp::from_unix_ms(20),
                             reason: EndReason::CommandExited,
                             memory_cause: None,
+                            memory_unwritten: None,
                             exit_code: Some(0),
                             nono_audit: NonoAuditStatus::Intact,
                         },
@@ -3138,6 +3158,7 @@ mod tests {
             time: Timestamp::from_unix_ms(2_000),
             reason: EndReason::StoppedByOwner,
             memory_cause: Some(crate::types::MemoryCause::OwnLimit),
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -3149,6 +3170,7 @@ mod tests {
             time: Timestamp::from_unix_ms(2_000),
             reason: EndReason::StoppedByOwner,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -3159,6 +3181,7 @@ mod tests {
             time: Timestamp::from_unix_ms(2_000),
             reason: EndReason::MemoryLimitExceeded,
             memory_cause: Some(crate::types::MemoryCause::OwnLimit),
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         })

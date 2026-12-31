@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::rc::Rc;
@@ -372,22 +372,15 @@ pub(crate) fn verify_pinned_binary(
     expected_sha256: &str,
     limit_bytes: u64,
 ) -> SandyardResult<CheckedFile> {
+    let program = open_pinned_binary(path, limit_bytes)?;
+    check_pinned_sum(&program, expected_sha256, limit_bytes)?;
+    Ok(program)
+}
+
+/// The first half of [`verify_pinned_binary`]. **Nothing is known about the bytes yet**: whoever
+/// uses the file must also have the answer of [`check_pinned_sum`] about this same open file.
+pub(crate) fn open_pinned_binary(path: &Path, limit_bytes: u64) -> SandyardResult<CheckedFile> {
     let (file, m) = open_program(path, limit_bytes)?;
-    let mut hash = Sha256::new();
-    let mut reader = (&file).take(limit_bytes);
-    // Larger chunks avoid thousands of read syscalls on 76 MiB binaries.
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(refuse)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    let sum = format!("{:x}", hash.finalize());
-    if sum != expected_sha256 {
-        return Err(refuse(format!("its checksum is {sum}")));
-    }
     let (dev, ino, links, size) = (m.dev(), m.ino(), m.nlink(), m.len());
     Ok(CheckedFile::from_verified(
         file.into(),
@@ -397,6 +390,34 @@ pub(crate) fn verify_pinned_binary(
         links,
         size,
     ))
+}
+
+/// The second half: reads the open file, and never its path. It begins at the first byte wherever
+/// another handle of the same file stands, so it can be asked again.
+pub(crate) fn check_pinned_sum(
+    program: &CheckedFile,
+    expected_sha256: &str,
+    limit_bytes: u64,
+) -> SandyardResult<()> {
+    let file = File::from(program.as_fd().try_clone_to_owned().map_err(refuse)?);
+    let mut hash = Sha256::new();
+    // Larger chunks avoid thousands of read syscalls on 76 MiB binaries.
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0;
+    while done < limit_bytes {
+        let most = usize::try_from(limit_bytes - done).map_or(buf.len(), |n| n.min(buf.len()));
+        let n = file.read_at(&mut buf[..most], done).map_err(refuse)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        done += n as u64;
+    }
+    let sum = format!("{:x}", hash.finalize());
+    if sum != expected_sha256 {
+        return Err(refuse(format!("its checksum is {sum}")));
+    }
+    Ok(())
 }
 
 /// Opens an ordinary file that only the owner or the system can write, and reads nothing.
@@ -1096,6 +1117,28 @@ mod tests {
                 .iter()
                 .all(|path| !path.as_str().unwrap().starts_with("/var"))
         );
+    }
+
+    #[test]
+    fn the_checksum_is_the_one_of_the_open_file_from_its_first_byte() {
+        let place = Place::new();
+        let sum = format!("{:x}", Sha256::digest("right"));
+        let program = open_pinned_binary(&place.path, 100).unwrap();
+        // Another handle of the same open file has read to the end.
+        let mut read = String::new();
+        let mut same = File::from(program.as_fd().try_clone_to_owned().unwrap());
+        same.read_to_string(&mut read).unwrap();
+        assert_eq!(read, "right");
+        check_pinned_sum(&program, &sum, 100).unwrap();
+        // Another file at the path is not the one that was opened.
+        place.put("wrong");
+        check_pinned_sum(&program, &sum, 100).unwrap();
+        let refused = verify_pinned_binary(&place.path, &sum, 100).unwrap_err();
+        assert!(refused.message.starts_with("its checksum is"), "{refused}");
+        // Bytes above the limit are not read.
+        let refused = check_pinned_sum(&program, &sum, 3).unwrap_err();
+        let start = format!("{:x}", Sha256::digest("rig"));
+        assert_eq!(refused.message, format!("its checksum is {start}"));
     }
 
     /// A file in the place of nono, with its own checksum.

@@ -147,7 +147,7 @@ fn full_inventory_has_a_bounded_summary_and_matching_generation() {
             "Generation 42\n",
             "Live mode: true. Servers: 100. Published ports: 1. Key routes: 1. Push: true. Pull requests: true. Model: false. Changes pending for next start: false.\n",
             "Read /run/sandyard/blocked for blocked servers. Read /run/sandyard/yard.json for the full inventory.\n",
-            "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx.\n",
+            "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx and other tools.\n",
             "Reopen yard.txt and yard.json on each use. Retry if generations differ. Trust yard.json for that generation.\n",
             "Commit finished work on the current branch. Tell the owner which commits to review and what remains uncommitted.\n",
             "Last delivery of the owner's commits: reported, 2023-11-14T22:13:20.000Z, to refs/sandyard/yours/main. ",
@@ -172,7 +172,7 @@ fn full_inventory_has_a_bounded_summary_and_matching_generation() {
             "Generation 18446744073709551615\n",
             "Live mode: false. Servers: 0. Published ports: 0. Key routes: 1. Push: true. Pull requests: true. Model: false. Changes pending for next start: false.\n",
             "Read /run/sandyard/blocked for blocked servers. Read /run/sandyard/yard.json for the full inventory.\n",
-            "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx.\n",
+            "Socket files: They are blocked here. Use node --import tsx FILE.ts. Python 3.14 pools: set_start_method(\"spawn\") (tell owner). See yard.json for PostgreSQL, Black, Django, Nx and other tools.\n",
             "Reopen yard.txt and yard.json on each use. Retry if generations differ. Trust yard.json for that generation.\n",
             "Commit finished work on the current branch. Tell the owner which commits to review and what remains uncommitted.\n"
         )
@@ -694,6 +694,13 @@ fn omp_yard_guide_says_sockets_are_blocked_by_agent_beside_claude() {
         omp_files.text
     );
     assert!(
+        omp_files
+            .text
+            .contains("See yard.json for PostgreSQL, Black, Django, Nx and other tools."),
+        "{}",
+        omp_files.text
+    );
+    assert!(
         omp_json["restrictions"]
             .as_str()
             .unwrap()
@@ -750,5 +757,35 @@ fn omp_yard_guide_says_sockets_are_blocked_by_agent_beside_claude() {
                 .unwrap()
                 .contains("OMP"),
         "{blocked_json}"
+    );
+}
+
+/// `land` moves only the branch as `diff` has shown it (tests/land.rs). The page says what the owner
+/// hears, by the time of the change, and does not offer a revert before the owner has looked. A change after
+/// Git landed can still end with `Landed`, so the page promises no warning there.
+#[test]
+fn the_page_about_a_moved_branch_follows_the_messages_of_land() {
+    let page = include_str!("../docs/problems.md");
+    let (_, section) = page
+        .split_once("## Your branch moved while `sandyard land` ran\n")
+        .unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    for message in [
+        "Nothing was changed in your project.",
+        "Git stopped in the middle.",
+        "You may see `Git has landed the commits, and right after that",
+        "If you saw `Landed` instead",
+        "`git log BRANCH`",
+        "and not on your branch",
+    ] {
+        assert!(section.contains(message), "{message}: {section}");
+    }
+    assert!(!section.contains("can come back with the landing"));
+    let look = section
+        .find("before you take anything back")
+        .expect(section);
+    assert!(
+        section.find("git revert").is_some_and(|at| at > look),
+        "{section}"
     );
 }

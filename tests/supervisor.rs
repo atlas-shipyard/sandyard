@@ -189,6 +189,46 @@ fn a_program_from_a_tool_folder_runs_and_cannot_be_changed() {
     assert_eq!(lab.run_files(), [""; 0]);
 }
 
+/// The launcher of these tests asks nothing, as if the link had changed after its look. The tool folder
+/// holds a worktree of the project, so the yard shows the program there, and would start it.
+#[test]
+fn an_agent_that_leads_into_the_project_is_refused_by_the_supervisor_too() {
+    let Some(lab) = Lab::new() else { return };
+    let tools = lab.base.join("tools");
+    let (shop, other) = (tools.join("shop"), tools.join("other"));
+    fs::create_dir_all(&other).unwrap();
+    let project = lab.base.join("project");
+    let worktree = shop.to_str().unwrap();
+    git(&project, &["worktree", "add", "-q", "--detach", worktree]);
+    let agent = tools.join("claude");
+    for folder in [&other, &shop] {
+        let mut plan = lab.plan("");
+        plan.command = vec![agent.to_str().unwrap().to_owned()];
+        plan.preset = Some(PresetKind::Claude);
+        plan.tools = vec![tools.clone()];
+        helpers::write(&folder.join("claude"), "#!/bin/sh\necho started\n", 0o755);
+        let _ = fs::remove_file(&agent);
+        std::os::unix::fs::symlink(folder.join("claude"), &agent).unwrap();
+        let mut run = lab.start(&plan);
+        if folder == &other {
+            assert_eq!(run.finished().exit_code, Some(0), "{}", run.err());
+            assert_eq!(run.out(), "started\n", "the control");
+        } else {
+            let refusal = run.refused();
+            assert_eq!(refusal.kind, RefusalKind::SetupFailed);
+            assert_eq!(
+                refusal.message,
+                format!(
+                    "A yard cannot start Claude Code, because {agent:?} leads into {shop:?}, which \
+                     belongs to this project."
+                )
+            );
+            assert!(!run.out().contains("started"), "{}", run.out());
+        }
+        run.vanishes(&[]);
+    }
+}
+
 #[test]
 fn a_second_run_finds_the_work_of_the_first_and_an_empty_temporary_folder() {
     let Some(lab) = Lab::new() else { return };

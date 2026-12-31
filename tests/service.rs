@@ -23,6 +23,12 @@ fn turn() -> Turn {
     Turn(ONE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The probe `limits`, as a start makes it.
+fn probe(rules: &Rules) -> ProbeReport {
+    let [own, _] = probe_limits_of_both(rules);
+    own
+}
+
 /// The probe of this computer, with its real systemd.
 fn probe_in_turn(_: &Turn) -> ProbeReport {
     probe(&Rules::default())

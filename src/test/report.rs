@@ -542,6 +542,7 @@ mod tests {
             reason,
             memory_cause: None,
             memory_held: None,
+            memory_unwritten: None,
             exit_code,
             signal,
             nono_audit: NonoAuditStatus::Intact,

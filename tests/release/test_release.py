@@ -7,6 +7,7 @@ import argparse
 import ast
 import base64
 from collections import Counter
+from collections.abc import Callable
 import contextlib
 import dataclasses
 import hashlib
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -363,8 +365,22 @@ def heading_anchors(markdown_path: Path) -> set[str]:
     return ids
 
 
+def few_systems(case: unittest.TestCase) -> None:
+    """For tests of other rules, which have the results of one or two systems. An ordinary release needs all of them:
+    test_an_ordinary_release_needs_every_supported_system."""
+    case.enterContext(mock.patch.object(release, "_missing_supported_slots", return_value=[]))
+
+
+def few_sessions(case: unittest.TestCase) -> None:
+    """For tests of other rules, which have no Debian session results. An ordinary release needs both:
+    test_an_ordinary_release_needs_both_debian_sessions."""
+    case.enterContext(mock.patch.object(release, "_missing_debian_sessions", return_value=[]))
+
+
 class ReleaseScriptTests(unittest.TestCase):
     def setUp(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         self.tmp = tempfile.TemporaryDirectory(prefix="test-release-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
@@ -1349,6 +1365,8 @@ class LaterCommitTests(unittest.TestCase):
     """Results count for a later commit as long as nothing has changed that they were made with."""
 
     def setUp(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         self.tmp = tempfile.TemporaryDirectory(prefix="test-later-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
@@ -1413,13 +1431,13 @@ class LaterCommitTests(unittest.TestCase):
     def test_a_changed_test_needs_its_own_row_again_and_no_other(self) -> None:
         self.change("tests/bar.rs")
         self.refused("automated results (Ubuntu 24.04.2 LTS): 1 row(s) have to run again, because tests/bar.rs has "
-                     "changed: Auto req two\n", self.auto)
+                     "changed: Auto req two", self.auto)
         page = (self.go(self.auto, self.repeated()) / PAGE_NAME).read_text(encoding="utf-8")
         self.assertIn("All 4 requirements passed.", page)
         # Changed once more: the repeated row is an old one too, and the row of foo still counts.
         again = self.repeated()
         self.change("tests/bar.rs")
-        self.refused("1 row(s) have to run again, because tests/bar.rs has changed: Auto req two\n", self.auto, again)
+        self.refused("1 row(s) have to run again, because tests/bar.rs has changed: Auto req two", self.auto, again)
 
     def test_repeated_rows_count_only_for_the_same_program_and_the_last_run_counts(self) -> None:
         self.change("tests/bar.rs")
@@ -1455,7 +1473,7 @@ class LaterCommitTests(unittest.TestCase):
         self.change("tests/bar.rs")
         again = self.repeated()
         self.change("tests/foo.rs")
-        self.refused("1 row(s) have to run again, because tests/foo.rs has changed: Auto req one\n", self.auto, again)
+        self.refused("1 row(s) have to run again, because tests/foo.rs has changed: Auto req one", self.auto, again)
         (self.repo / "tests/helper.txt").write_text("", encoding="utf-8")
         commit_all(self.repo)
         self.refused("2 row(s) have to run again, because tests/helper.txt has changed", self.auto, again)
@@ -1513,10 +1531,10 @@ class LaterCommitTests(unittest.TestCase):
         self.refused("ran again more than once, and nothing had changed for it: Auto req two", red, second, changed, back)
 
     def test_another_program_or_an_unknown_change_needs_everything_again(self) -> None:
-        for name, says in (("LICENSE", "the program is built from other files"),
-                           ("packaging/install.sh", "the program is built from other files"),
+        for name, says in (("LICENSE", "the program digest differs"),
+                           ("packaging/install.sh", "the program digest differs"),
                            (release.SESSION_SCRIPT_PATH, "it is neither a page nor a test of its own"),
-                           (release.evidence.TABLE, "it is neither a page nor a test of its own"), ("CHANGELOG.md", "")):
+                           (release.evidence.TABLE, "the test files differ"), ("CHANGELOG.md", "")):
             with self.subTest(name):
                 git(self.repo, "reset", "-q", "--hard", self.first)
                 (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1527,7 +1545,10 @@ class LaterCommitTests(unittest.TestCase):
                     continue
                 with self.assertRaises(release.ReleaseError) as stopped:
                     self.go(self.auto)
-                self.assertRegex(str(stopped.exception), rf"2 row\(s\) have to run again, because .*{says}")
+                if says == "the test files differ":
+                    self.assertIn(says, str(stopped.exception))
+                else:
+                    self.assertRegex(str(stopped.exception), rf"(2 row\(s\) have to run again, because .*{says}|{says})")
 
     def test_a_changed_session_script_runs_again(self) -> None:
         script = self.repo / release.SESSION_SCRIPT_PATH
@@ -1539,7 +1560,7 @@ class LaterCommitTests(unittest.TestCase):
         self.change("tests/bar.rs")
         release.check_still_counts(self.repo, head(self.repo), [], [], [session])
         self.change(release.SESSION_SCRIPT_PATH)
-        with self.assertRaisesRegex(release.ReleaseError, r"session results \(server\) have to run again"):
+        with self.assertRaisesRegex(release.ReleaseError, r"Debian session \(server\): the test files differ"):
             release.check_still_counts(self.repo, head(self.repo), [], [], [session])
 
 
@@ -2012,7 +2033,7 @@ class ReleaseRunPackageTests(unittest.TestCase):
             (self.base / "debug" / name).write_bytes(b"built")
         built = {"called": False}
 
-        def build(arch: str | None = None) -> tuple[dict[str, Path], Path]:
+        def build(arch: str | None = None, source: Path | None = None, own: Path | None = None) -> tuple[dict[str, Path], Path]:
             built["called"] = True
             return {}, self.base / "debug"
 
@@ -2026,6 +2047,7 @@ class ReleaseRunPackageTests(unittest.TestCase):
             enter(mock.patch.object(sys, "argv", argv))
             for name, value in (
                 ("ROOT", self.base),
+                ("tests_tree", lambda **_words: ""),  # there is no repository
                 ("_install_signal_handlers", lambda: None),
                 ("build_tests", build),
                 ("check_list", lambda _rows, _bins: 0),
@@ -2035,7 +2057,7 @@ class ReleaseRunPackageTests(unittest.TestCase):
                 ("program_is_there", self.present),
             ):
                 enter(mock.patch.object(release_run, name, value))
-            enter(mock.patch.object(release_run, "build_archive", lambda arch=None: self.base / "archive"))
+            enter(mock.patch.object(release_run, "build_archive", lambda own, arch=None, source=None: self.base / "archive"))
             enter(mock.patch.object(release_run, "archive_sums", return_value={
                 "archive": "a", "sandyard": SANDYARD_SHA, "sandyard-wall": WALL_SHA}))
             installed = [self.base / name for name in ("installed", "installed-wall", "nono", "pixi")]
@@ -2498,6 +2520,7 @@ class FilesOfTheRunTests(unittest.TestCase):
         self.repo = make_fixture_repo(self.base)
         self.test = self.repo / "tests/foo.rs"
         self.test.write_text("the body that is built\n", encoding="utf-8")
+        (self.repo / ".gitignore").write_text("/target\n", encoding="utf-8")
         commit_all(self.repo)
         self.first, self.tree = head(self.repo), head(self.repo, "HEAD^{tree}")
         self.out = self.base / "target/results.json"
@@ -2507,8 +2530,11 @@ class FilesOfTheRunTests(unittest.TestCase):
         self.test.write_text("a body that nobody has run\n", encoding="utf-8")
         commit_all(self.repo)
 
-    def start(self, changes_while: str) -> tuple[int, str, list[str]]:
-        """The whole runner with every program replaced. Other files come while this function works."""
+    def start(self, changes_while: str, build: Callable[..., str] | None = None) -> tuple[int, str, list[str]]:
+        """The whole runner with every program replaced. Other files come while this function works.
+
+        With `build`, the runner builds by itself, and `build` is in the place of cargo and archive.sh.
+        """
         done: list[str] = []
         debug = self.base / "debug"
         debug.mkdir(exist_ok=True)
@@ -2528,23 +2554,32 @@ class FilesOfTheRunTests(unittest.TestCase):
             return works
 
         real_tree, real_run = release_run.tests_tree, release_run.run
+
+        def programs(cmd: list[str], **words: object) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "git":
+                return real_run(cmd, **words)
+            said = build(cmd, words.get("cwd") or self.repo) if build and cmd[0] in ("cargo", "sh") else ""
+            return subprocess.CompletedProcess(cmd, 0, said)
+
         table = self.base / "table.tsv"
         table.write_text("requirement\ttests\tenv\nA row\tfoo::t\t\n", encoding="utf-8")
         said = io.StringIO()
         with contextlib.ExitStack() as stack:
             enter = stack.enter_context
-            enter(mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}))
+            enter(mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "CARGO_HOME": str(self.base / "cargo")}))
             enter(mock.patch.object(sys, "argv", ["run.py", "--table", str(table), "--out", str(self.out)]))
             for name, value in {
-                "ROOT": self.base,
+                "ROOT": self.repo,
                 "_install_signal_handlers": lambda: None,
                 "detect_system": lambda: ("System", "debian", "13", "6.12", "x86_64"),
                 "missing_needed_programs": lambda *_args: [],
                 "check_list": lambda *_args: 0,
-                "tests_tree": lambda added_workflow=None: real_tree(self.repo, added_workflow),
-                "run": lambda cmd, **words: real_run(cmd, **words) if cmd[0] == "git" else subprocess.CompletedProcess(cmd, 0, ""),
-                "build_tests": step("build tests", ({"foo": exe}, debug)),
-                "build_archive": step("build archive", self.base / "archive"),
+                "tests_tree": lambda root=self.repo, added_workflow=None: real_tree(root, added_workflow),
+                "run": programs,
+                **({} if build else {
+                    "build_tests": step("build tests", ({"foo": exe}, debug)),
+                    "build_archive": step("build archive", self.base / "archive"),
+                }),
                 "archive_sums": lambda _archive: {"archive": "a" * 64, "sandyard": SANDYARD_SHA, "sandyard-wall": WALL_SHA},
                 "install_from_archive": step("install", tuple(installed)),
                 "run_one_test": step("test", (True, "passed", False)),
@@ -2581,6 +2616,143 @@ class FilesOfTheRunTests(unittest.TestCase):
                 self.assertNotIn("install", done)
                 self.assertIn("The files here became others while the programs were built", said)
 
+    def test_files_that_are_there_only_during_a_build_are_not_in_the_programs(self) -> None:
+        seen: dict[str, tuple[str, str]] = {}
+
+        # Another commit is checked out just when the compiler reads, and the first one again after that.
+        code, said, _done = self.start("nothing", self.compiler(seen, self.another_body))
+        self.assertEqual(code, 0, said)
+        self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["tests_tree"], self.tree)
+        self.assertEqual(seen, {name: ("the body that is built\n", self.first) for name in ("cargo", "sh")})
+        self.assertEqual(self.own_folders(), [])
+
+    def own_folders(self) -> list[Path]:
+        return sorted((self.repo / "target").glob("own*"))
+
+    def compiler(self, seen: dict[str, tuple[str, str]], meanwhile: Callable[[], object] | None = None) -> Callable[..., str]:
+        """In the place of cargo and archive.sh. `seen` is what they read after `meanwhile`. Then the first commit is back."""
+        def build(cmd: list[str], folder: Path) -> str:
+            if "--source" in cmd:
+                return ""
+            if meanwhile:
+                meanwhile()
+            seen[cmd[0]] = (Path(folder) / "tests/foo.rs").read_text(encoding="utf-8"), head(Path(folder))
+            if meanwhile:
+                git(self.repo, "reset", "-q", "--hard", self.first)
+            if cmd[0] == "sh":
+                return f"{self.base / 'archive'}\n"
+            debug = self.base / "debug"
+            return "\n".join(json.dumps({"reason": "compiler-artifact", "executable": str(path), "target": {"kind": [kind], "name": name}})
+                             for path, kind, name in ((self.base / "foo-test", "test", "foo"), (debug / "sandyard", "bin", "sandyard")))
+        return build
+
+    def test_two_runs_at_the_same_time_have_nothing_in_common(self) -> None:
+        inner: list[tuple[int, str]] = []
+        seen: dict[str, tuple[str, str]] = {}
+        other: dict[str, tuple[str, str]] = {}
+
+        def second_run() -> None:
+            """A whole run of another commit, while the compiler of the first one is about to read."""
+            if inner:
+                return
+            inner.append((1, "it goes on"))
+            self.another_body()
+            ours, self.out = self.out, self.base / "target/other.json"
+            code, said, _done = self.start("nothing", self.compiler(other))
+            self.out = ours
+            inner[:] = [(code, said)]
+
+        code, said, _done = self.start("nothing", self.compiler(seen, second_run))
+        self.assertEqual((code, inner[0][0]), (0, 0), said + inner[0][1])
+        self.assertEqual(seen, {name: ("the body that is built\n", self.first) for name in ("cargo", "sh")})
+        self.assertEqual({body for body, _commit in other.values()}, {"a body that nobody has run\n"})
+        self.assertIn("is of another run", inner[0][1])  # the folder of the first one
+        self.assertEqual(self.own_folders(), [])
+
+    def test_what_a_killed_run_left_is_named_and_stays(self) -> None:
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        marks = [self.repo / f"target/{name}/mark" for name in ("own-source", "own", "own-killed")]
+        for mark in [*marks, elsewhere / "mark"]:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text("of somebody else", encoding="utf-8")
+        (self.repo / "target/own/rustc").symlink_to(elsewhere / "mark")
+        (self.repo / "target/own-link").symlink_to(elsewhere)
+        before = self.own_folders()
+        code, said, _done = self.start("nothing", self.compiler({}))
+        self.assertEqual(code, 0, said)
+        self.assertEqual({mark: mark.exists() and mark.read_text(encoding="utf-8") for mark in [*marks, elsewhere / "mark"]},
+                         dict.fromkeys([*marks, elsewhere / "mark"], "of somebody else"))
+        self.assertEqual((self.own_folders(), list(elsewhere.iterdir())), (before, [elsewhere / "mark"]))
+        for name in ("own-killed", "own-link"):
+            self.assertIn(f"target/{name} is of another run", said)
+
+    def test_the_folder_of_a_run_is_there_until_its_tests_have_ended(self) -> None:
+        there = []
+        with mock.patch.object(SeesOnlyTheTest, "begin", lambda *_args: there.extend(self.own_folders())):
+            code, said, _done = self.start("nothing", self.compiler({}))
+        self.assertEqual((code, len(there), self.own_folders()), (0, 1, []), said)
+
+    def test_a_target_that_is_a_link_is_refused(self) -> None:
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        (self.repo / ".git/info/exclude").write_text("/target\n", encoding="utf-8")  # .gitignore has only the folder's name
+        (self.repo / "target").symlink_to(elsewhere)
+        code, said, done = self.start("nothing", self.compiler({}, lambda: self.fail("it builds")))
+        self.assertEqual((code, done, list(elsewhere.iterdir())), (2, [], []), said)
+        self.assertIn("target is a link", said)
+
+    def test_settings_of_cargo_that_no_commit_names_are_refused(self) -> None:
+        for folder in (self.repo / "target/.cargo", self.base / ".cargo", self.base / "cargo"):
+            for name in ("config", "config.toml"):
+                with self.subTest(folder=folder, name=name):
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / name).write_text("[build]\nrustflags = []\n", encoding="utf-8")
+                    code, said, done = self.start("nothing", self.compiler({}, lambda: self.fail("it builds")))
+                    self.assertEqual((code, done), (2, []), said)
+                    self.assertIn(f"cargo would read {folder / name}, which is no part of the source", said)
+                    shutil.rmtree(folder)
+
+    def test_a_link_in_the_commit_is_refused(self) -> None:
+        (self.repo / "tests/bar.rs").symlink_to(self.base / "outside.rs")
+        commit_all(self.repo)
+        self.first = head(self.repo)
+        code, said, done = self.start("nothing", self.compiler({}, lambda: self.fail("it builds")))
+        self.assertEqual((code, done), (2, []), said)
+        self.assertIn("tests/bar.rs is a link or a submodule", said)
+
+    def test_a_copy_with_other_files_is_not_built(self) -> None:
+        with mock.patch.object(release_run, "ROOT", self.repo):
+            with release_run.own_folder() as own:
+                source = release_run.pinned_source(own, self.tree)
+                self.assertEqual((source.parent, head(source)), (own, self.first))
+                self.assertEqual(release_run.pinned_source(own, ""), self.repo)  # no commit, no copy
+            self.another_body()
+            with self.assertRaisesRegex(release_run.evidence.Unknown, "^The files here became others while the programs were built$"):
+                with release_run.own_folder() as own:
+                    release_run.pinned_source(own, self.tree)
+        self.assertEqual(self.own_folders(), [])
+
+    def test_the_programs_of_the_copy_look_for_their_files_in_this_checkout(self) -> None:
+        here = self.base / "it's here"
+        here.mkdir()
+        own = here / "target/own-1"
+        own.mkdir(parents=True)
+        with mock.patch.object(release_run, "ROOT", here):
+            env = release_run.pinned_build_env(own)
+        self.assertEqual(env["CARGO_TARGET_DIR"], str(own / "cargo"))
+        # On a test machine it lies beside an ordinary build, and both together must fit.
+        self.assertEqual((env["CARGO_INCREMENTAL"], env["CARGO_PROFILE_DEV_DEBUG"]), ("0", "0"))
+        # Not with a shell, because dash hides the last name.
+        show = [sys.executable, "-c", "import os, sys; print(*(os.environ.get(name, 'none') for name in ('CARGO_MANIFEST_DIR', "
+                "'CARGO_TARGET_TMPDIR', 'CARGO_BIN_EXE_sandyard-wall')), *sys.argv[1:], sep='|')", "a b"]
+        for room, wanted in (({"CARGO_TARGET_TMPDIR": "/copy/tmp"}, str(here / "target/tmp")), ({}, "none")):
+            said = subprocess.run([env["RUSTC_WORKSPACE_WRAPPER"], *show], check=True, stdout=subprocess.PIPE, text=True,
+                                  env={"PATH": os.environ["PATH"], "CARGO_MANIFEST_DIR": "/copy",
+                                       "CARGO_BIN_EXE_sandyard-wall": "/wall", **room}).stdout
+            self.assertEqual(said, f"{here}|{wanted}|/wall|a b\n")
+
     def test_other_files_during_the_tests_leave_a_result_that_counts_nowhere(self) -> None:
         code, said, _done = self.start("test")
         self.assertEqual(code, 1, said)
@@ -2592,7 +2764,7 @@ class FilesOfTheRunTests(unittest.TestCase):
             code, said, done = self.start("nothing")
             self.assertEqual((code, done[-1]), (0, "test"), said)
             self.assertEqual(json.loads(self.out.read_text(encoding="utf-8"))["tests_tree"], self.tree)
-        self.out = self.base / "again.json"
+        self.out = self.repo / "again.json"
         self.out.write_text("earlier", encoding="utf-8")
         code, said, done = self.start("nothing")
         self.assertEqual((code, done), (2, []), said)
@@ -4250,6 +4422,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
         return autos, sessions
 
     def test_single_file_page_unchanged_word_for_word(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         auto = write_auto(self.base / "single-auto.json")
         person = write_person(self.base / "single-person.toml", default_person_rows())
         out = self.base / "out-single"
@@ -4364,6 +4538,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn(f"\n| 4 | {self.PERSON_ROW} | passed, checked by a person |\n", page)
 
     def test_the_table_says_that_a_row_of_ubuntu_passed_on_ubuntu(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         # With one Ubuntu result, only the row itself can say it.
         ubuntu = self.write_system_auto(
             "auto-ubuntu.json",
@@ -4395,6 +4571,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn(f"\n| 3 | {self.COMMON_ROW} | passed on Debian 13 and Ubuntu, with a test build |\n", page)
 
     def test_the_table_says_that_a_row_was_shown_with_a_test_build(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         # COMMON_ROW: one of its two tests has a test build. SETUP_ROW: its only test has one.
         autos, sessions = self.five_system_files()
         ubuntu: list[Path] = []
@@ -4570,6 +4748,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn("- **Debian 13 (desktop):** passed on Debian GNU/Linux 13 (trixie),", cli_page)
 
     def test_missing_supported_systems_are_listed_not_left_out(self) -> None:
+        # Only a rehearsal gives a page with fewer systems.
         autos, sessions = self.five_system_files()
         # Provide only Debian 13 server and Ubuntu 24.04, plus only server session.
         subset_autos = [autos[2], autos[3]]
@@ -4583,7 +4762,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             session_paths=subset_sessions,
             person_path=self.person,
             out_dir=out,
-            rehearsal=False,
+            rehearsal=True,
             os_release=self.ubuntu,
         )
         self.assertEqual(code, release.EXIT_OK)
@@ -4597,6 +4776,71 @@ class MultiSystemReleaseTests(unittest.TestCase):
         )
         self.assertIn("  - **Debian 13 (server):** Debian GNU/Linux 13 (trixie), server,", page)
         self.assertIn("  - **Ubuntu 24.04:** Ubuntu 24.04.2 LTS, server,", page)
+
+    def test_an_ordinary_release_needs_every_supported_system(self) -> None:
+        autos, sessions = self.five_system_files()
+        labels = [label for _system, _kind, label in release.SUPPORTED_SYSTEM_SLOTS]
+        # One system left out, two of them, and one file alone, with which nothing else says that systems are missing.
+        for given in (*(set(range(5)) - {left_out} for left_out in range(5)), {2, 3, 4}, {3}):
+            missing = [label for number, label in enumerate(labels) if number not in given]
+            out = self.base / "out-missing"
+            with self.subTest(missing=missing):
+                with self.assertRaises(release.ReleaseError) as stopped:
+                    release.run_release(
+                        repo=self.repo,
+                        expected_commit=self.commit,
+                        table_path=self.table,
+                        auto_paths=[autos[number] for number in sorted(given)],
+                        session_paths=sessions if len(given) > 1 else [],
+                        person_path=self.person,
+                        out_dir=out,
+                        rehearsal=False,
+                        os_release=self.ubuntu,
+                    )
+                self.assertEqual(stopped.exception.problems, [f"missing --auto for {', '.join(missing)}"])
+                self.assertFalse(out.exists())
+
+    def test_an_ordinary_release_needs_both_debian_sessions(self) -> None:
+        autos, sessions = self.five_system_files()
+        kinds = {
+            path: json.loads(path.read_text(encoding="utf-8"))["kind"]
+            for path in sessions
+        }
+        for given in ([], [sessions[0]], [sessions[1]]):
+            missing = [kind for kind in ("desktop", "server") if kind not in {kinds[path] for path in given}]
+            out = self.base / f"out-missing-session-{'-'.join(missing)}"
+            with self.subTest(missing=missing):
+                with self.assertRaises(release.ReleaseError) as stopped:
+                    release.run_release(
+                        repo=self.repo,
+                        expected_commit=self.commit,
+                        table_path=self.table,
+                        auto_paths=autos,
+                        session_paths=given,
+                        person_path=self.person,
+                        out_dir=out,
+                        rehearsal=False,
+                        os_release=self.ubuntu,
+                    )
+                self.assertEqual(
+                    stopped.exception.problems,
+                    [f"missing Debian 13 --session for {', '.join(missing)}"],
+                )
+                self.assertFalse(out.exists())
+        out = self.base / "out-both-sessions"
+        code = release.run_release(
+            repo=self.repo,
+            expected_commit=self.commit,
+            table_path=self.table,
+            auto_paths=autos,
+            session_paths=sessions,
+            person_path=self.person,
+            out_dir=out,
+            rehearsal=False,
+            os_release=self.ubuntu,
+        )
+        self.assertEqual(code, release.EXIT_OK)
+        self.assertTrue((out / PAGE_NAME).is_file())
 
     def test_multi_system_refusals_each_have_passing_control(self) -> None:
         autos, sessions = self.five_system_files()
@@ -4617,8 +4861,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             )
             return out
 
-        # Control: Debian 13 desktop + Debian 13 server + Ubuntu 24.04 + both sessions pass.
-        control_out = run([debian_desktop, debian_server, ubuntu24], sessions, "control-ok")
+        # Control: every supported system and both sessions pass.
+        control_out = run(autos, sessions, "control-ok")
         self.assertTrue((control_out / PAGE_NAME).is_file())
 
         # 1. Requirement never passed on any tested system (no Ubuntu file for Ubuntu setup row).
@@ -5514,6 +5758,22 @@ class ReleaseRunProgramTests(unittest.TestCase):
                 "sandyard-wall": WALL_SHA,
             })
 
+    def test_only_a_regular_file_is_read_as_the_archive(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-release-") as folder:
+            pipe = Path(folder) / "pipe"
+            os.mkfifo(pipe)
+
+            def waited(*_signal: object) -> None:
+                raise TimeoutError("it waits for somebody who writes")
+
+            before = signal.signal(signal.SIGALRM, waited)
+            self.addCleanup(signal.signal, signal.SIGALRM, before)
+            self.addCleanup(signal.alarm, 0)
+            signal.alarm(10)
+            with self.assertRaises(release_run.measure.Unreadable) as stopped:
+                release_run.archive_sums(pipe)
+            self.assertIn("is no regular file", str(stopped.exception))
+
     def test_a_watcher_that_ends_gives_no_answer_any_more(self) -> None:
         sizes = [1]
         for script, error in [
@@ -6276,6 +6536,8 @@ class Arm64TrialArchiveTests(unittest.TestCase):
     """Tests for Arm64 trial archives, release.py Arm64-switch refusal, and Arm64 agent pins."""
 
     def setUp(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         self.tmp = tempfile.TemporaryDirectory(prefix="test-arm64-trial-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
@@ -6717,6 +6979,67 @@ class Arm64TrialArchiveTests(unittest.TestCase):
                     self.assertEqual((again / arm_arc.name).read_bytes(), arm_arc.read_bytes())
                 else:
                     self.assertFalse(list(again.iterdir()) if again.exists() else [])
+
+        # A release from an ordinary commit has no such line. The tag of its own version must lead to it.
+        ordinary = self.base / "ordinary"
+        git(self.base, "clone", "-q", str(work), str(ordinary))
+        settings = ordinary / "Cargo.toml"
+        author = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+
+        def rebuild(label: str) -> tuple[int, str, Path]:
+            again = self.base / f"arm-ordinary-{label}"
+            got = subprocess.run(["sh", str(ordinary / "packaging/archive.sh"), "--arm64", str(again), "--reproduce"],
+                                 env=env, capture_output=True, text=True)
+            if got.returncode:
+                self.assertFalse(list(again.iterdir()) if again.exists() else [], label)
+            return got.returncode, got.stderr, again
+
+        def set_version(version: str) -> None:
+            settings.write_text(f'[package]\nname = "sandyard"\nversion = "{version}"\n\n[dependencies]\nversion = "7.7.7"\n',
+                                encoding="utf-8")
+            commit_all(ordinary)
+
+        elsewhere = "The tag v9.1.0 does not lead to this commit. Fetch the tags and check out v9.1.0, as docs/install.md says.\n"
+        set_version("9.1.0")
+        self.assertEqual(rebuild("no-tag")[:2], (1, elsewhere))
+        # The tag of another version, and a branch with the name of the tag, say nothing about this commit.
+        git(ordinary, "tag", "v7.7.7")
+        git(ordinary, "branch", "v9.1.0")
+        self.assertEqual(rebuild("other-names")[:2], (1, elsewhere))
+        git(ordinary, "branch", "-D", "v9.1.0")
+        for kind, words in (("light", ()), ("annotated", ("-m", "Sandyard 9.1.0"))):
+            with self.subTest(tag=kind):
+                git(ordinary, *author, "tag", "-f", *words, "v9.1.0")
+                code, says, again = rebuild(kind)
+                self.assertEqual(code, 0, says)
+                straight = self.base / f"arm-straight-{kind}"
+                subprocess.run(["sh", str(ordinary / "packaging/archive.sh"), "--arm64", str(straight)],
+                               env=env, capture_output=True, check=True)
+                self.assertEqual((again / arm_arc.name).read_bytes(), (straight / arm_arc.name).read_bytes())
+        # As a stranger gets it: only the tag, without the history before it.
+        shallow = self.base / "shallow"
+        git(self.base, "init", "-q", str(shallow))
+        git(shallow, "fetch", "-q", "--depth", "1", f"file://{ordinary}", "refs/tags/v9.1.0:refs/tags/v9.1.0")
+        git(shallow, "checkout", "-q", "v9.1.0")
+        got = subprocess.run(["sh", str(shallow / "packaging/archive.sh"), "--arm64", str(self.base / "arm-shallow"), "--reproduce"],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        # A later commit with other pages is not the release, also with the same program.
+        (ordinary / "README.md").write_text("Later.\n", encoding="utf-8")
+        commit_all(ordinary)
+        self.assertEqual(rebuild("later")[:2], (1, elsewhere))
+        # A wrong record stays wrong, whatever tag leads to it.
+        for number, record in enumerate((f"Sandyard-source: {'a' * 12} {'f' * 40} {head(ordinary, 'HEAD^{tree}')}",
+                                         " sandyard-source: of another form")):
+            with self.subTest(record=record):
+                git(ordinary, *author, "commit", "-q", "--allow-empty", "-m", f"Sandyard\n\nWords.\n{record}")
+                git(ordinary, "tag", "-f", "v9.1.0")
+                self.assertEqual(rebuild(f"wrong-record-{number}")[:2],
+                                 (1, "Check out the published release commit to reproduce its archive.\n"))
+        set_version("9.2.0-dev")
+        git(ordinary, "tag", "v9.2.0-dev")
+        self.assertEqual(rebuild("dev")[:2],
+                         (1, "This commit has the version 9.2.0-dev, which is no release. Check out the tag of a release.\n"))
 
         # --arm64-trial refuses prebuilt PROGRAMS and --reproduce without writing anything to OUT.
         for label, extra_arg in (("prebuilt", str(self.base / "some-progs")), ("reproduce", "--reproduce")):
@@ -7435,6 +7758,8 @@ class Arm64ReleaseTests(unittest.TestCase):
     """The public archive for Arm64: only with every result of the server, and with no open place on a page."""
 
     def setUp(self) -> None:
+        few_systems(self)
+        few_sessions(self)
         self.tmp = tempfile.TemporaryDirectory(prefix="test-arm64-release-")
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
@@ -7765,6 +8090,210 @@ class Arm64ReleaseTests(unittest.TestCase):
             self.assertNotIn("not written as it must be", place)
         if release.ARM64_HEADING in pages[release.ARM64_PAGE].splitlines():
             self.assertIn("on-arm64", heading_anchors(ROOT / "docs/limits.md"))
+
+
+class ProgramDigestGateTests(unittest.TestCase):
+    """Evidence counts by the program it was made with, and names the first thing that differs."""
+
+    def setUp(self) -> None:
+        few_systems(self)
+        few_sessions(self)
+        self.tmp = tempfile.TemporaryDirectory(prefix="test-digest-gate-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.repo = make_fixture_repo(self.base)
+        for name in ("foo", "bar"):
+            (self.repo / "tests" / f"{name}.rs").write_text(f"fn {name}() {{}}\n", encoding="utf-8")
+        (self.repo / "tests" / "release" / "run.py").write_text("# runner\n", encoding="utf-8")
+        (self.repo / "tests" / "release" / "debian_session.py").write_text("# session\n", encoding="utf-8")
+        commit_all(self.repo)
+        self.first = head(self.repo)
+        self.auto = write_auto(self.base / "auto.json")
+        self.person = write_person(self.base / "person.toml", default_person_rows())
+        self.ubuntu = write_os_release(self.base / "ubuntu-release")
+
+    def go(self) -> Path:
+        out = self.base / "out"
+        shutil.rmtree(out, ignore_errors=True)
+        with redirect_stdout(io.StringIO()):
+            code = release.run_release(
+                repo=self.repo, expected_commit=head(self.repo), table_path=self.repo / release.evidence.TABLE,
+                auto_paths=[self.auto], person_path=self.person, out_dir=out, rehearsal=False, os_release=self.ubuntu)
+        self.assertEqual(code, release.EXIT_OK)
+        return out
+
+    def test_a_suite_from_an_ancestor_counts_and_the_page_names_that_commit(self) -> None:
+        (self.repo / "README.md").write_text("# Later\n", encoding="utf-8")
+        commit_all(self.repo)
+        page = (self.go() / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn(f"installed suite on Ubuntu 24.04.2 LTS was made for commit `{self.first}`", page)
+
+    def test_the_page_says_whether_everybody_can_see_the_commit(self) -> None:
+        def said(published: str) -> str:
+            (self.repo / release.LAST_FULL_RELEASE_FILE).write_text(f"# Last\n0.0.1 {'e' * 64} {published}\n", encoding="utf-8")
+            commit_all(self.repo)
+            self.auto = write_auto(self.base / "auto.json")
+            return (self.go() / PAGE_NAME).read_text(encoding="utf-8")
+
+        hidden = "of the development history, which is not published. The public commit names it in its `Sandyard-source` line."
+        # The published release is not here, or not before this commit: this history is another one.
+        git(self.repo, "checkout", "-q", "--orphan", "public")
+        commit_all(self.repo)
+        other = head(self.repo)
+        git(self.repo, "checkout", "-q", "main")
+        for published in ("d" * 40, other):
+            page = said(published)
+            self.assertIn(f"The release was made at commit `{head(self.repo)}` {hidden}", page)
+            self.assertNotIn("The release was made from the public commit", page)
+        page = said(self.first)
+        self.assertIn(f"\n\nThe release was made from the public commit `{head(self.repo)}`, which has the tag `v{VERSION}`.\n\n", page)
+        self.assertNotIn("Sandyard-source", page)
+        self.assertNotIn("not published", page)
+        # A clone without the history cannot say it, and does not guess.
+        git(self.base, "clone", "-q", "--depth", "1", f"file://{self.repo}", str(self.base / "shallow"))
+        with self.assertRaisesRegex(release.ReleaseError, "only a part of the history"):
+            release.made_in_public(self.base / "shallow", head(self.repo))
+
+    def test_the_same_first_public_parent_lets_a_suite_count(self) -> None:
+        (self.repo / "README.md").write_text("# Side A\n", encoding="utf-8")
+        commit_all(self.repo)
+        git(self.repo, "branch", "side-a")
+        side = write_auto(self.base / "side.json")
+        git(self.repo, "reset", "-q", "--hard", self.first)
+        (self.repo / "README.md").write_text("# Side B\n", encoding="utf-8")
+        commit_all(self.repo)
+        self.auto = side
+        page = (self.go() / PAGE_NAME).read_text(encoding="utf-8")
+        self.assertIn("was made for commit `", page)
+
+    def test_commit_of_tree_prefers_the_related_commit_when_two_share_a_tree(self) -> None:
+        (self.repo / "README.md").write_text("# Side M\n", encoding="utf-8")
+        commit_all(self.repo)
+        made = head(self.repo)
+        tree = head(self.repo, "HEAD^{tree}")
+        git(self.repo, "branch", "side-m")
+        git(self.repo, "reset", "-q", "--hard", self.first)
+        (self.repo / "README.md").write_text("# Side N\n", encoding="utf-8")
+        commit_all(self.repo)
+        later = head(self.repo)
+        git(self.repo, "checkout", "-q", made)
+        git(self.repo, "checkout", "-q", "--orphan", "unrelated")
+        subprocess.run(
+            ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "user.name=Fixture",
+             "-c", "user.email=fixture@example.invalid", "commit", "-qm", "unrelated same tree"],
+            cwd=self.repo,
+            check=True,
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_DATE": "2099-01-01T00:00:00",
+                "GIT_COMMITTER_DATE": "2099-01-01T00:00:00",
+            },
+        )
+        unrelated = head(self.repo)
+        git(self.repo, "checkout", "-q", later)
+        self.assertEqual(head(self.repo, f"{unrelated}^{{tree}}"), tree)
+        self.assertFalse(release.related_commits(self.repo, unrelated, later))
+        self.assertTrue(release.related_commits(self.repo, made, later))
+        self.assertEqual(release.commit_of_tree(self.repo, tree, later), made)
+
+    def test_a_commit_that_is_not_related_is_refused(self) -> None:
+        (self.repo / "README.md").write_text("# Child\n", encoding="utf-8")
+        commit_all(self.repo)
+        child = head(self.repo)
+        (self.repo / "README.md").write_text("# Grandchild\n", encoding="utf-8")
+        commit_all(self.repo)
+        git(self.repo, "branch", "later")
+        later = write_auto(self.base / "later.json")
+        git(self.repo, "reset", "-q", "--hard", child)
+        self.auto = later
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("is not an ancestor", str(stopped.exception))
+        self.assertIn("same first public parent", str(stopped.exception))
+
+    def test_a_different_program_digest_is_refused_before_the_test_files(self) -> None:
+        (self.repo / "LICENSE").write_text("other\n", encoding="utf-8")
+        commit_all(self.repo)
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the program digest differs", str(stopped.exception))
+
+    def test_different_archive_bytes_are_refused(self) -> None:
+        (self.repo / "README.md").write_text("# Later\n", encoding="utf-8")
+        commit_all(self.repo)
+        found = json.loads(self.auto.read_text(encoding="utf-8"))
+        found["archive_sha256"] = "ab" * 32
+        self.auto.write_text(json.dumps(found), encoding="utf-8")
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the archive bytes differ", str(stopped.exception))
+
+    def test_a_changed_suite_runner_is_refused(self) -> None:
+        (self.repo / "tests/release/run.py").write_text("# runner changed\n", encoding="utf-8")
+        commit_all(self.repo)
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the test files differ: tests/release/run.py", str(stopped.exception))
+
+    def test_a_changed_suite_measure_or_agents_file_is_refused(self) -> None:
+        (self.repo / "tests/release/measure.py").write_text("# measure\n", encoding="utf-8")
+        (self.repo / "tests/next_start_loads").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tests/next_start_loads/agents.json").write_text("{}\n", encoding="utf-8")
+        commit_all(self.repo)
+        self.first = head(self.repo)
+        self.auto = write_auto(self.base / "auto.json")
+        (self.repo / "tests/release/measure.py").write_text("# measure changed\n", encoding="utf-8")
+        commit_all(self.repo)
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the test files differ: tests/release/measure.py", str(stopped.exception))
+        git(self.repo, "reset", "-q", "--hard", self.first)
+        (self.repo / "tests/next_start_loads/agents.json").write_text('{"changed": true}\n', encoding="utf-8")
+        commit_all(self.repo)
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the test files differ: tests/next_start_loads/agents.json", str(stopped.exception))
+
+    def test_a_session_counts_when_only_a_cargo_test_changed(self) -> None:
+        tree = head(self.repo, "HEAD^{tree}")
+        values = {field.name: "" for field in dataclasses.fields(release.SessionResults)}
+        session = release.SessionResults(**values | {"kind": "server", "checks": (), "tests_tree": tree})
+        (self.repo / "tests/bar.rs").write_text("fn bar() { }\n", encoding="utf-8")
+        commit_all(self.repo)
+        release.check_still_counts(self.repo, head(self.repo), [], [], [session])
+
+    def test_a_changed_session_file_is_refused(self) -> None:
+        tree = head(self.repo, "HEAD^{tree}")
+        values = {field.name: "" for field in dataclasses.fields(release.SessionResults)}
+        session = release.SessionResults(**values | {"kind": "server", "checks": (), "tests_tree": tree})
+        (self.repo / "tests/release/debian_session.py").write_text("# changed\n", encoding="utf-8")
+        commit_all(self.repo)
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: tests/release/debian_session.py"):
+            release.check_still_counts(self.repo, head(self.repo), [], [], [session])
+
+    def test_a_changed_helper_refuses_the_whole_suite(self) -> None:
+        helpers = self.repo / "tests" / "helpers"
+        helpers.mkdir()
+        (helpers / "locks.rs").write_text("// helper\n", encoding="utf-8")
+        commit_all(self.repo)
+        self.auto = write_auto(self.base / "auto.json")
+        (helpers / "locks.rs").write_text("// helper changed\n", encoding="utf-8")
+        commit_all(self.repo)
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the test files differ: tests/helpers/locks.rs", str(stopped.exception))
+
+    def test_the_digest_is_taken_from_git_and_not_from_the_record(self) -> None:
+        found = json.loads(self.auto.read_text(encoding="utf-8"))
+        (self.repo / "LICENSE").write_text("other\n", encoding="utf-8")
+        commit_all(self.repo)
+        found["source"] = release.source_of(self.repo, "HEAD")[:12]
+        self.auto.write_text(json.dumps(found), encoding="utf-8")
+        with self.assertRaises(release.ReleaseError) as stopped:
+            self.go()
+        self.assertIn("the program digest differs", str(stopped.exception))
 
 
 if __name__ == "__main__":

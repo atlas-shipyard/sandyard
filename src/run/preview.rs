@@ -10,6 +10,7 @@ use crate::project_settings::{PROJECT_CPU_MINIMUM, SETTINGS_LINK};
 use crate::publish::RESERVED_MODEL_PORT_HINT;
 use crate::routes::{MODEL_AMBIGUOUS_HINT, MODEL_MEMORY_HINT_PREFIX, MODEL_UNKNOWN_HINT_PREFIX};
 use crate::rules::{GLOBAL_CPU_MINIMUM, YARD_CPU_MINIMUM};
+use crate::tools::TOOLS_IN_THE_PROJECT;
 use crate::types::{
     Refusal, RefusalKind, RunRequest, SandyardPaths, SandyardResult, SharedLimits, YardLimits,
     duration, shown_bytes,
@@ -96,6 +97,11 @@ pub(crate) fn refusal(error: Refusal) -> Refusal {
             "A yard cannot have your home for its project, nor a folder that holds your home or a \
              folder of Sandyard. Run `git init` in the folder of your project, or start in the right \
              one."
+        }
+        RefusalKind::UnsafeFolder if error.message == TOOLS_IN_THE_PROJECT => {
+            "A folder in `tool_dirs` lies in the project. An agent could commit another program there, \
+             and after `sandyard land` the next yard would start it. Take the folder out of \
+             `tool_dirs`, and install the program outside the project."
         }
         RefusalKind::UnsafeFolder if error.message == OWN_FOLDER_IN_A_YARD => {
             "Neither your home nor the settings, data, logs and sockets of Sandyard may lie where a \

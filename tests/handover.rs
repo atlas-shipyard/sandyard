@@ -138,7 +138,8 @@ static ENTRY: extern "C" fn() = {
                     guaranteed_memory_bytes: None,
                     max_processes: 64,
                     cpu_quota_percent: 100,
-                    runtime_limit_secs: limit.max(60),
+                    // What the service around it has, as the runner checks.
+                    runtime_limit_secs: if role == "offline-sockets" { 210 } else { 60 },
                     tmpfs_size_bytes: 1 << 20,
                 };
                 let script = std::env::args_os().nth(3).unwrap();

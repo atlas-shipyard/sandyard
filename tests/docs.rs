@@ -85,9 +85,19 @@ fn the_version_says_whether_it_is_released() {
         version, wanted,
         "Cargo.toml and the top section of CHANGELOG.md, \"{top}\", do not fit together"
     );
+    // Some places name only the first two numbers, `{m}`.
+    let minor = version.rsplit_once('.').unwrap().0;
     for (file, words) in [
         ("README.md", &["**Version {}.**"][..]),
-        ("docs/design.md", &["Status: version {}, "]),
+        ("SECURITY.md", &["for version {m} ("]),
+        (
+            "docs/design.md",
+            &[
+                "Status: version {}, ",
+                "| Layer | Version {m} on Linux |",
+                "Planned after version {m}\n",
+            ],
+        ),
         ("docs/threat-model.md", &["Status: version {}, "]),
         (
             "docs/index.html",
@@ -100,10 +110,34 @@ fn the_version_says_whether_it_is_released() {
     ] {
         let text = read(file);
         for words in words {
-            let words = words.replace("{}", version);
+            let words = words.replace("{}", version).replace("{m}", minor);
             assert!(text.contains(&words), "{file} does not say \"{words}\"");
         }
     }
+}
+
+/// The page on installing says how to go back to the line of releases before this one, so a new
+/// version number asks for a new section there.
+#[test]
+fn the_install_page_says_how_to_go_back_from_this_version() {
+    let read = |file: &str| fs::read_to_string(root().join(file)).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let minor = version.rsplit_once('.').unwrap().0;
+    let changes = read("CHANGELOG.md");
+    let before = changes
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .filter_map(|title| Some(title.split(' ').next()?.rsplit_once('.')?.0))
+        .find(|line| *line != minor)
+        .unwrap();
+    let heading = format!("\n## Going back to {before}\n");
+    let page = read("docs/install.md");
+    let section = page.split_once(&heading).map(|(_, rest)| rest);
+    let section = section.and_then(|rest| rest.split("\n## ").next());
+    assert!(
+        section.is_some_and(|section| section.contains(&format!("{minor} "))),
+        "docs/install.md needs a section \"Going back to {before}\" that speaks of {minor}"
+    );
 }
 
 fn help(words: &[&str]) -> String {
@@ -315,19 +349,41 @@ fn the_first_previews_work_without_an_installed_agent_or_a_yard() {
         String::from_utf8(output.stdout).unwrap()
     };
     assert!(run("sandyard --help").contains("check"));
-    for (file, words, agent) in [
-        ("README.md", "sandyard run --dry-run claude", "claude"),
+    let readme = fs::read_to_string(root().join("README.md")).unwrap();
+    assert!(
+        readme
+            .lines()
+            .any(|line| line == "sandyard run --rm -- /usr/bin/true"),
+        "README.md lacks smoke test sandyard run --rm -- /usr/bin/true"
+    );
+    let smoke_preview = run("sandyard run --dry-run --rm -- /usr/bin/true");
+    assert!(
+        smoke_preview.starts_with("Preview of new yard ")
+            && smoke_preview.contains("Agent: raw command\n"),
+        "{smoke_preview}"
+    );
+    assert!(!dir.path().join("XDG_DATA_HOME/sandyard/yards").exists());
+    for (file, words, agent, whole_line) in [
+        (
+            "docs/commands.md",
+            "sandyard run --dry-run claude",
+            "claude",
+            false,
+        ),
         (
             "docs/install.md",
             "sandyard run --dry-run -- /usr/bin/true",
             "raw command",
+            true,
         ),
     ] {
         let text = fs::read_to_string(root().join(file)).unwrap();
-        assert!(
-            text.lines().any(|line| line == words),
-            "{file} lacks {words}"
-        );
+        let present = if whole_line {
+            text.lines().any(|line| line == words)
+        } else {
+            text.contains(words)
+        };
+        assert!(present, "{file} lacks {words}");
         let out = run(words);
         assert!(
             out.starts_with("Preview of new yard ") && out.contains(&format!("Agent: {agent}\n")),
@@ -585,7 +641,44 @@ fn the_page_of_refusals_has_each_code_once() {
         assert!(source.contains(&format!("\"{code}\"")), "{code}");
         assert!(page.contains(&format!("`{code}`")), "{code}");
     }
-    assert_eq!(rows, all);
+    let unique: BTreeSet<&str> = rows.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        rows.len(),
+        "duplicate code in docs/refusals.md"
+    );
+    let mut sorted_rows = rows.clone();
+    sorted_rows.sort_unstable();
+    let mut sorted_all = all.clone();
+    sorted_all.sort_unstable();
+    assert_eq!(sorted_rows, sorted_all);
+    let first_day: Vec<&str> = page
+        .split_once("\n## First-day refusals\n")
+        .unwrap()
+        .1
+        .split("\n## ")
+        .next()
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+        .collect();
+    assert_eq!(
+        first_day,
+        [
+            "setup-failed",
+            "missing-protection",
+            "sign-in-required",
+            "unreviewed-commit",
+            "branch-moved",
+            "uncommitted-work",
+            "unlanded-commits",
+            "yard-busy",
+            "yard-stopped",
+            "disk-reserve-low",
+            "shared-limit-exceeded",
+            "network-blocked",
+        ]
+    );
     let confirmed = page
         .lines()
         .find(|line| line.starts_with("| `yard-not-confirmed`"))
@@ -1270,4 +1363,14 @@ fn the_page_of_limits_states_that_lock_holders_may_remain_unknown() {
             && line.contains("remain unknown"),
         "{line}"
     );
+}
+
+#[test]
+fn design_names_test_among_offline_service_commands() {
+    let design = page("design.md");
+    let line = design
+        .lines()
+        .find(|line| line.contains("start one offline service for their questions"))
+        .expect("offline service sentence in docs/design.md");
+    assert!(line.contains("`test`"), "{line}");
 }

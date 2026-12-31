@@ -583,11 +583,11 @@ struct ApproveHooks {
     fail_index_write: Option<IndexWriteHook>,
 }
 
-struct PromptIo<'a> {
-    interactive: bool,
-    flush_stdin: bool,
-    stdin: &'a mut dyn BufRead,
-    stdout: &'a mut dyn Write,
+pub(crate) struct PromptIo<'a> {
+    pub(crate) interactive: bool,
+    pub(crate) flush_stdin: bool,
+    pub(crate) stdin: &'a mut dyn BufRead,
+    pub(crate) stdout: &'a mut dyn Write,
 }
 
 fn invalid_rules(message: impl Into<String>) -> Refusal {
@@ -643,7 +643,8 @@ fn flush_terminal_input() {
     }
 }
 
-fn confirm_prompt(
+/// Asks a question that only a typed `yes` answers.
+pub(crate) fn confirm_prompt(
     io_ctx: &mut PromptIo<'_>,
     question: &str,
     non_interactive_msg: &str,

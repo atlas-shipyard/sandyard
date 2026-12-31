@@ -24,15 +24,17 @@ use sandyard::keys::{
     run_key_rm_with_fault, scoped_keys_dir_path, validate_key_binding, validate_stored_key,
 };
 use sandyard::presets::get_preset;
+use sandyard::routes::plan_project_routes;
 use sandyard::secrets::{
     MAX_SECRET_BYTES, SecretBytes, SecretScope, StorageMode, list_scoped, read_scoped,
     read_scoped_with_creds_bin, read_secret, remove_scoped, secrets_dir_path, store_scoped,
     store_secret, store_secret_with_policy_paths,
 };
 use sandyard::types::{
-    CheckedHandle, GrantChange, GrantedProject, GrantedProjectStatus, INSIDE_YARD_HOME, KeyBinding,
-    MountAccess, NOT_BUILT_EXIT_CODE, PresetKind, ProjectIdentity, REFUSAL_EXIT_CODE, RefusalKind,
-    SandyardPaths, StoredKey, VerifiedMount, WallInputs,
+    AllowedServer, CheckedHandle, GrantChange, GrantedProject, GrantedProjectStatus,
+    INSIDE_YARD_HOME, KeyBinding, MountAccess, NOT_BUILT_EXIT_CODE, PresetKind, ProjectIdentity,
+    REFUSAL_EXIT_CODE, RefusalKind, Rules, SandyardPaths, StoredKey, VerifiedMount, WallInputs,
+    YardId,
 };
 use sandyard::wall::{
     build_mount_plan, detect_ca_bundle, open_root_dir, prepare_placeholders,
@@ -2111,6 +2113,101 @@ fn key_add_refuses_names_that_no_run_can_use() {
     let err = add("a-b").unwrap_err();
     assert!(err.message.contains("same variable SANDYARD_KEY_A_B"));
     add("another-name").unwrap();
+}
+
+/// `key add` and a run say the same about each name, alone and beside another key. The run finds the
+/// keys as an earlier version could have stored them, so it judges the refused ones too.
+#[test]
+fn key_add_and_a_run_agree_about_every_name() {
+    let tmp = target_tempdir();
+    let proj_dir = tmp.path().join("proj-agree");
+    let project = init_git_project(&proj_dir);
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let rules = Rules {
+        allowed_servers: vec![AllowedServer {
+            host: sample_binding("any").host,
+            port: 443,
+        }],
+        ..Rules::default()
+    };
+    let places = std::cell::Cell::new(0);
+    let new_place = || {
+        places.set(places.get() + 1);
+        let base = tmp.path().join(places.get().to_string());
+        mark_as_upgraded(&base);
+        paths_for_cli_base(&base)
+    };
+    let added = |names: &[&str]| {
+        let paths = new_place();
+        names.iter().try_for_each(|name| {
+            run_key_add_scoped_with(
+                &paths,
+                &sample_binding(name),
+                std::slice::from_ref(&proj_dir),
+                false,
+                &mut Cursor::new(b"KEY-OF-AN-AGREE-TEST\n".to_vec()),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(&no_creds),
+                None,
+            )
+        })
+    };
+    let planned = |names: &[&str]| {
+        let paths = new_place();
+        for name in names {
+            plant_legacy_0_2_key_fixture(&paths, &sample_binding(name), b"an-old-made-up-key");
+            let grant = GrantChange::Grant;
+            let mut out = Vec::new();
+            run_key_grant_change_with(&paths, name, Some(&proj_dir), grant, &mut out, None)
+                .unwrap();
+        }
+        let yard = YardId::new("agree").unwrap();
+        plan_project_routes(&paths, &project, &yard, &rules, None, &[]).map(|plan| {
+            // Each key has its route, or the run would have judged nothing.
+            assert_eq!(plan.routes.len(), names.len(), "{names:?}");
+            assert_eq!(plan.variables.len(), 2 * names.len(), "{names:?}");
+        })
+    };
+
+    let (longest, too_long) = ("k".repeat(63), "k".repeat(64));
+    let cases: &[(&[&str], bool)] = &[
+        (&["m"], true),
+        (&["9"], true),
+        (&["Model-v2.main_x"], true),
+        (&["a..b"], true),
+        (&[&longest], true),
+        (&[&too_long], false),
+        (&["model_"], false),
+        (&["model."], false),
+        (&["model-"], false),
+        (&["_model"], false),
+        (&["-model"], false),
+        // Two keys of one run.
+        (&["a_b", "a_c"], true),
+        (&["a", "a_urls"], true),
+        (&["url", "a"], true),
+        (&["a_b", "a-b"], false),
+        (&["a.b", "A_B"], false),
+        (&["model", "MODEL"], false),
+        (&["model", "model_url"], false),
+        (&["model.URL", "Model"], false),
+    ];
+    for &(names, fits) in cases {
+        for (who, answer) in [("key add", added(names)), ("a run", planned(names))] {
+            match answer {
+                Ok(()) => assert!(fits, "{who} takes {names:?}"),
+                Err(refusal) => {
+                    assert!(!fits, "{who} refuses {names:?}: {refusal}");
+                    assert_eq!(refusal.kind, RefusalKind::InvalidRules, "{who}: {names:?}");
+                    let text = refusal.message;
+                    // For its name or its variables, and for nothing else.
+                    let why = ["route", "variable", "does not begin with a dash"];
+                    assert!(why.iter().any(|w| text.contains(w)), "{who}: {text}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

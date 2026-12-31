@@ -19,7 +19,7 @@ Include, if you can:
 
 In scope: anything that lets code inside a yard read, modify, exhaust, or reach resources outside the boundaries in [docs/threat-model.md](docs/threat-model.md), or that causes `sandyard` commands to run untrusted code on the host.
 
-Out of scope by design for version 0.7 (see [docs/limits.md](docs/limits.md)):
+Out of scope by design for version 0.8 (see [docs/limits.md](docs/limits.md)):
 
 - Bugs in the Linux kernel or underlying hardware.
 - Other programs running under your own user account reaching into a yard, its sign-ins, or its logs.

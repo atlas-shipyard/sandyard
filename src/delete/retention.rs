@@ -3962,14 +3962,14 @@ mod tests {
         // What a later version keeps in its yard is not known here.
         let path = case.layout.yard_dir.join("identity");
         let before = fs::read_to_string(&path).unwrap();
-        fs::write(&path, before.replacen('{', "{\"needs\":8,", 1)).unwrap();
+        fs::write(&path, before.replacen('{', "{\"needs\":9,", 1)).unwrap();
         let kept = remove_if_nothing_is_lost(&case.paths, &case.project, &yard, &[], &limits, none);
         let Retention::Kept(reasons) = kept else {
             panic!("{kept:?}")
         };
         let detail = reasons[0].detail.as_ref().unwrap();
         assert!(
-            detail.contains("yard-1 needs Sandyard 0.8 or newer"),
+            detail.contains("yard-1 needs Sandyard 0.9 or newer"),
             "{detail}"
         );
         fs::write(&path, before).unwrap();

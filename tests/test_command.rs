@@ -6,13 +6,14 @@ use helpers::{
     failpoints::{self, ASK, git, kill, may_flood, names, signal, until},
     owner::{Owner, approve, end, property, unit},
     queue::without_wait,
+    terminal::Window,
 };
 use sandyard::{
     project_settings::Approval,
     task::MAX_OUTPUT_BYTES,
     task::report::{
         EXIT_COMMAND_FAILED, EXIT_EXITED_ZERO, EXIT_LIMIT, EXIT_NOT_KNOWN, EXIT_NOT_STARTED,
-        EXIT_REPORT_WRITE_FAILED, EXIT_STOPPED,
+        EXIT_REPORT_WRITE_FAILED, EXIT_STOPPED, EXIT_WITHOUT_COMMITS,
     },
     test::worth::WARNING,
     types::{REFUSAL_EXIT_CODE, SandyardPaths},
@@ -21,8 +22,11 @@ use sandyard::{
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::Seek,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    io::{Seek, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{PoisonError, RwLock},
@@ -1834,6 +1838,216 @@ fn waits_for_the_test_unit_and_cleanup_before_returning_so_the_yard_is_free() {
         Some(0),
         "diff failed right after test: {diff_out}{diff_err}"
     );
+
+    assert!(names(&owner.paths().tests_dir()).is_empty());
+    owner.nothing_is_left();
+}
+
+/// nono puts a whole copy of itself into `/tmp` in every start with the starter. The commands of a
+/// task and of a test find only the small program beside it.
+#[test]
+fn a_task_and_a_test_find_no_copy_of_nono() {
+    let _slice = SLICE_GUARD.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(owner) = Owner::new() else { return };
+    let look = "[ \"$(ls /tmp/nono-browser-*)\" = nono-browser ]";
+    let mut task = owner.sandyard();
+    task.args(["task", "--memory", "512M", "--max-processes", "128"]);
+    task.args(["--cpus", "1.5", "--time-limit", "60s"]);
+    task.args(["--", "/bin/sh", "-c", look]);
+    let (code, out, err) = end(task.stdin(Stdio::null()));
+    // It has ended with 0, and it made no commit.
+    assert_eq!(code, Some(EXIT_WITHOUT_COMMITS), "{out}{err}");
+
+    make_yard(
+        &owner,
+        "work",
+        "echo one > a; git add a; git commit -qm one",
+    );
+    let words = ["--yard", "work", "--", "/bin/sh", "-c", look];
+    let (code, out, err) = run_test(&owner, &words);
+    assert_eq!(code, Some(EXIT_EXITED_ZERO), "{out}{err}");
+}
+
+#[test]
+fn test_leaves_caller_stdin_unread() {
+    let _slice = SLICE_GUARD.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(owner) = Owner::new() else { return };
+    make_yard(&owner, "one", "echo one > a; git add a; git commit -qm one");
+    make_yard(&owner, "two", "echo two > b; git add b; git commit -qm two");
+
+    let list = owner.base.join("yards.list");
+    fs::write(&list, "one\ntwo\n").unwrap();
+    let project = owner.base.join("project");
+    let template = owner.sandyard();
+    let bin = template.get_program().to_os_string();
+    let envs: Vec<_> = template
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_os_string(), v?.to_os_string())))
+        .collect();
+
+    let shell = |script: &str, stdin: Stdio| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear()
+            .envs(envs.iter().map(|(k, v)| (k, v)))
+            .args(["-c", script, "sh"])
+            .arg(&bin)
+            .arg(&project)
+            .stdin(stdin);
+        cmd
+    };
+
+    // Positive control outside `sandyard test`: a command that reads stdin drains `yards.list`
+    // during the first iteration so the second yard never runs.
+    let (code, out, err) = end(&mut shell(
+        "while read -r y; do cat >/dev/null; printf 'ran=%s\\n' \"$y\"; done",
+        Stdio::from(File::open(&list).unwrap()),
+    ));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert_eq!(
+        out, "ran=one\n",
+        "control must consume the rest of the list"
+    );
+
+    // 1. File redirection (`< list`): both yards must run and each test command sees empty stdin.
+    let test_loop = "while read -r y; do \"$1\" test --project \"$2\" --yard \"$y\" -- \
+         /bin/sh -c 'seen=$(cat); sleep 0.3; printf \"yard=%s stdin=%s\\n\" \"$1\" \"$seen\"' \
+         _ \"$y\" || exit $?; done";
+    let (code, out, err) = end(&mut shell(
+        test_loop,
+        Stdio::from(File::open(&list).unwrap()),
+    ));
+    assert_eq!(code, Some(0), "file loop failed:\nout={out}\nerr={err}");
+    assert!(
+        out.contains("| yard=one stdin=\n") && out.contains("| yard=two stdin=\n"),
+        "expected both yards to run with empty stdin:\nout={out}\nerr={err}"
+    );
+    assert!(
+        !out.contains("stdin=two"),
+        "test command must not receive caller stdin:\nout={out}"
+    );
+
+    // 2. Piped stdin (`printf 'one\ntwo\n' | while read ...`): both yards must run as well.
+    let mut piped = shell(test_loop, Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"one\ntwo\n")
+        .unwrap();
+    let piped_out = piped.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&piped_out.stdout);
+    let err = String::from_utf8_lossy(&piped_out.stderr);
+    assert!(
+        piped_out.status.success(),
+        "pipe loop failed:\nout={out}\nerr={err}"
+    );
+    assert!(
+        out.contains("| yard=one stdin=\n") && out.contains("| yard=two stdin=\n"),
+        "expected both yards on piped stdin:\nout={out}\nerr={err}"
+    );
+
+    // 3. Terminal: typed-ahead input stays unread, window size and termios return unchanged,
+    // and Ctrl+C still stops a running test cleanly.
+    let mut window = Window::new(37, 111);
+    let before_modes = window.modes();
+    let winsize = |fd: libc::c_int| -> (u16, u16) {
+        let mut ws: libc::winsize = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `fd` is an open PTY descriptor and `ws` is a live `winsize` struct.
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut ws) }, 0);
+        (ws.ws_row, ws.ws_col)
+    };
+    let tty = window.door();
+    assert_eq!(winsize(tty.as_raw_fd()), (37, 111));
+
+    let typed = "typed-ahead-line\n";
+    window.type_in(typed);
+    // Linux hands typed bytes to the other side a moment later.
+    until("the typed line waits", PATIENCE, || {
+        window.waiting_input() == typed.len() as i32
+    });
+
+    let mut cmd = owner.sandyard();
+    cmd.args([
+        "test",
+        "--yard",
+        "one",
+        "--",
+        "/bin/sh",
+        "-c",
+        "seen=$(cat); sleep 0.3; printf 'tty-stdin=%s\\n' \"$seen\"",
+    ]);
+    let mut running = window.start(&mut cmd);
+    let deadline = Instant::now() + PATIENCE;
+    let status = loop {
+        window.look(50);
+        if let Some(status) = running.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for tty test: {}",
+            window.shown()
+        );
+    };
+    while window.look(50) {}
+    assert_eq!(status.code(), Some(EXIT_EXITED_ZERO), "{}", window.shown());
+    assert!(
+        window.shown().contains("| tty-stdin=\r\n") || window.shown().contains("| tty-stdin=\n"),
+        "expected empty stdin inside test:\n{}",
+        window.shown()
+    );
+    assert!(
+        !window.shown().contains("| tty-stdin=typed"),
+        "test command read typed-ahead input:\n{}",
+        window.shown()
+    );
+    assert_eq!(
+        window.waiting_input(),
+        typed.len() as i32,
+        "typed-ahead input must remain unread in the terminal"
+    );
+    assert_eq!(window.modes(), before_modes);
+    assert_eq!(winsize(tty.as_raw_fd()), (37, 111));
+
+    window.forget_input();
+    let mut sleeping = owner.sandyard();
+    sleeping.args([
+        "test",
+        "--yard",
+        "one",
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo ready-for-ctrl-c; sleep 30",
+    ]);
+    let mut running = window.start(&mut sleeping);
+    window.read_to("| ready-for-ctrl-c");
+    window.type_in("\x03");
+    let deadline = Instant::now() + STOP_PROMISE;
+    let status = loop {
+        window.look(50);
+        if let Some(status) = running.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Ctrl+C did not stop test within {STOP_PROMISE:?}: {}",
+            window.shown()
+        );
+    };
+    while window.look(50) {}
+    assert_eq!(status.code(), Some(EXIT_STOPPED), "{}", window.shown());
+    assert_eq!(window.modes(), before_modes);
+    assert_eq!(winsize(tty.as_raw_fd()), (37, 111));
 
     assert!(names(&owner.paths().tests_dir()).is_empty());
     owner.nothing_is_left();

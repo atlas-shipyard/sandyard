@@ -5,12 +5,14 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
 
 use crate::escape::escape_untrusted;
+use crate::presets::{AgentProgram, agent_program, get_preset};
 use crate::terminal::{LateEnd, asked_to_end, end_if_asked};
+use crate::tools::owner_with_tools;
 use crate::types::*;
 use crate::{doorway, folders, nono, wall};
 
@@ -329,23 +331,51 @@ pub(crate) fn with_probe_dir<T>(
     runtime: &Path,
     probe: impl FnOnce(&Path) -> SandyardResult<T>,
 ) -> SandyardResult<T> {
-    let missing = |dir: &&Path| matches!(dir.try_exists(), Ok(false));
-    let made: Vec<_> = runtime.ancestors().take_while(missing).collect();
-    let result = in_probe_dir(runtime, probe);
-    // The runtime folder of a session is always there. Without one, everything down to Sandyard's
-    // folder is new, and no yard can start, so nothing else would take it away again. In a session
-    // Sandyard's folder stays: another start may be about to use it.
-    if made.len() > 1 {
-        for dir in made {
-            // Only an empty folder goes. One that is not there does not keep the one above it.
-            let _ = fs::remove_dir(dir);
+    let _new = NewFolders::above(runtime);
+    in_probe_dir(runtime, "", probe)
+}
+
+/// The same for the probe of Git, which runs beside the others and so has a folder of its own.
+pub(crate) fn with_git_probe_dir<T>(
+    runtime: &Path,
+    probe: impl FnOnce(&Path) -> SandyardResult<T>,
+) -> SandyardResult<T> {
+    let _new = NewFolders::above(runtime);
+    in_probe_dir(runtime, OF_GIT, probe)
+}
+
+/// The end of the name of that folder.
+const OF_GIT: &str = "-git";
+
+/// The folders down to Sandyard's runtime folder that are not there yet, the lowest first. Dropping
+/// this takes them away again if there is no session.
+struct NewFolders(Vec<PathBuf>);
+
+impl NewFolders {
+    fn above(runtime: &Path) -> Self {
+        let missing = |dir: &&Path| matches!(dir.try_exists(), Ok(false));
+        let made = runtime.ancestors().take_while(missing);
+        Self(made.map(Path::to_owned).collect())
+    }
+}
+
+impl Drop for NewFolders {
+    fn drop(&mut self) {
+        // The runtime folder of a session is always there. Without one, everything down to
+        // Sandyard's folder is new, and no yard can start, so nothing else would take it away again.
+        // In a session Sandyard's folder stays: another start may be about to use it.
+        if self.0.len() > 1 {
+            for dir in &self.0 {
+                // Only an empty folder goes. One that is not there does not keep the one above it.
+                let _ = fs::remove_dir(dir);
+            }
         }
     }
-    result
 }
 
 fn in_probe_dir<T>(
     runtime: &Path,
+    of: &str,
     probe: impl FnOnce(&Path) -> SandyardResult<T>,
 ) -> SandyardResult<T> {
     folders::ensure_private_dir(runtime)?;
@@ -353,22 +383,28 @@ fn in_probe_dir<T>(
         missing(format!("Cannot use the folder {runtime:?}: {e}."))
             .with_hint("Check that it belongs to you and that its disk has space left.")
     };
-    let base = runtime.join(format!("probe-{}", std::process::id()));
+    let own = std::process::id();
+    let base = runtime.join(format!("probe-{own}{of}"));
     if base.try_exists().map_err(problem)? {
         folders::remove_dir_no_follow(&base)?;
     }
     for entry in fs::read_dir(runtime).map_err(problem)? {
         let entry = entry.map_err(problem)?;
         let name = entry.file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("probe-"))
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
+        let Some((pid, of)) = name.to_str().and_then(|name| {
+            let name = name.strip_prefix("probe-")?;
+            let (pid, of) = match name.strip_suffix(OF_GIT) {
+                Some(pid) => (pid, OF_GIT),
+                None => (name, ""),
+            };
+            Some((pid.parse::<u32>().ok()?, of))
+        }) else {
             continue;
         };
+        // The other folder of this check can come and go at any moment.
         if pid != 0
-            && name == format!("probe-{pid}").as_str()
+            && pid != own
+            && name == format!("probe-{pid}{of}").as_str()
             && entry.file_type().map_err(problem)?.is_dir()
             && !Path::new("/proc")
                 .join(pid.to_string())
@@ -518,6 +554,14 @@ fn probe_yard(base: &Path, binary: CheckedFile) -> SandyardResult<()> {
     })
 }
 
+/// Lets a debug test say that this probe has failed, whatever it has found.
+fn unless_planted(probe: ProbeReport) -> ProbeReport {
+    match planted(probe.kind, "fails") {
+        true => report(probe.kind, Err(missing("Planted by a test."))),
+        false => probe,
+    }
+}
+
 /// What `check` says about nono. `setup` is the advice for a nono that is missing or wrong, on
 /// Ubuntu where `sandyard setup` installs it. A right one that fails in a yard keeps the advice of
 /// `probe`, and `checked` replaces it when the setup is not complete.
@@ -584,20 +628,28 @@ fn run_all_probes_on(
     };
     // Every probe puts away what it has started, also when somebody presses Ctrl-C.
     let _late = LateEnd::hold();
+    // Two probes make folders at the same time. So the folder above them is there before the first
+    // one looks, and goes after the last one. Each probe that needs it says itself what is wrong.
+    let _new = NewFolders::above(&paths.runtime_dir);
+    let _ = folders::ensure_private_dir(&paths.runtime_dir);
     std::thread::scope(|scope| {
-        // The service probes wait for systemd and the kernel most of their time, so they run beside
-        // the others. Each keeps its own time limit. All of them must end before the report. A
-        // refusal names them in the order of `ProbeKind::ALL_REQUIRED`, whichever failed first.
-        let services = scope.spawn(|| (crate::service::probe(rules), crate::budget::probe(rules)));
+        // The probes of the limits wait for systemd and the kernel most of their time, and the one
+        // of Git for Git, so they run beside the others. Each keeps its own time limit. All of them
+        // must end before the report. A refusal names them in the order of
+        // `ProbeKind::ALL_REQUIRED`, whichever failed first.
+        let services = scope.spawn(|| crate::service::probe_limits_of_both(rules));
+        let git = scope.spawn(|| crate::safe_git::probe(&paths.runtime_dir));
         let nono_binary = scope.spawn(nono::locate_and_verify_nono);
         let pixi = scope.spawn(check_pixi);
-        let wall_probe = wall::probe();
-        let doorway_probe = bubblewrap_report(wall::check_bubblewrap(), || {
+        let wall_probe = unless_planted(wall::probe());
+        let doorway_probe = unless_planted(bubblewrap_report(wall::check_bubblewrap(), || {
             checked(doorway::probe_at(&paths.runtime_dir))
-        });
-        let safe_git_probe = crate::safe_git::probe(&paths.runtime_dir);
-        let own_addresses = crate::address::probe(&rules.own_addresses);
-        let disk_reserve = crate::reserve::probe(&paths.yards_dir, rules.disk_reserve_bytes);
+        }));
+        let own_addresses = unless_planted(crate::address::probe(&rules.own_addresses));
+        let disk_reserve = unless_planted(crate::reserve::probe(
+            &paths.yards_dir,
+            rules.disk_reserve_bytes,
+        ));
         let nono_res = nono_report(
             nono_binary
                 .join()
@@ -615,18 +667,21 @@ fn run_all_probes_on(
         let pixi_res = pixi
             .join()
             .unwrap_or_else(|_| Err(missing("The pixi check stopped before finishing.")));
-        let (service_probe, shared_limit) = services.join().unwrap_or_else(|_| {
+        let [service_probe, shared_limit] = services.join().unwrap_or_else(|_| {
             let stopped = || Err(missing("The service check stopped before finishing."));
-            let kinds = [ProbeKind::Limits, ProbeKind::SharedLimit];
-            kinds.map(|kind| report(kind, stopped())).into()
+            [ProbeKind::Limits, ProbeKind::SharedLimit].map(|kind| report(kind, stopped()))
+        });
+        let safe_git_probe = git.join().unwrap_or_else(|_| {
+            let stopped = missing("The Git check stopped before finishing.");
+            report(ProbeKind::Git, Err(stopped))
         });
         let mut report = CheckReport {
             probes: vec![
-                system,
+                unless_planted(system),
                 wall_probe,
                 doorway_probe,
                 nono_res,
-                report(ProbeKind::Pixi, pixi_res),
+                unless_planted(report(ProbeKind::Pixi, pixi_res)),
                 service_probe,
                 safe_git_probe,
                 own_addresses,
@@ -814,18 +869,93 @@ pub(crate) fn log_folder(paths: &SandyardPaths) -> SandyardResult<()> {
     folders::ensure_private_dir(&paths.logs_dir).map(drop)
 }
 
-pub fn run_check_command(paths: &SandyardPaths) -> SandyardResult<CheckReport> {
+/// What `sandyard check --agent` says: the program that a new yard starts for this agent, or the
+/// refusal that `sandyard run` would give.
+#[derive(Debug)]
+pub(crate) struct AgentReport {
+    pub kind: PresetKind,
+    /// Whether the program was compared with the project of the current folder.
+    pub in_a_project: bool,
+    pub found: SandyardResult<AgentProgram>,
+}
+
+/// Asks what a start in the current folder asks, with the rules of a new yard. A yard whose own rules
+/// file has `tool_dirs` can find another program. Nothing is started.
+pub(crate) fn find_agent(paths: &SandyardPaths, kind: PresetKind) -> AgentReport {
+    let here = std::env::current_dir().ok();
+    let project = here.and_then(|here| crate::yards::identify_project(&here).ok());
+    let find = || {
+        let rules = crate::rules::load_rules_of_the_files(paths, None)?;
+        let (owner, tool_dirs) = owner_with_tools(paths, &rules, None, project.as_ref())?;
+        agent_program(&get_preset(kind)?, &tool_dirs, &owner)
+    };
+    AgentReport {
+        kind,
+        in_a_project: project.is_some(),
+        found: find(),
+    }
+}
+
+impl AgentReport {
+    /// The detail and the further lines: advice for a refusal, a note for another program.
+    pub(crate) fn explanation(&self) -> (String, Option<String>) {
+        // The advice can have a line to copy, so nothing here is cut short.
+        let shown = |text: &str| escape_control_chars(text, true);
+        match &self.found {
+            Ok(program) => {
+                let mut detail = format!(
+                    "a new yard starts {:?}; it was not started here",
+                    program.path
+                );
+                if !self.in_a_project {
+                    detail +=
+                        ", and not compared with a project, because the current folder is in none";
+                }
+                (detail, program.other.as_deref().map(shown))
+            }
+            Err(refusal) => (shown(&refusal.message), refusal.hint.as_deref().map(shown)),
+        }
+    }
+
+    fn lines(&self) -> String {
+        let (detail, more) = self.explanation();
+        let mut text = match self.found {
+            Ok(_) => format!("agent {}: passed ({detail})", self.kind),
+            Err(_) => format!("agent {}: failed\n{detail}", self.kind),
+        };
+        if let Some(more) = more {
+            text += "\n";
+            text += &more;
+        }
+        text.replace('\n', "\n  ")
+    }
+}
+
+/// The exit code of `sandyard check`: 0 only if every check passed, and the one of the agent too.
+pub(crate) fn status(report: &CheckReport, agent: Option<&AgentReport>) -> i32 {
+    match agent {
+        Some(agent) if agent.found.is_err() => REFUSAL_EXIT_CODE,
+        _ => crate::cli::check_status(report),
+    }
+}
+
+pub fn run_check_command(paths: &SandyardPaths, agent: Option<PresetKind>) -> SandyardResult<i32> {
     let (report, sockets) = collect_with_sockets(paths)?;
+    let agent = agent.map(|kind| find_agent(paths, kind));
     let mut out = io::stdout().lock();
     let written = report
         .probes
         .iter()
         .try_for_each(|probe| writeln!(out, "{}", line(probe)))
         .and_then(|()| writeln!(out, "{}", socket_files_lines(sockets)))
+        .and_then(|()| match &agent {
+            Some(agent) => writeln!(out, "{}", agent.lines()),
+            None => Ok(()),
+        })
         .and_then(|()| out.flush());
     crate::printed::output(written, "the check results")?;
     log_folder(paths)?;
-    Ok(report)
+    Ok(status(&report, agent.as_ref()))
 }
 
 #[cfg(test)]
@@ -838,18 +968,70 @@ mod tests {
         let dir = tempfile::tempdir_in("target/tmp").unwrap();
         let runtime = dir.path().join("sandyard");
         folders::ensure_private_dir(&runtime).unwrap();
-        let keep = ["probe-1", "probe-other", "probe-04194305"];
-        for name in keep.into_iter().chain(["probe-4194305"]) {
+        let keep = [
+            "probe-1",
+            "probe-other",
+            "probe-04194305",
+            "probe-1-git",
+            "probe-4194305-other",
+            "probe-04194305-git",
+        ];
+        let killed = ["probe-4194305", "probe-4194305-git"];
+        for name in keep.into_iter().chain(killed) {
             fs::create_dir_all(runtime.join(name).join("home")).unwrap();
         }
         // A killed check that had the number of this one.
         let own = format!("probe-{}", std::process::id());
-        fs::create_dir_all(runtime.join(own).join("home")).unwrap();
-        with_probe_dir(&runtime, |_| Ok(())).unwrap();
+        let of_git = format!("{own}-git");
+        for name in [&own, &of_git] {
+            fs::create_dir_all(runtime.join(name).join("home")).unwrap();
+        }
+        // The one of Git can be in use now, so only the probe of Git takes it away.
+        with_probe_dir(&runtime, |base| {
+            assert_eq!(base, runtime.join(&own));
+            assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!runtime.join(&own).exists());
+        assert!(runtime.join(&of_git).join("home").exists());
+        with_git_probe_dir(&runtime, |base| {
+            assert_eq!(base, runtime.join(&of_git));
+            assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+            Ok(())
+        })
+        .unwrap();
         for name in keep {
             assert!(runtime.join(name).join("home").exists());
         }
         assert_eq!(fs::read_dir(&runtime).unwrap().count(), keep.len());
+        dir.close().unwrap();
+    }
+
+    /// Without a session the folder above them is new for both, and neither may take it from the
+    /// other.
+    #[test]
+    fn two_probes_at_once_each_keep_a_folder_and_leave_none() {
+        fs::create_dir_all("target/tmp").unwrap();
+        let dir = tempfile::tempdir_in("target/tmp").unwrap();
+        let state = dir.path().join("state");
+        let runtime = state.join("run/sandyard");
+        for _ in 0..100 {
+            let _new = NewFolders::above(&runtime);
+            folders::ensure_private_dir(&runtime).unwrap();
+            let look = |base: &Path| {
+                fs::write(base.join("file"), "").map_err(problem)?;
+                std::thread::yield_now();
+                fs::remove_file(base.join("file")).map_err(problem)
+            };
+            std::thread::scope(|scope| {
+                let git = scope.spawn(|| with_git_probe_dir(&runtime, look));
+                with_probe_dir(&runtime, look).unwrap();
+                git.join().unwrap().unwrap();
+            });
+            assert_eq!(fs::read_dir(&runtime).unwrap().count(), 0);
+        }
+        assert!(!state.exists());
         dir.close().unwrap();
     }
 
@@ -920,7 +1102,7 @@ mod tests {
                 crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried),
                 crate::socket_wall::SocketWall::OwnOnly,
             ] {
-                let data = crate::json_commands::check_data(&checks, sockets);
+                let data = crate::json_commands::check_data(&checks, sockets, None);
                 assert_eq!(crate::cli::check_status(&checks) == 0, i == 0);
                 let rows = data["checks"].as_array().unwrap();
                 assert_eq!(rows.len(), checks.probes.len());
@@ -945,6 +1127,85 @@ mod tests {
                 assert_eq!(rendered_sf, socket_files_lines(sockets));
             }
         }
+    }
+
+    /// The text and the JSON say the same about the agent, and a yard that cannot start it makes
+    /// the whole check fail, also when every protection works.
+    #[test]
+    fn the_agent_counts_for_the_result_and_reads_alike_in_both_forms() {
+        let sockets =
+            crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried);
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/schema/check.json")).unwrap();
+        let agent = |found| AgentReport {
+            kind: PresetKind::Claude,
+            in_a_project: true,
+            found,
+        };
+        let found = |other: Option<&str>| {
+            Ok(AgentProgram {
+                path: "/usr/local/bin/claude".into(),
+                other: other.map(str::to_owned),
+            })
+        };
+        let refusal = Refusal::new(RefusalKind::SetupFailed, "It is not\u{1b} there.")
+            .with_hint("Write this line:\ntool_dirs = [\"/home/you/.local/bin\"]");
+        let starts = "a new yard starts \"/usr/local/bin/claude\"; it was not started here";
+        for (report, passed, lines) in [
+            (
+                agent(found(None)),
+                true,
+                format!("agent claude: passed ({starts})"),
+            ),
+            (
+                agent(found(Some("Another one\nis first."))),
+                true,
+                format!("agent claude: passed ({starts})\n  Another one\n  is first."),
+            ),
+            (
+                agent(Err(refusal)),
+                false,
+                "agent claude: failed\n  It is not\\x1b there.\n  Write this line:\n  \
+                 tool_dirs = [\"/home/you/.local/bin\"]"
+                    .to_owned(),
+            ),
+        ] {
+            assert_eq!(report.lines(), lines);
+            assert_eq!(status(&passing(), Some(&report)) == 0, passed);
+            let mut checks = passing();
+            checks.probes[0].status = ProbeStatus::Fail {
+                reason: "removed".into(),
+                hint: None,
+            };
+            assert_ne!(status(&checks, Some(&report)), 0);
+
+            let data = crate::json_commands::check_data(&passing(), sockets, Some(&report));
+            let whole = serde_json::json!({"schema_version": 1, "data": data, "error": null});
+            assert!(jsonschema::is_valid(&schema, &whole), "{whole}");
+            let row = &data["agent"];
+            assert_eq!(row["name"], "claude");
+            assert_eq!(row["passed"], passed);
+            assert_eq!(row["program"].is_string(), passed);
+            let (detail, more) = report.explanation();
+            assert_eq!(row["detail"], detail);
+            let text = if passed { "note" } else { "advice" };
+            assert_eq!(row[text], serde_json::json!(more));
+            assert!(row[if passed { "advice" } else { "note" }].is_null());
+        }
+        // Landed work can change what lies in a project, and a start there looks at that.
+        let outside = AgentReport {
+            in_a_project: false,
+            ..agent(found(None))
+        };
+        let more = "and not compared with a project, because the current folder is in none";
+        assert_eq!(
+            outside.lines(),
+            format!("agent claude: passed ({starts}, {more})")
+        );
+        // Without the option nothing is new: a program that reads the old answer still can.
+        assert_eq!(status(&passing(), None), 0);
+        let data = crate::json_commands::check_data(&passing(), sockets, None);
+        assert!(data.get("agent").is_none(), "{data}");
     }
 
     fn start(report: CheckReport, marker: &Path) -> SandyardResult<()> {

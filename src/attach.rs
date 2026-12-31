@@ -513,6 +513,7 @@ fn finish_attached(
     if let Some((reason, memory_cause)) = reason {
         end.reason = reason;
         end.memory_cause = memory_cause;
+        end.memory_unwritten = crate::log::unwritten_in(&paths.run_log_path(run_id));
     }
     // Nothing is taken away from a service that still runs.
     match service {

@@ -280,7 +280,11 @@ clean)
     [ -z "$who" ] || "${settings[@]}" user.name "$who" || fail
     [ -z "$where" ] || "${settings[@]}" user.email "$where" || fail
     for entry in .git/* .git/.[!.]* .git/..?*; do
-        [ "$PWD/$entry" = "$own" ] || rm -rf -- "$entry" || fail
+        [ "$PWD/$entry" = "$own" ] && continue
+        if [ ! -L "$entry" ] && [ -d "$entry" ]; then
+            find -P "$entry" -type d ! -perm -0700 -exec chmod u+rwx -- {} \; || fail
+        fi
+        rm -rf -- "$entry" || fail
     done
     mv -- "$own"/* .git/ && rmdir -- "$own" || fail
     ;;

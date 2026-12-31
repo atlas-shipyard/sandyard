@@ -536,6 +536,209 @@ fn nested_tool_folders_start_in_either_order_and_the_first_supplies_the_agent() 
     }
 }
 
+/// The usual first day. The installer of Claude Code puts a link into one folder and the program into
+/// another one, and a yard needs both.
+#[test]
+fn both_folders_of_the_installer_of_claude_code_come_in_with_one_yes() {
+    const PROBE: &str = r#"#!/usr/bin/python3 -I
+import errno, os
+for name, place in [('bin', BIN), ('versions', VERSIONS), ('home', os.path.expanduser('~'))]:
+    try: open(place + '/planted', 'x').close(); word = 'written'
+    except OSError as e: word = errno.errorcode[e.errno]
+    print('agent:', name, word)
+print('agent: started as', __file__)
+"#;
+    let Some(owner) = Owner::new() else { return };
+    if ["/usr/local/bin/claude", "/usr/bin/claude"]
+        .map(Path::new)
+        .iter()
+        .any(|p| p.exists())
+    {
+        return skipped("this computer has a Claude Code for every yard");
+    }
+    let bin = owner.base.join(".local/bin");
+    let versions = owner.base.join(".local/share/claude/versions");
+    let probe = PROBE
+        .replace("BIN", &format!("{bin:?}"))
+        .replace("VERSIONS", &format!("{versions:?}"));
+    let program = owner.program(".local/share/claude/versions/2.1.0", &probe);
+    fs::create_dir_all(&bin).unwrap();
+    symlink(&program, bin.join("claude")).unwrap();
+    // The shell of the owner starts it, and so finds it.
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let start = || {
+        let mut command = owner.run(&["claude"]);
+        command.env("PATH", &path);
+        command
+    };
+
+    let (code, _, err) = end(&mut start());
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert!(err.contains("refused: setup-failed"), "{err}");
+    let line = err.trim_end().lines().last().unwrap();
+    let both = format!(
+        "sandyard tools add -- {} {}",
+        bin.display(),
+        versions.display()
+    );
+    assert_eq!(line, both, "{err}");
+    owner.nothing_is_left();
+
+    // The owner pastes that line into the shell.
+    let sandyard = owner.sandyard();
+    let mut shell = Command::new("/bin/sh");
+    let given = sandyard
+        .get_envs()
+        .filter_map(|(name, value)| Some((name, value?)));
+    shell.env_clear().envs(given).args(["-c", line]);
+    shell.env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", owner.base.join("bin").display()),
+    );
+    let mut window = Window::new(50, 400);
+    let mut asks = window.start(&mut shell);
+    let question = window.read_to("Type \"yes\" to confirm: ");
+    println!("{question}");
+    for folder in [&bin, &versions] {
+        assert!(
+            question.contains(&format!("  {folder:?}\r\n")),
+            "{question}"
+        );
+    }
+    window.type_in("yes\r");
+    assert_eq!(asks.end().code(), Some(0), "{}", window.shown());
+    let rules = fs::read_to_string(owner.paths().config_file).unwrap();
+    let rules = sandyard::rules::parse_rules_toml(&rules).unwrap();
+    assert_eq!(rules.tool_dirs, [bin.clone(), versions.clone()]);
+
+    // The same start again. In the yard nobody can write to the folders, and outside the owner can.
+    let mut window = Window::new(50, 400);
+    let mut launcher = window.start(&mut start());
+    let message = window.read_to("agent: started as ");
+    for line in ["bin EROFS", "versions EROFS", "home written"] {
+        assert!(
+            message.contains(&format!("agent: {line}\r\n")),
+            "{line}: {message}"
+        );
+    }
+    window.read_to(&format!("{}\r\n", bin.join("claude").display()));
+    assert_eq!(launcher.end().code(), Some(0));
+    assert!(owner.home("claude-1").join("planted").exists());
+    for folder in [&bin, &versions] {
+        assert!(!folder.join("planted").exists());
+        File::create_new(folder.join("planted")).unwrap();
+    }
+    owner.nothing_is_left();
+}
+
+/// An agent can commit a program into such a folder, and once that is landed the next yard would start
+/// it. The preview asks only the launcher, and a test only the supervisor.
+#[test]
+fn a_tool_folder_in_the_project_is_refused_for_every_kind_of_start() {
+    let Some(owner) = Owner::new() else { return };
+    let project = owner.base.join("project");
+    let commit =
+        "echo two > file; git -c user.name=A -c user.email=a@example.invalid commit -qam two";
+    let (code, _, err) = end(&mut owner.script(commit));
+    assert_eq!(code, Some(0), "{err}");
+    let (linked, clone) = (owner.base.join("linked"), owner.base.join("clone"));
+    git(
+        &project,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git(&project, &["clone", "-q", ".", clone.to_str().unwrap()]);
+
+    let start = |words: &[&str]| {
+        let mut command = owner.sandyard();
+        command.args(words).args(["--time-limit", "120s"]);
+        // A test takes the other limits from the settings.
+        if words != ["test"] {
+            command.args(["--memory", "512M", "--max-processes", "128"]);
+        }
+        command.args(["--yard", "yard-1", "--", "/bin/true"]);
+        end(command.stdin(Stdio::null()))
+    };
+    let starts = [&["run", "--dry-run"][..], &["run"], &["task"], &["test"]];
+    for (folder, place) in [
+        (project.join("tools"), &project),
+        (project.join(".git/tools"), &project),
+        (project.clone(), &project),
+        (linked.join("tools"), &linked),
+    ] {
+        fs::create_dir_all(&folder).unwrap();
+        owner.rules(&format!("tool_dirs = [{folder:?}]\n"));
+        for words in starts {
+            let (code, out, err) = start(words);
+            let what = format!("{words:?} {folder:?}: {out}{err}");
+            assert!(![None, Some(0)].contains(&code), "{what}");
+            assert!(err.contains("refused: unsafe-folder"), "{what}");
+            // A task says only where to look, and the preview keeps the names of folders to itself.
+            if words == ["task"] {
+                let look = "To see why, use `sandyard run` with the same arguments";
+                assert!(err.contains(look) && !err.contains("tool folder"), "{what}");
+                continue;
+            }
+            let why = "after `sandyard land` the next yard would start it.";
+            assert!(err.contains(why), "{what}");
+            let named = format!(
+                "The tool folder {folder:?} is or lies in {place:?}, which belongs to this project."
+            );
+            let is_preview = words.contains(&"--dry-run");
+            assert_eq!(err.contains(&named), !is_preview, "{what}");
+            assert!(err.contains("nstall the program"), "{what}");
+            owner.nothing_is_left();
+        }
+    }
+    // The control: a folder that Git has cloned is no worse than another one outside the project.
+    owner.rules(&format!("tool_dirs = [{clone:?}]\n"));
+    for words in starts {
+        let (code, out, err) = start(words);
+        // A task without a new commit ends with 10.
+        let expected = if words == ["task"] { 10 } else { 0 };
+        assert_eq!(code, Some(expected), "{words:?}: {out}{err}");
+    }
+    // The home can be the worktree of the owner's settings. All the usual tool folders lie in it.
+    let settings = owner.base.join("settings");
+    git(&owner.base, &["init", "-q", "--template=", "-b", "main"]);
+    let identity = [
+        "-c",
+        "user.name=Owner",
+        "-c",
+        "user.email=owner@example.invalid",
+    ];
+    git(
+        &owner.base,
+        &[
+            &identity[..],
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+        ]
+        .concat(),
+    );
+    git(
+        &owner.base,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent",
+            settings.to_str().unwrap(),
+        ],
+    );
+    let mut preview = owner.sandyard();
+    preview
+        .args(["run", "--dry-run", "--", "/bin/true"])
+        .current_dir(&settings);
+    let (code, _, err) = end(&mut preview);
+    assert_eq!(code, Some(0), "{err}");
+}
+
 /// Another program of that name in the `PATH` of the owner, which the yard does not show.
 #[test]
 #[ignore = "needs the planted claude that ci.yml gives to the system"]
@@ -558,7 +761,11 @@ fn a_new_yard_says_that_the_shell_would_start_another_claude() {
             "The first claude in your PATH is not the one in the yard, because {other:?} needs"
         );
         assert_eq!(message.contains(&note), is_new, "{message}");
-        assert_eq!(message.contains("\r\ntool_dirs = ["), is_new, "{message}");
+        let command = format!(
+            "\r\nsandyard tools add -- {}\r\n",
+            other.parent().unwrap().display()
+        );
+        assert_eq!(message.contains(&command), is_new, "{message}");
         assert_eq!(launcher.end().code(), Some(0));
     }
     owner.nothing_is_left();
@@ -1290,8 +1497,9 @@ fn probe_services(launcher: u32) -> String {
 /// No service, folder, process or yard of a start that got no further than its probes.
 fn nothing_of_the_probes(owner: &Owner, launcher: u32, processes: &[(u32, String)]) {
     assert_eq!(probe_services(launcher), "");
-    let folder = format!("probe-{launcher}");
-    assert!(!owner.paths().runtime_dir.join(folder).exists());
+    for folder in [format!("probe-{launcher}"), format!("probe-{launcher}-git")] {
+        assert!(!owner.paths().runtime_dir.join(folder).exists());
+    }
     for (pid, began) in processes {
         let now = process(*pid);
         assert!(now.is_none_or(|(_, other)| other != *began), "{pid}");
@@ -1322,7 +1530,7 @@ fn refused_by_probes(owner: &Owner, plan: &str) -> (Duration, String) {
 fn a_failed_probe_refuses_the_start_while_the_others_run() {
     let Some(owner) = Owner::new() else { return };
     let planted = "failed\n  Planted by a test.\n";
-    for probe in [ProbeKind::Nono, ProbeKind::Limits, ProbeKind::SharedLimit] {
+    for probe in ProbeKind::ALL_REQUIRED {
         let (_, err) = refused_by_probes(&owner, &format!("probe {probe} fails"));
         let said = format!("{REFUSED}{MISSING}{probe}. {probe}: {planted}");
         assert!(err.starts_with(&said), "{err}");
@@ -1334,6 +1542,26 @@ fn a_failed_probe_refuses_the_start_while_the_others_run() {
         let plan = format!("probe {nono} {first}\nprobe {limits} {second}");
         let (_, err) = refused_by_probes(&owner, &plan);
         assert!(err.starts_with(&both), "{err}");
+    }
+    // The same for every two that run beside each other or share a service. `first` stands first in
+    // the list, and the plan names it last.
+    let [bubblewrap, git] = [ProbeKind::Bubblewrap, ProbeKind::Git];
+    let [pixi, shared] = [ProbeKind::Pixi, ProbeKind::SharedLimit];
+    for (first, second, how) in [
+        (limits, shared, ["fails", "fails"]),
+        (limits, shared, ["hangs", "fails"]),
+        (limits, shared, ["fails", "hangs"]),
+        (limits, shared, ["hangs", "hangs"]),
+        (limits, git, ["hangs", "fails"]),
+        (git, shared, ["hangs", "fails"]),
+        (nono, git, ["hangs", "fails"]),
+        (bubblewrap, git, ["fails", "hangs"]),
+        (pixi, git, ["fails", "fails"]),
+    ] {
+        let plan = format!("probe {second} {}\nprobe {first} {}", how[1], how[0]);
+        let (_, err) = refused_by_probes(&owner, &plan);
+        let both = format!("{REFUSED}{MISSING}{first}, {second}. {first}: failed\n");
+        assert!(err.starts_with(&both), "{plan}: {err}");
     }
     // Without a plan, the same yard starts.
     fs::remove_file(owner.base.join("fail")).unwrap();
@@ -1355,20 +1583,117 @@ fn a_probe_that_hangs_ends_at_its_own_time_limit() {
             3,
             "No probe process in the main subgroup.",
         ),
+        (
+            ProbeKind::Bubblewrap,
+            10,
+            "A yard did not end in time. It was stopped.",
+        ),
+        // The one for a stand-in. The real one is five minutes.
+        (
+            ProbeKind::Git,
+            4,
+            "`git wait` was stopped, because it passed the time limit of 4 seconds.",
+        ),
     ] {
         let (took, err) = refused_by_probes(&owner, &format!("probe {probe} hangs"));
         let said = format!("{REFUSED}{MISSING}{probe}. {probe}: failed\n  {said}\n");
         // Both waits ran out, and neither may name a cause that only another failure has.
-        let advice = "  Try again when the computer is less busy.";
+        let advice = match probe {
+            ProbeKind::Git => "  Try again when the computer and its disk are less busy.",
+            _ => "  Try again when the computer is less busy.",
+        };
         assert!(err.starts_with(&format!("{said}{advice}")), "{err}");
         assert!(took >= Duration::from_secs(limit), "{took:?}");
     }
 }
 
+/// Each look is made, and not only its answer reported: here both expect another limit than the test
+/// service and its slice really have.
+#[test]
+fn a_start_compares_the_limits_of_both_probes() {
+    let Some(owner) = Owner::new() else { return };
+    for (probe, said) in [
+        (ProbeKind::Limits, " pids.max expected "),
+        (ProbeKind::SharedLimit, "  Shared memory.max must be "),
+    ] {
+        let (_, err) = refused_by_probes(&owner, &format!("probe {probe} differs"));
+        let failed = format!("{REFUSED}{MISSING}{probe}. {probe}: failed\n");
+        assert!(err.starts_with(&failed) && err.contains(said), "{err}");
+    }
+}
+
+/// A process that still sleeps for 60 seconds, as the stand-ins of these tests do.
+fn sleeps((pid, _): &(u32, String)) -> bool {
+    let line = fs::read(format!("/proc/{pid}/cmdline"));
+    line.is_ok_and(|line| line == b"sleep\x0060\0")
+}
+
+/// loginctl can take five seconds, and its answer decides nothing. Neither a refusal nor the end of
+/// the launcher waits for it. The signal goes only to the launcher, as from a service manager.
+#[test]
+fn a_question_about_the_logout_that_hangs_holds_nothing_up() {
+    let Some(owner) = Owner::new() else { return };
+    owner.program("loginctl", "#!/bin/sh\nexec sleep 60\n");
+    let (took, err) = refused_by_probes(&owner, "own loginctl\nprobe git fails");
+    let git = ProbeKind::Git;
+    assert!(
+        err.starts_with(&format!("{REFUSED}{MISSING}{git}. ")),
+        "{err}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    // During the probes, and when only the question is still open.
+    for (plan, later) in [
+        ("own loginctl\nprobe limits hangs", 0),
+        ("own loginctl", 1500),
+    ] {
+        fs::write(owner.base.join("fail"), plan).unwrap();
+        let mut command = owner.script(MARK);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let launcher = child.id();
+        let mut processes = Vec::new();
+        failpoints::until("the question is open", Duration::from_secs(20), || {
+            processes = below(launcher);
+            processes.iter().any(sleeps)
+        });
+        std::thread::sleep(Duration::from_millis(later));
+        // The control: the launcher still waits, and the question is not over.
+        assert!(child.try_wait().unwrap().is_none());
+        processes = below(launcher);
+        assert!(processes.iter().any(sleeps), "{plan:?}");
+        let begin = Instant::now();
+        // SAFETY: nobody has waited for the launcher yet, so the number is still its own.
+        assert_eq!(
+            unsafe { libc::kill(launcher as i32, libc::SIGTERM) },
+            0,
+            "{plan:?}"
+        );
+        let ended = wait(child);
+        let took = begin.elapsed();
+        assert_eq!(ended.status.signal(), Some(libc::SIGTERM), "{ended:?}");
+        assert!(took < Duration::from_secs(2), "{plan:?}: {took:?}");
+        nothing_of_the_probes(&owner, launcher, &processes);
+    }
+
+    // Without a refusal, the owner is warned and the yard starts.
+    fs::write(owner.base.join("fail"), "own loginctl").unwrap();
+    owner.program("loginctl", "#!/bin/sh\necho Linger=no\n");
+    let (code, _, err) = end(&mut owner.script("true"));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("loginctl enable-linger"), "{err}");
+}
+
 #[test]
 fn ctrl_c_during_the_probes_leaves_nothing_behind() {
     let Some(owner) = Owner::new() else { return };
-    for probe in [ProbeKind::Nono, ProbeKind::Limits, ProbeKind::SharedLimit] {
+    for probe in [
+        ProbeKind::Nono,
+        ProbeKind::Limits,
+        ProbeKind::SharedLimit,
+        ProbeKind::Bubblewrap,
+        ProbeKind::Git,
+    ] {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             fs::write(owner.base.join("fail"), format!("probe {probe} hangs")).unwrap();
             let mut command = owner.script(MARK);
@@ -1379,7 +1704,12 @@ fn ctrl_c_during_the_probes_leaves_nothing_behind() {
             // The hanging one is in its middle: the stopped yard, or a service that stays.
             let mut seen = (String::new(), Instant::now());
             failpoints::until("the probe hangs", Duration::from_secs(20), || {
-                if probe == ProbeKind::Nono {
+                if probe == ProbeKind::Git {
+                    // The last program of the stand-in, below `timeout`, Git and a shell.
+                    processes = below(launcher);
+                    return processes.iter().any(sleeps);
+                }
+                if matches!(probe, ProbeKind::Nono | ProbeKind::Bubblewrap) {
                     processes = below(launcher);
                     let stopped =
                         |(pid, _): &(u32, String)| process(*pid).is_some_and(|p| p.0 == "T");
@@ -1406,6 +1736,35 @@ fn ctrl_c_during_the_probes_leaves_nothing_behind() {
             nothing_of_the_probes(&owner, launcher, &processes);
         }
     }
+}
+
+/// The two probes of limits look at one service, also when neither gets an answer. A second one
+/// would make every start longer.
+#[test]
+fn the_probes_of_the_limits_start_one_service() {
+    let Some(owner) = Owner::new() else { return };
+    let [limits, shared] = [ProbeKind::Limits, ProbeKind::SharedLimit];
+    let plan = format!("probe {limits} hangs\nprobe {shared} hangs");
+    fs::write(owner.base.join("fail"), plan).unwrap();
+    let mut command = owner.script(MARK);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let launcher = child.id();
+    let mut seen = BTreeSet::new();
+    while child.try_wait().unwrap().is_none() {
+        for line in probe_services(launcher).lines() {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            // A start makes the other kind for a moment to keep the slice.
+            if !name.contains(":hold-") {
+                seen.insert(name.to_owned());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (code, _, err) = words(wait(child));
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    nothing_of_the_probes(&owner, launcher, &[]);
 }
 
 /// The size of the kernel's table of open files, from the `status` of a process.

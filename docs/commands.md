@@ -33,6 +33,7 @@ This page lists every command of `sandyard` and what each one does. [When Sandya
 | `push` | Let the agent push its own branches to GitHub, or not |
 | `key` | Keep keys outside every yard, each bound to one service |
 | `model` | Name your own model servers, each pinned by its numeric address and TLS certificate |
+| `tools` | Choose the folders with programs that every yard can read |
 | `delete` | Delete a yard, with its copies, checkpoints and sign-ins. The logs stay |
 | `setup` | Ubuntu only: install the small rule and the helper that build the walls. Uses `sudo` and asks for your password. Refused on WSL 2; `--remove` still works there |
 | `help` | Print this message or the help of the given subcommand(s) |
@@ -239,11 +240,11 @@ Then review and land as always, here with `sandyard diff --yard hello` and `sand
 
 ### What a test can reach
 
-The test is always closed: no server, sign-in, stored key, push route, model server, published port, extra variable, or extra read-only folder is open, and nothing can open one or join in while it runs. It runs in a temporary folder of its own with a fresh home, the agent's `~/env` mounted read-only, your `tool_dirs` read-only, and throwaway copies of up to five package folders (`~/.cargo/registry`, `~/go/pkg/mod`, `~/.cache/uv`, `~/.local/share/pnpm`, `~/.m2/repository`, never `~/.cargo` or `~/.m2` as a whole and never through a link). A project that builds with Maven through a mirror in `settings.xml` cannot build in a test, because `settings.xml` does not come along. A sign-in that somebody writes into the address of a package server can stand in the package folders, so keep it in the place that the tool has for it. While the test runs, the agent's yard stays locked and untouched; its copy, home, review, last run, and comparison with other yards stay as they were, and the duplicate is deleted when the test ends.
+The test is always closed: no server, sign-in, stored key, push route, model server, published port, extra variable, or extra read-only folder is open, and nothing can open one or join in while it runs. It runs in a temporary folder of its own with a fresh home, the agent's `~/env` mounted read-only, your `tool_dirs` read-only, and throwaway copies of up to five package folders (`~/.cargo/registry`, `~/go/pkg/mod`, `~/.cache/uv`, `~/.local/share/pnpm`, `~/.m2/repository`, never `~/.cargo` or `~/.m2` as a whole and never through a link). A project that builds with Maven through a mirror in `settings.xml` cannot build in a test, because `settings.xml` does not come along. A sign-in that somebody writes into the address of a package server can stand in the package folders, so keep it in the place that the tool has for it. The test can also read a sign-in or other file that the agent itself copied or hard-linked into the project copy, a copied package folder or `~/env`. While the test runs, the agent's yard stays locked and untouched; its copy, home, review, last run, and comparison with other yards stay as they were, and the duplicate is deleted when the test ends.
 
 ### Output, exit codes and time
 
-A test has no terminal and no standard input. For a person, test standard output stays on standard output and test standard error stays on standard error, with control and invisible characters escaped. Lines that begin with `| ` come from the test; Sandyard's own lines have no bar (two lines once the test starts, any notices, and the final report). Sandyard ends an unfinished line after 4,096 bytes of escaped text, after 500 ms even in silence, or when the other stream writes. Each new piece starts with its own bar. Long lines wrapped by a narrow terminal continue without repeating `| `; Sandyard's report appears only after the test ends. When you read slowly, for example in `sandyard test --yard hello -- make test 2>&1 | less`, the yard is free as soon as the command has ended and its end is written down, so `sandyard diff` works in a second terminal while the pager still has output to show. While the command runs, up to about 4 MiB of its output wait for you. After that the command waits too, but not longer than its time limit. The report always includes the warning that this is no proof that the work is right, lists any changed files whose names look like tests, build files, or `.gitignore` files, counts uncommitted files included in the test (naming self-hiding folders such as `.venv`), notes if no commits or commits on other branches exist, and names any servers the test tried to reach (with the note that a test has no network access).
+A test has no terminal and no standard input, and does not read yours. For a person, test standard output stays on standard output and test standard error stays on standard error, with control and invisible characters escaped. Lines that begin with `| ` come from the test; Sandyard's own lines have no bar (two lines once the test starts, any notices, and the final report). Sandyard ends an unfinished line after 4,096 bytes of escaped text, after 500 ms even in silence, or when the other stream writes. Each new piece starts with its own bar. Long lines wrapped by a narrow terminal continue without repeating `| `; Sandyard's report appears only after the test ends. When you read slowly, for example in `sandyard test --yard hello -- make test 2>&1 | less`, the yard is free as soon as the command has ended and its end is written down, so `sandyard diff` works in a second terminal while the pager still has output to show. While the command runs, up to about 4 MiB of its output wait for you. After that the command waits too, but not longer than its time limit. The report always includes the warning that this is no proof that the work is right, lists any changed files whose names look like tests, build files, or `.gitignore` files, counts uncommitted files included in the test (naming self-hiding folders such as `.venv`), notes if no commits or commits on other branches exist, and names any servers the test tried to reach (with the note that a test has no network access).
 
 `end` is one of six fixed words, sharing the exit codes of `sandyard task`: `exited-zero` (`0`), `command-failed` (`11`), `not-started` (`12`), `stopped` (`13`), `limit` (`14`, with `limit` naming `time`, `memory`, `disk`, or `log`, and `memory_cause` for memory), or `not-known` (`15`). If the report itself cannot be written and flushed, `sandyard test` exits `16`. A command-line syntax error writes no JSON and exits `1`.
 
@@ -282,13 +283,17 @@ See the [inspection guide](schema/inspection.md) for the JSON result and refusal
 
 Check every protection that a yard needs on this computer. Apart from the required checks, it also reports whether socket files work in yards here (`Socket files work in yards here` or `They are blocked here`, with the reason—noting that OMP yards always keep the strict filter—and tool-setting help when blocked); blocked sockets never fail `check`. It also opens the folder of the logs as a run does, and refuses with `unsafe-folder` when no run could use it. When `HOME` or an `XDG_*` variable puts your home or one of [Sandyard's own folders](design.md#4-folders-and-rules) where a yard can write, it refuses at once, before any check. Sandyard does not support Linux inside Windows (WSL 2).
 
+With `--agent`, `check` also looks for the program of one agent, just as `sandyard run` does: in your `tool_dirs`, in `/usr/local/bin`, `/usr/bin` and `/bin`, and for Codex in the folder of its own installer. At the end it gives the path that a new yard starts, or the reason and the advice that `sandyard run` would give. If a yard cannot start the agent, `check` fails. It does not start the agent, and it does not look at its sign-in or version. In the folder of a project, a program or a tool folder in that project is refused, as `sandyard run` does. Anywhere else `check` cannot compare them with your project, and says so. A yard with `tool_dirs` in [its own `rules.toml`](settings.md#your-rules) can find another program, and `check` does not read that file.
+
 ```sh
 sandyard check
+sandyard check --agent claude
 ```
 
 | Option | What it does |
 | --- | --- |
 | `--json` | Give one [report](schema/check.json) with every check and its advice |
+| `--agent <NAME>` | Say too whether a new yard can start this agent, and from where (possible values: `claude`, `codex`, `grok`, `omp`) |
 
 ## sandyard prove
 
@@ -458,7 +463,13 @@ In JSON, `last_landing` says what the last `sandyard land` of this copy knew whe
 
 This is no review. `sandyard land` still takes only what `sandyard diff` has shown, and a review that you have made stays as it is.
 
-When the log of the run is not complete, for example because it was full or Sandyard was killed, the blocked connections are "at least" that many (`blocked_connections_more` in JSON). When the command got only [a part of its input](#sandyard-run), `result` says so (`input_cut` in JSON, left out otherwise). What is not known is `null` in JSON. When a run could not be recorded, for example because the disk was full, `result` says that the last run is not known, and `ls` shows `-` for its blocked connections, until the next run. `not_committed` has the same numbers as the lines `Left in the yard` of `sandyard diff`, without the names of folders. It does not count further worktrees or commits on other branches, which `diff` names. Refuses with `yard-busy` when the yard is in use at the first look.
+When the log of the run is not complete, for example because it was full or Sandyard was killed, the blocked connections are "at least" that many (`blocked_connections_more` in JSON). When the command got only [a part of its input](#sandyard-run), `result` says so (`input_cut` in JSON, left out otherwise). What is not known is `null` in JSON. When a run could not be recorded, for example because the disk was full, `result` says that the last run is not known, and `ls` shows `-` for its blocked connections, until the next run.
+
+The file counts in `not_committed` match the `Left in the yard` lines of `sandyard diff`. Folder names are left out. `not_committed` does not count further worktrees or commits on other branches, which `diff` names. When Sandyard cannot count the files, `not_committed` is `null`.
+
+Both `result` and `task` also set `unfinished` to `true` when Git still has commits to apply or has put changes aside for a merge. `diff` does not show these two states on their own.
+
+`result` refuses with `yard-busy` when the yard is in use at the first look.
 
 ```sh
 sandyard result
@@ -524,7 +535,7 @@ Without `--run`, `log --follow` prefers the active run when Sandyard can identif
 
 The last line says why the run ended. A stop (`stopped-by-owner` with `--json`) means only that something asked the run to end, and is not always your own `sandyard stop`. For example, another program can ask in the same way, and so does systemd when you log out everywhere and your services do not go on after that, or when the computer shuts down. Sandyard cannot tell these apart. When the part of Sandyard that watches the run was killed, it could not write this line. Then the command that finds the run ended writes it: the `run` or `attach` that was showing it, `sandyard stop --run NAME`, or the next start. The reason is an error in Sandyard, unless systemd knows a better one. An error in Sandyard together with an exit code (`supervisor-error, exit code 0`) means that the command had ended by itself, and that Sandyard failed after that, for example because the disk was full when it wrote the last lines.
 
-When a run ends because memory ran out (`memory-limit-exceeded` with `--json`), the end also records `memory_cause` (`for-other-yards`, `for-computer`, `before-memory-guard`, `own-limit`, `shared-limit`, `memory-guard`, `computer`, or `unknown`), and `sandyard run`, `sandyard attach`, `sandyard log` and `sandyard result` say which limit was reached or that it cannot be known.
+When a run ends because memory ran out (`memory-limit-exceeded` with `--json`), the end also records `memory_cause` (`for-other-yards`, `for-computer`, `before-memory-guard`, `own-limit`, `shared-limit`, `memory-guard`, `computer`, or `unknown`), and `sandyard run`, `sandyard attach`, `sandyard log` and `sandyard result` say which limit was reached or that it cannot be known. When Linux ended the yard at its own limit, and Sandyard saw shortly before that more than half of that limit was file data not yet written to the disk, the `end` line of the log can also have `memory_unwritten`: the number of these bytes at that look, not at the end itself. Then `run`, `attach` and `log` say so. Without it nobody knows whether it was so, and a log from before 0.8 never has it.
 
 ```sh
 sandyard log
@@ -547,6 +558,10 @@ commits or put them on your branch.
 
 * **With commits** gives the number of commits, uncommitted files, and
   the next command. Read the changes with `sandyard diff` before landing.
+  The number counts commits that your branch does not have now. Some can be
+  commits that your branch had before. This happens after an amend,
+  `git rebase` or `git reset`. A yard where the agent made no commit can then
+  be in this group.
 * **Uncommitted work only** means the changes still need a commit in the
   yard. Start the agent again or use the shell shown.
 * **Not checked** gives a reason and a command to try. Sandyard does not
@@ -825,7 +840,7 @@ sandyard key ls
 
 | Option | What it does |
 | --- | --- |
-| `NAME` | The name of the key |
+| `NAME` | The name of the key. With `add`, up to 63 letters, digits, `.`, `_` and `-`, with a letter or digit at both ends. A new name is refused if another key already gives its variable ([why](keys.md#what-a-binding-restricts)) |
 | `--project <FOLDER>` | With `add` (can be given again): a project that gets access. With `grant` or `revoke`: the project folder (without it, the current folder) |
 | `--host <HOST>` | With `add`: the server that the key is for |
 | `--port <PORT>` | With `add`: the port of that server (default `443`). Port `0` and port `80` are refused |
@@ -869,6 +884,27 @@ sandyard model rm local
 | `--project <FOLDER>` | With `off`: the folder of your project. Without it, the current folder |
 | `--yard <NAME>` | With `off`: the name of the yard. Needed when the project has several |
 | `--run <NAME>` | With `off`: the name of the run, as its first message says it |
+
+## sandyard tools
+
+Choose the folders with programs that every yard can read. These are the folders in `tool_dirs` in [`~/.config/sandyard/config.toml`](settings.md#your-rules). A yard needs them for an agent that is installed only for you, such as one in `~/.local/bin`. When `sandyard run` cannot start an agent for that reason, it prints this command with the right folders. For a folder in another Git project or with a version in its path, and for a yard with a list of its own, it prints a `tool_dirs` line instead. For a folder in the project itself it prints neither, because no yard would start there with it: install the program outside the project.
+
+```sh
+sandyard tools add -- ~/.local/bin ~/.local/share/claude/versions
+```
+
+| Argument | What it does |
+| --- | --- |
+| `FOLDER...` | With `add`: the folders with programs. Each one is shown read-only, with everything below it |
+
+`sandyard tools add` shows how much each folder holds, up to ten of its names, and which agents a yard starts from there. It warns when an agent starts from another place today, and when a folder lies in a Git project, because no yard of that project starts as long as the folder is listed. It also warns when only the program of an agent leads into a Git project, for example through a link, because work that you land there could replace it. Then it asks, and only `yes` adds the folders, all of them or none. The question needs a terminal for its input, its output and its error output, and what was typed before the question does not count.
+
+- **Every yard of every project** can read the folders from its next start, and `sandyard test` too. That is everything below them, and also what comes into them later. No yard can write there. A yard with a `tool_dirs` list in its own `rules.toml` keeps that one. Only a project in which one of the folders lies can start no yard and no test any more.
+- The command refuses a folder that no yard may show (`unsafe-folder`): one that is missing, lies behind a link, is or holds a mount, or can be changed by others, your home, a place where keys and sign-ins can lie, and Sandyard's own folders. It also refuses a name with letters that nobody can see. It looks again after your `yes`, and adds nothing if there is another folder in that place by then or if `tool_dirs` has changed.
+- New folders come last in the list. All other lines of the file stay as they are.
+- To take a folder out again, delete it from `tool_dirs` in `config.toml`. Yards that already run keep it until they stop.
+
+A start refuses a tool folder that is or lies in its own project, also in another worktree of it. An agent could commit a program there, and after `sandyard land` the next yard would start it. For the same reason `sandyard run` and `sandyard task` start no agent whose program lies in the project, or is reached through a link or by a script interpreter there. A tool folder that only holds the project is allowed. Sandyard does not know which files a program opens later, so do not list a program that loads parts of itself from your project.
 
 ## sandyard delete
 

@@ -42,6 +42,8 @@ jobs:
       - name: Are the tests needed?
         run: |
           set -euo pipefail
+          # The raw log must carry the commit and the system, before the first test.
+          /usr/bin/python3 -B tests/ci/parts.py identity
           # The same workflow runs in disposable guests of both Ubuntu releases.
           unset ID VERSION_ID
           . /etc/os-release
@@ -821,6 +823,9 @@ jobs:
           grep -F "1 passed" target/memory.log
           grep -F "SANDYARD_MEMORY_TRIAL=1" target/memory.log
           bash tests/ci/none.sh grep SKIPPED target/memory.log
+          cargo test --test memory -- --exact --show-output an_idle_yard_holds_no_copy_of_nono 2>&1 | tee target/idle.log
+          grep -F "1 passed" target/idle.log
+          bash tests/ci/none.sh grep SKIPPED target/idle.log
           test -s target/start-times.tsv
           test "$(wc -l < target/start-times.tsv)" = 21
           bash tests/ci/none.sh systemctl --user list-units --all --no-legend 'sandyard-*'
@@ -1333,6 +1338,17 @@ jobs:
       - name: What the kernel refused
         if: failure()
         run: sudo dmesg | grep -i apparmor | tail -40
+
+      # Linux writes an account of each memory end: which group met its limit, and how much of its memory was
+      # file data that was not written yet. Some tests end yards on purpose, so only the lines that matter stay,
+      # about ten for each end. It only prints. What is missing or cannot be read changes nothing.
+      - name: What the kernel said about memory
+        if: failure()
+        run: |
+          set +e
+          uname -r; cat /sys/kernel/mm/lru_gen/enabled; free -m
+          sudo dmesg | grep -E '(^|\] +)(anon|shmem|file|file_dirty|file_writeback) [0-9]|invoked oom-killer|memory: usage|oom-kill:|memory\.oom\.group|[Oo]ut of memory' | tail -n 800
+          exit 0
 
       # It only prints. What is missing or cannot be read changes nothing.
       - name: What was left

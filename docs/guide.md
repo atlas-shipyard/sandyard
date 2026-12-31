@@ -8,33 +8,11 @@ For the full list of commands and options, see [Commands](commands.md). For what
 
 ## 1. Install Sandyard, nono, and pixi
 
-Sandyard runs on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). `nono` is the sandbox inside each yard that enforces its file and network rules, and `pixi` lets an agent install command-line tools and libraries into a yard without root. First install the [system packages](install.md#what-you-need). In an empty folder, as your own user, run the command below. It downloads `install.sh` into the current folder (replacing any `install.sh` file already there) and installs Sandyard, `nono` `0.83.0`, and `pixi` `0.87.0`:
-
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh && sh install.sh
-```
-
-The installer checks each of its downloads with SHA-256. To check `install.sh` itself before it runs, see [Check the file first](install.md#check-the-file-first).
-
-Make sure `~/.local/bin` is on your `PATH` (or run `~/.local/bin/sandyard`), and on Ubuntu 24.04 or 26.04 run `sandyard setup` (it needs `sudo`) once and after every update so yards can start; Arch, Omarchy, and Debian 13 do not need it. See [After the installation](install.md#after-the-installation) for the `PATH` commands and setup details, and [Install, update and remove](install.md) for offline installs, updating, and removing Sandyard.
-
-### Build it yourself
-
-To build the archive yourself instead, you need Rust `1.100.1` (pinned in `rust-toolchain.toml`), a C compiler, and `python3`, along with `bubblewrap`, `git`, `curl`, `tar`, `gzip`, `sha256sum`, `flock`, `awk`, and `sync`, and on Ubuntu `apparmor` for `sandyard setup`. From a checkout on Ubuntu 24.04, build the archive:
-
-```sh
-sh packaging/archive.sh target/dist
-```
-
-On the target computer, install it. If you built the archive elsewhere, copy `packaging/install.sh`, the archive and its `.sha256` file first, keeping the same paths.
-
-```sh
-sh packaging/install.sh target/dist/sandyard-x86_64-linux.tar.gz
-```
+Sandyard runs on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). `nono` enforces the yard's file and network rules, and `pixi` installs user-space tools inside a yard without root. Follow the system block on [Install, update and remove](install.md#install-or-update) to install the packages, Sandyard, `nono` `0.83.0`, and `pixi` `0.87.0` (and on Ubuntu, run `sandyard setup` once and after every update). That page also covers [checking `install.sh` first](install.md#check-the-file-first), [adding `~/.local/bin` to `PATH`](install.md#after-the-installation), and [building the archive yourself](install.md#build-the-archive-yourself).
 
 ## 2. Check your machine
 
-If your terminal does not find `sandyard`, [add it to your `PATH`](install.md#after-the-installation). On Ubuntu, run `sandyard setup` now. Then verify that every protection works:
+If your terminal does not find `sandyard`, [add it to your `PATH`](install.md#after-the-installation). On Ubuntu, run `sandyard setup` now. Then check that the protections a yard needs are available:
 
 ```sh
 sandyard check
@@ -55,7 +33,7 @@ shared-limit: passed (Verified memory and swap limits and the CPU weight in the 
 disk-reserve: passed (... Verified the low-space refusal.)
 ```
 
-If any line says `failed`, fix what its hint names and run `sandyard check` again. `sandyard run` runs the same checks and refuses to start if any protection fails.
+If any line says `failed`, fix what its hint names and run `sandyard check` again. `sandyard run` runs the same checks and refuses to start if any protection fails. To test Sandyard's promises with real attempts on this computer, run `sandyard prove` ([Trying the promises](prove.md)).
 
 ## 3. Start your first yard
 
@@ -96,23 +74,11 @@ Servers on the list: api.anthropic.com, platform.claude.com. To add one: sandyar
 
 The full start message also prints what stayed outside the copy, the yard's limits, and what a yard does not protect against. The usual limit for one yard is 6 GiB when Linux sees at least 15 GiB of memory and otherwise 3 GiB, always within the [shared limit](settings.md#how-yards-share-the-memory). Run `sandyard run --dry-run -- true` to see both limits and the guaranteed part on your computer. The program `true` does nothing.
 
-If your agent binary is installed under your home folder (for example in `~/.local/bin`), Sandyard tells you the exact `tool_dirs = [...]` line to add at the top of [`~/.config/sandyard/config.toml`](settings.md#your-rules) so the yard mounts that folder read-only. The agent can read every file in it, so check the folders first. Until then `sandyard run --yard hello claude` refuses, so add the line (create the folder and the file if they are not there) and run it again. After Claude Code's own installer the line is `tool_dirs = ["/home/you/.local/bin", "/home/you/.local/share/claude/versions"]`, with your user name in place of `you`. Codex from its own installer needs no such line, see [What each agent gets](agents.md#codex-from-its-own-installer). If a version manager such as mise starts your agent, Sandyard tells you how to find the folder of the real program, and you add that folder to `tool_dirs` yourself.
+If your agent binary is installed under your home folder (for example in `~/.local/bin`), `sandyard run --yard hello claude` refuses and prints the command that lets yards read that folder. After Claude Code's own installer it is `sandyard tools add -- ~/.local/bin ~/.local/share/claude/versions`. The command shows what the folders hold and asks you. After your `yes`, every yard of every project can read every file in them, so check them first. Then run `sandyard run --yard hello claude` again. `sandyard check --agent claude` prints that command too, and afterwards says which program a new yard starts. A program in the project itself is refused, because landed work could replace it: install the agent outside the project. For a folder with a version in its name or in another Git project, Sandyard prints a `tool_dirs = [...]` line instead, because such a folder can go or change. You add it at the top of [`~/.config/sandyard/config.toml`](settings.md#your-rules) yourself. Codex from its own installer needs no such line, see [What each agent gets](agents.md#codex-from-its-own-installer). If a version manager such as mise starts your agent, Sandyard tells you how to find the folder of the real program, and you add that folder yourself with [`sandyard tools add`](commands.md#sandyard-tools).
 
 ### Optional tools
 
-A folder in `tool_dirs` has the same full path in the yard, but it is not on the yard's `PATH`. Only the agent's own program is found there by its name. Give every other program its full path, or put its folder on the `PATH` in the command itself, because `-e PATH=...` is refused. For example, to use a Rust toolchain from your home, put its folder into `tool_dirs` at the top of `config.toml`. A file has only one `tool_dirs` line, so if you have one already, for example for Claude Code, add the folder to its list: `tool_dirs = ["/home/you/.local/bin", "/home/you/.local/share/claude/versions", "/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"]`. Without another one, the line is:
-
-```toml
-tool_dirs = ["/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu"]
-```
-
-```sh
-sandyard run -- sh -c 'export PATH="/home/you/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"; cargo --version'
-```
-
-An agent needs the same `export PATH=...` in front of its commands, so write it into your prompt.
-
-For Node, Python, Rust or Go, the yard uses the programs on its `PATH`; see [Tools and libraries inside a yard](tools.md).
+A folder in `tool_dirs` is mounted read-only at the same path but is not on the yard's `PATH` (only the agent's own program is found there by name, and `-e PATH=...` is refused). Add the folder with [`sandyard tools add`](commands.md#sandyard-tools) and prepend its `bin` to `PATH` inside the command or prompt (for example a `rustup` toolchain, `nvm` Node, `uv`, or a home Go archive); see [Tools and libraries inside a yard](tools.md#node-python-rust-and-go).
 
 ## 4. Sign in or keep API keys outside the yard
 
@@ -139,12 +105,7 @@ sandyard run --rm --unattended -- sh -c 'sleep 5; echo done'
 
 If systemd is set to end your user services when you log out, Sandyard warns and prints the `loginctl enable-linger <uid>` command that changes that setting: before an unattended run starts, and for a detached run when you detach. That is the default on a Debian 13 server and on the other systems, so closing your last SSH connection stops every running yard while keeping its saved work. An unattended run also ends after 12 hours, as every run does, unless you give another time with `--time-limit` or `time_limit` in the [settings](settings.md).
 
-When you come back to several agents, try
-[`sandyard ls --waiting`](commands.md#sandyard-ls). Start with the oldest
-finished work in each group. Follow the command on its line to review
-commits or return to the yard to commit files. Check the shared file
-names before choosing which yard to land first. If the list could not
-check a yard, it says why and gives a next step.
+When you come back to several agents, try [`sandyard ls --waiting`](commands.md#sandyard-ls). Start with the oldest finished work in each group. Follow the command on its line to review commits or return to the yard to commit files. Check the shared file names before choosing which yard to land first. If the list could not check a yard, it says why and gives a next step.
 
 To inspect all yards on this computer, run `sandyard ls` (or `sandyard ls --json`). To inspect allowed and blocked connections for the last run of the yard (while it runs or after it ends):
 
@@ -165,6 +126,8 @@ In an ordinary yard, both `nono` and Sandyard's filter check server names. The c
 ```sh
 sandyard allow --yard hello registry.npmjs.org
 ```
+
+If `npm install` ends with `E407`, see [Common problems](problems.md#npm-install-ends-with-e407).
 
 To remove a server from the rules and from every running yard of this project right away (with `--global`, of every project), cutting open connections whether or not the yard was started with `--live`:
 
@@ -232,7 +195,7 @@ index 0000000..ce01362
 ==== End of the commits up to a8ecb306d943896f9882ad06ef430dd539ff81ed ====
 ```
 
-`sandyard diff` runs inside an offline yard and never executes Git hooks, filters, or code from the agent's copy. `Risks` comes first. It lists executable files, links that do not clearly end inside the project, and files with names that Sandyard knows from common tools: hooks, hook installers, agent settings, editor tasks, build scripts, Git settings and dependency folders. The list of names is not complete, and ordinary source code can run commands too, so read the whole change before you land it. Never run plain `git` directly in the yard's copy folder; always use `sandyard diff` and `sandyard land`. Pass `--json` for versioned machine-readable output (see [Using Sandyard with Orca](orca.md)).
+`sandyard diff` runs inside an offline yard and never executes Git hooks, filters, or code from the agent's copy. `Risks` comes first. It lists executable files, links that do not clearly end inside the project, and files with names that Sandyard knows from common tools: hooks, hook installers, agent settings, editor tasks, build scripts, Git settings and dependency folders. The list of names is not complete, and ordinary source code can run commands too, so read the whole change before you land it. Never run plain `git` directly in the yard's copy folder; always use `sandyard diff` and `sandyard land`. Pass `--json` for versioned machine-readable output: it leaves out the patch and caps long lists, yet still counts as the review for `sandyard land` (see [Using Sandyard with Orca](orca.md)).
 
 ### Run your tests first
 
@@ -302,21 +265,11 @@ Before the five minutes are up, stop the first yard and every process it started
 sandyard stop --yard one
 ```
 
-You can also target a specific run by the run name printed at startup (`sandyard stop --run NAME`). Sandyard prints:
-
-```text
-The run has ended.
-```
+You can also target a specific run by the run name printed at startup (`sandyard stop --run NAME`). Sandyard prints `The run has ended.`
 
 ## 10. Remove a yard
 
-To check what would be deleted and whether any unlanded work would stop deletion, run a dry run first:
-
-```sh
-sandyard delete --yard one --dry-run
-```
-
-If you want to discard both trial yards, delete them. This keeps the Claude yard `hello`.
+Preview what would be deleted with `sandyard delete --yard one --dry-run`. To discard both trial yards (keeping `hello`):
 
 ```sh
 sandyard delete --yard one

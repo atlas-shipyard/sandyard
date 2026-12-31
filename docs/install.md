@@ -4,27 +4,62 @@ This page says how to install, update and remove Sandyard, `nono` and `pixi` for
 
 A yard is an isolated workspace on this computer with its own copy of a project. `nono` is the sandbox inside each yard that enforces its file and network rules. `pixi` lets an agent install command-line tools and libraries into a yard without root.
 
-## Install or update in one command
+## Install or update
 
-First install `bubblewrap`, `git`, `curl` and `ca-certificates` on Arch, Omarchy, Debian 13, Ubuntu 24.04 and Ubuntu 26.04. On Ubuntu also install `apparmor`, on Debian also `dbus-user-session`. See [What you need](#what-you-need) for the full list and package commands. If you just installed `dbus-user-session`, end all your sessions, wait about ten seconds and sign in again, or restart the computer.
+Pick your system and run the commands in an empty folder, as your own user (the `curl` command replaces any `install.sh` there). Ubuntu and Arch finish in one block; on Debian 13, sign out and in again between the two blocks if `dbus-user-session` was just installed. Each step runs only if the one before it succeeded. You can also [check the file first](#check-the-file-first).
 
-Run this command in an empty folder, as your own user. It replaces any `install.sh` there and installs or updates Sandyard, `nono` `0.83.0` and `pixi` `0.87.0`. You can also [check the file first](#check-the-file-first).
+<!-- os-tabs -->
+<!-- os-tab:ubuntu:Ubuntu -->
 
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh && sh install.sh
-```
-
-After a successful install, add Sandyard to this terminal's `PATH`. On Ubuntu run `sandyard setup` after every install or update. Then check the protections on any system. These lines are for bash or zsh. In fish, take [its line](#after-the-installation) for the `PATH`, and then run `sandyard setup` (on Ubuntu) and `sandyard check`.
+### Ubuntu (24.04 and 26.04)
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
-sandyard setup
-sandyard check
+sudo apt-get update &&
+sudo apt-get install -y bubblewrap git curl ca-certificates apparmor &&
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh \
+  -o install.sh &&
+sh install.sh &&
+export PATH="$HOME/.local/bin:$PATH" && sandyard setup && sandyard check
 ```
 
-See [After the installation](#after-the-installation) for new terminals and other shells.
+<!-- os-tab:debian:Debian 13 -->
 
-If you update from 0.6 or older and use a preset such as `claude`: Sandyard now looks for the agent in each of your `tool_dirs` and then its `bin` folder before the next one. It no longer looks in all your folders first. If two of them hold the agent, another one can start.
+### Debian 13
+
+```sh
+sudo apt-get update &&
+sudo apt-get install -y bubblewrap git curl ca-certificates dbus-user-session &&
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh \
+  -o install.sh &&
+sh install.sh
+```
+
+If you just installed `dbus-user-session`, end all your sessions, wait about ten seconds and sign in again (or restart). If you gave root a password in the installer and `sudo` does not work for your user, run both `apt-get` commands as `root` (`su -`) without `sudo`, and the rest as your own user. Then check (in bash or zsh):
+
+```sh
+export PATH="$HOME/.local/bin:$PATH" && sandyard check
+```
+
+<!-- os-tab:arch:Arch -->
+
+### Arch and Omarchy
+
+```sh
+sudo pacman -Syu --needed bubblewrap git curl ca-certificates &&
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh \
+  -o install.sh &&
+sh install.sh &&
+export PATH="$HOME/.local/bin:$PATH" && sandyard check
+```
+
+Arch and Omarchy do not need `sandyard setup`.
+
+<!-- /os-tabs -->
+
+All blocks use bash or zsh for `PATH`; see [After the installation](#after-the-installation) for fish and new terminals, and [What you need](#what-you-need) for package details. On Ubuntu, run `sandyard setup` again after every update. If you update from 0.6 or older and use a preset such as `claude`: Sandyard now looks for the agent in each of your `tool_dirs` and then its `bin` folder before the next one, so if two of them hold the agent, another one can start.
 
 ## Check the file first
 
@@ -36,21 +71,12 @@ curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard
 sha256sum -c install.sh.sha256 && sh install.sh
 ```
 
-To read `install.sh` before running it, leave out `&& sh install.sh` at the end, inspect `install.sh`, and then run:
-
-```sh
-sh install.sh
-```
-
-Comparing `install.sh` with `install.sh.sha256` (and Sandyard's archive with `ARCHIVE.sha256`) uses checksums served from the same release page as the files themselves, so it shows only that a download arrived whole, not that the release page is genuine.
+To read `install.sh` before running it, leave out `&& sh install.sh` at the end, inspect `install.sh`, and then run `sh install.sh`. Comparing `install.sh` with `install.sh.sha256` (and Sandyard's archive with `ARCHIVE.sha256`) uses checksums served from the same release page as the files themselves, so it shows only that a download arrived whole, not that the release page is genuine.
 
 ## What you need
 
 - Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC (`x86_64`), with an active `systemd --user` session (`systemctl --user status` shows it). The installer refuses any other architecture: on 32-bit x86 it prints `"Sandyard runs only on 64-bit PCs (x86_64)."`, on Arm64 (`aarch64`) it prints `"Unsupported system ... Arm64 Linux is not supported in this build."`, and on other processors it prints `"Unsupported system ..."` with the detected system and architecture. Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2).
-- The system packages `bubblewrap`, `git` (2.43 or newer), `curl` and `ca-certificates`, on Ubuntu also `apparmor`, on Debian also `dbus-user-session`, alongside the base tools `tar`, `gzip`, `sha256sum`, `flock`, `awk` and `sync`:
-  - On Arch or Omarchy: `sudo pacman -Syu --needed bubblewrap git curl ca-certificates`, which also updates the system, as Arch wants it
-  - On both Ubuntu releases: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates apparmor` (`apparmor` holds `/usr/sbin/apparmor_parser`, which `sandyard setup` runs)
-  - On Debian 13: `sudo apt-get update && sudo apt-get install -y bubblewrap git curl ca-certificates dbus-user-session`; if you gave root a password in the installer, `sudo` does not work for your user, so run both `apt-get` commands as root (`su -`) without it. No `apparmor` package is needed. `dbus-user-session` gives your user a message bus. Debian 13's Linux 6.12 kernel meets the Linux 6.8 and Landlock v4 minimum that Sandyard and `nono` `0.83.0` need. Its `bubblewrap` 0.12 and `git` packages are also new enough.
+- The system packages `bubblewrap`, `git` (2.43 or newer), `curl` and `ca-certificates`, on Ubuntu also `apparmor` (`/usr/sbin/apparmor_parser`, which `sandyard setup` runs), on Debian also `dbus-user-session` (gives your user a message bus; no `apparmor` package is needed; Debian 13's Linux 6.12 kernel, `bubblewrap` 0.12 and `git` meet the Linux 6.8 and Landlock v4 minimum), alongside the base tools `tar`, `gzip`, `sha256sum`, `flock`, `awk` and `sync`. See the [install blocks above](#install-or-update) for each system's package command (`pacman -Syu` also updates Arch, as Arch wants; on Debian without `sudo`, run both `apt-get` commands as `root` via `su -`).
 - No Rust toolchain is needed to install or run Sandyard.
 - To build the archive yourself, use Rust `1.100.1` (pinned in `rust-toolchain.toml`) with Cargo and the standard library licence files, a C compiler with the static C library, and Python 3.11 or newer. On Ubuntu 24.04 and 26.04, `sudo apt-get install build-essential python3` supplies the system build tools. The first build downloads the crates listed in `Cargo.lock` unless already cached.
 
@@ -79,25 +105,16 @@ rustc --version
 cargo --version
 ```
 
-Build the release archive on Ubuntu 24.04 with Rust `1.100.1` so it also works with the older C library on that system. From a checkout of this repository, run:
+Build the release archive on Ubuntu 24.04 with Rust `1.100.1` so it also works with the older C library on that system, then install Sandyard, `nono` `0.83.0` and `pixi` `0.87.0` from the checkout:
 
 ```sh
 sh packaging/archive.sh target/dist
-```
-
-For an archive built from a Git checkout, `sandyard --version` names the source, for example `sandyard 0.7.0 (source 0123456789ab)`. These are the first digits of a checksum over the files that the program is built from, which `packaging/program-files.txt` lists. The source of version 0.7.0 is the commit with the tag `v0.7.0`. In a clone, `sh packaging/archive.sh --source v0.7.0` prints its checksum. The archive script adds `, changed` when one of these files differs from the commit. A plain `cargo build` says `(source unknown)`, even in a checkout. A number ending in `-dev` belongs to an unreleased version. Up to 0.6.0 the digits, without the word `source`, are those of a commit.
-
-You can also build an archive from unpacked sources without `.git`. The program will say `(source unknown)`.
-
-To compare a build with a published release, check out its release commit (before any later documentation changes). Run `sh packaging/archive.sh target/dist --reproduce` and compare the resulting checksum with the one on the release page. This refuses a checkout with other files than the published ones. Matching bytes also require the same compiler, C library, tar and gzip.
-
-From the checkout, install Sandyard, `nono` `0.83.0` and `pixi` `0.87.0`.
-
-```sh
 sh packaging/install.sh target/dist/sandyard-x86_64-linux.tar.gz
 ```
 
-On another computer, put `packaging/install.sh`, `target/dist/sandyard-x86_64-linux.tar.gz` and its `.sha256` file together in one folder. From that folder run `sh install.sh sandyard-x86_64-linux.tar.gz`. Without network access, follow the [offline instructions](#install-from-an-archive).
+For an archive built from a Git checkout, `sandyard --version` names the source, for example `sandyard 0.7.0 (source 0123456789ab)`. These are the first digits of a checksum over the files that the program is built from, which `packaging/program-files.txt` lists. The source of version 0.7.0 is the commit with the tag `v0.7.0`. In a clone, `sh packaging/archive.sh --source v0.7.0` prints its checksum. The archive script adds `, changed` when one of these files differs from the commit. A plain `cargo build` or a build from unpacked sources without `.git` says `(source unknown)`. A number ending in `-dev` belongs to an unreleased version. Up to 0.6.0 the digits, without the word `source`, are those of a commit.
+
+To compare a build with a published release, check out its tag in a clone (for example `git checkout v0.7.0`), run `sh packaging/archive.sh target/dist --reproduce` and compare the checksum with the release page (matching bytes also require the same compiler, C library, tar and gzip). On another computer, put `packaging/install.sh`, `target/dist/sandyard-x86_64-linux.tar.gz` and its `.sha256` file together in one folder and run `sh install.sh sandyard-x86_64-linux.tar.gz` (without network, follow the [offline instructions](#install-from-an-archive)).
 
 ## What the installer checks and writes
 
@@ -142,26 +159,29 @@ Debian 13, Arch and Omarchy do not need `sandyard setup`. Their standard kernels
 
 Unless the setting was changed, `systemd` stops your user services and running yards when your last login session ends, on a headless Debian 13 server as on the other systems. Saved work in each yard stays on disk. To let unattended or detached runs keep going after logout, run `loginctl enable-linger "$(id -u)"` without `sudo` in bash or zsh. It then keeps all your user services running, not only Sandyard's. Sandyard prints that command in a warning: before an unattended run starts, and for a detached run when you detach. See [Service-bound API keys](keys.md#where-keys-are-stored-on-the-host) for how keys are stored, and [Limits](limits.md#other-practical-limits) for what was not tested on Debian 13.
 
-Check the protections required for a yard. Follow the advice for each failed check and run the command again before starting a yard.
-
-```sh
-sandyard check
-```
-
-In a Git repository on a branch with at least one commit, preview a run without starting a yard.
+Run `sandyard check`, follow the advice for any failed check, and run it again before starting a yard. In a Git repository on a branch with at least one commit, preview a run without starting a yard:
 
 ```sh
 sandyard run --dry-run -- /usr/bin/true
 ```
 
-A preview shows the plan and reserves nothing. The real start checks the protections and available resources again. To try it, run `sandyard run -- /usr/bin/true`. On success it exits `0` and leaves a stopped yard. Use `sandyard ls` to see its name.
+A preview shows the plan and reserves nothing (`/usr/bin/true` does nothing and exits `0`). The real start checks the protections and available resources again. To try it, run `sandyard run -- /usr/bin/true`. On success it exits `0` and leaves a stopped yard. Use `sandyard ls` to see its name.
+
+## Going back to 0.7
+
+Install 0.7 with `sh install.sh https://github.com/atlas-shipyard/sandyard/releases/download/v0.7.0/sandyard-x86_64-linux.tar.gz` (without an address, `install.sh` takes the latest release), and on Ubuntu run `sandyard setup`: until then no yard starts. 0.8 saves nothing that 0.7 does not know, so your yards, settings, logs and test records stay as they are, and 0.7 reads the folders that `sandyard tools add` has listed. But you lose this:
+
+- **0.7 starts what 0.8 refuses:** a yard with a tool folder inside its project, and an agent whose program lies in the project or leads into it. Work that you land can then change which program starts. Keep both outside the project.
+- 0.7 has no `sandyard tools add`, and its `sandyard check` has no `--agent`.
+- `sandyard result` says `"unfinished": false` while Git still has commits to pick, or changes put aside for a merge. `sandyard task` says `true`.
+- `sandyard ls --waiting` counts commits that your branch had before, for example before `git reset`, and does not say that it may.
 
 ## Going back to 0.6
 
 Your yards go on in 0.6. You can run, review and land them. Some things change:
 
 - 0.6 does not know `sandyard test`. `diff`, `land` and `result` say nothing about a test.
-- `sandyard prune` in 0.6 keeps a yard that has a record of a test, also one without work, and names a file that it does not know. With 0.7 again, `prune` can remove it.
+- `sandyard prune` in 0.6 keeps a yard that has a record of a test, also one without work, and names a file that it does not know. With 0.7 or newer again, `prune` can remove it.
 - When 0.6 writes its note about a copy, for example at `diff` or `land`, the record of the last landing is gone. No commit is lost.
 - 0.6 looks in all your `tool_dirs` first, and then in their `bin` folders. Another program of the same name can start.
 - In 0.6, paste a key as one line. Of a key that was broken over two lines, it stores only the first.
@@ -170,27 +190,16 @@ Your yards go on in 0.6. You can run, review and land them. Some things change:
 
 Do not reuse the name of a deleted yard in 0.5. It can give the same checkpoint number again. An old `sandyard undo --checkpoint <ID>` command can then restore a different copy, even after you return to a newer version.
 
-Read the logs of 0.6 and 0.7 runs with the newer version before going back. The old reader leaves the files in place, but some of its answers differ.
-
-- When a connection to a route ended before the whole request or answer went through, 0.5 counts it as blocked and says no route had that name and port. The route was there.
-- If a request went out with a key and no answer came back, 0.5 shows the key use but calls the next line damaged and skips it. Read that run with 0.6 before repeating the request. It may already have taken effect.
-- In 0.5, `sandyard log --yard NAME` counts each saved task output (`RUN.output`) as an unrecognized file, even for another yard. The suggested `sandyard log --run NAME` shows the log of the run. It does not show the task output.
+Read the logs of runs of 0.6 and newer before going back: 0.5 keeps the files but answers some questions about them differently. If a request went out with a key and no answer came back, it calls the next line damaged and skips it. That request may already have taken effect.
 
 ## Remove
 
-The script removes Sandyard (and the `nono` and `pixi` installed beside it) in two ways. Run it in the folder that holds `install.sh`; if you no longer have the file, download it again. From a checkout of this repository, write `packaging/install.sh` instead.
+The script removes Sandyard (and the `nono` and `pixi` installed beside it) while keeping your yards. Run it in the folder that holds `install.sh` (from a checkout, use `packaging/install.sh`). The first line asks if you have any yards; `--yes` skips the prompt. If a yard runs or is replaced while you read the work preview, removal stops; run it again.
 
 ```sh
 sh install.sh --remove
-```
-
-This removes Sandyard and keeps your yards. It asks first if you have any. If a yard runs or is replaced while you read the work preview, removal stops. Run the script again to see the new preview.
-
-```sh
 sh install.sh --remove --yes
 ```
-
-This is the same without asking.
 
 On a computer that several people use, their installations share the files of `sandyard setup`, so they need the same version of Sandyard, and `sh install.sh --remove --keep-administrator-files` removes only your own and leaves those files.
 

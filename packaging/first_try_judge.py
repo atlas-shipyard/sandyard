@@ -36,7 +36,19 @@ import tarfile
 
 FORMAT_VERSION = 1
 SCRIPT_PATH = "packaging/first_try.py"
+JUDGE_PATH = "packaging/first_try_judge.py"
+TOOL_FILES = (SCRIPT_PATH, JUDGE_PATH)
 ARCHIVE_NAME = "sandyard-x86_64-linux.tar.gz"
+
+
+def tool_digest_of(files: dict[str, bytes]) -> str:
+    """SHA-256 of the first-try tool files, in a fixed order, with each name."""
+    hasher = hashlib.sha256()
+    for name in TOOL_FILES:
+        hasher.update(name.encode("ascii") + b"\0")
+        hasher.update(files[name])
+        hasher.update(b"\0")
+    return hasher.hexdigest()
 TRIAL_BUILD_MARKER = b"SANDYARD_PRIVATE_TRIAL_BUILD_DO_NOT_RELEASE"
 DEFAULT_MAX_AGE_DAYS = 3
 MAX_FUTURE_SKEW_SECONDS = 300
@@ -460,9 +472,9 @@ def validate_record(
         errors.append(f"{prefix}: commit {commit} does not match expected {expected_commit}")
 
     first_try_commit = record.get("first_try_commit")
-    if not isinstance(first_try_commit, str) or not HEX40_RE.fullmatch(first_try_commit):
+    if not isinstance(first_try_commit, str) or not HEX64_RE.fullmatch(first_try_commit):
         errors.append(
-            f"{prefix}: first_try_commit must be a 40-char lowercase hex SHA, got {first_try_commit!r}"
+            f"{prefix}: first_try_commit must be the 64-char digest of the tool files, got {first_try_commit!r}"
         )
 
     if record.get("archive_name") != ARCHIVE_NAME:

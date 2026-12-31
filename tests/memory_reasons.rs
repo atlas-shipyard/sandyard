@@ -349,6 +349,55 @@ fn a_yard_that_is_alone_ends_at_its_own_limit_and_not_for_others() {
     owner.nothing_is_left();
 }
 
+/// What the last look has noted about file data reaches the launcher and the log, with a kill by Linux and
+/// the cleanup of systemd in between. How much file data waits for a disk cannot be planned, so the test
+/// writes the note itself. The control is the same yard without a note.
+#[test]
+fn an_end_at_the_own_limit_names_file_data_that_was_not_written_yet() {
+    let Some((_turn, owner)) = alone() else {
+        return;
+    };
+    for (name, noted) in [("yard-real", false), ("yard-files", true)] {
+        let mut yard = spawn_holder(&owner, name, 300);
+        if noted {
+            // The third line of the file. See `format_unwritten` in src/memory.rs. The time is one that
+            // no end comes after, and the watch writes here only when it sees such file data itself.
+            let look = owner
+                .paths()
+                .run_look_path(&RunId::new(&*yard.run).unwrap());
+            let look = File::options().read(true).write(true).open(look).unwrap();
+            let third = look.metadata().unwrap().len() - 42;
+            let mut old = [0; 42];
+            look.read_exact_at(&mut old, third).unwrap();
+            assert_eq!(old, *format!("{:020} {:020}\n", 0, 0).as_bytes());
+            let line = format!("{:020} {:020}\n", 200 * MIB, u64::MAX);
+            look.write_all_at(line.as_bytes(), third).unwrap();
+        }
+        set_want(&owner, name, 600, 400);
+        let (code, err) = finish_stderr(&mut yard);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{err}");
+        assert!(
+            err.contains("This yard reached its own memory limit."),
+            "{err}"
+        );
+        let words = "most of its memory was file data that was not yet written to the disk";
+        assert_eq!(err.contains(words), noted, "{err}");
+        let log = log_summary_json(&owner, &yard.run);
+        assert_eq!(log["data"]["memory_cause"], "own-limit");
+        let last = log["data"]["events"].as_array().unwrap().last().unwrap();
+        let bytes = last.get("memory_unwritten").and_then(Value::as_u64);
+        assert_eq!(bytes, noted.then_some(200 * MIB), "{last}");
+        let (code, text, err) = end(owner.sandyard().args(["log", "--run", &yard.run]));
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(
+            text.contains("200.0 MiB of its memory was file data"),
+            noted,
+            "{text}"
+        );
+        owner.nothing_is_left();
+    }
+}
+
 #[test]
 fn usual_yard_memory_agrees_in_preview_service_listing_and_record() {
     let Some((_turn, owner)) = alone() else {
@@ -1039,7 +1088,8 @@ fn the_yard_that_waits_for_memory_ends_before_the_guard_and_no_other_one() {
         let quiet = spawn_holder(&owner, &format!("yard-quiet-{guard}"), 512);
         let name = format!("yard-waits-{guard}");
         let mut waits = spawn(&owner, &name, Some(512), &[], WAITER_PROGRAM);
-        fs::write(waits.group.join("memory.high"), "150M").unwrap();
+        // Less than the programs need. It was 150 MiB while each yard also held a copy of nono, about 34 MiB.
+        fs::write(waits.group.join("memory.high"), "116M").unwrap();
         let slice = waits.group.parent().unwrap().to_owned();
         until("the programs wait", SOON, || full(&slice) > 50.0);
         let since = Instant::now();

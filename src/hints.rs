@@ -35,6 +35,16 @@ const LIVE: &str = "\
 This yard runs with --live: only Sandyard's filter checks the names of servers here, and a name \
 that the owner allows opens at once, while the yard runs.\n";
 
+/// The npm registry. `apt` npm 9.2 on Ubuntu 24.04 and Debian 13 never signs in at the proxy.
+pub(crate) const NPM_REGISTRY: &str = "registry.npmjs.org";
+
+const NO_SIGN_IN_TEXT: &str = "The request came without a valid sign-in for the yard's proxy. Most programs ask again \
+     with it.";
+/// Said as a possibility: the log does not show which program asked. The owner runs the command.
+const NPM_APT_TEXT: &str = "The request came without a valid sign-in for the yard's proxy. Most programs ask again \
+     with it. npm 9.2 from apt on Ubuntu 24.04 and Debian 13 may never send that sign-in. The \
+     owner of this computer can repair it outside the yard with: sudo npm install -g npm@10";
+
 /// When `sandyard allow` lets a name through in the yard that a hint is about.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Moment {
@@ -100,10 +110,8 @@ pub(crate) fn hint_for_shown(
         host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
     let mut allow_command = String::new();
     let reason = match (rule, server) {
-        (NO_SIGN_IN_RULE, _) => {
-            "The request came without a valid sign-in for the yard's proxy. Most programs ask again \
-             with it."
-        }
+        (NO_SIGN_IN_RULE, _) if is_npm_registry(host) => NPM_APT_TEXT,
+        (NO_SIGN_IN_RULE, _) => NO_SIGN_IN_TEXT,
         // A route is never allowed: a run has the routes of its plan, and no others. nono writes
         // down its own refusal of such a name in a yard without `--live`.
         ("route-unavailable", _) => "This route of the run does not answer now.",
@@ -173,6 +181,16 @@ pub(crate) fn hint_for_shown(
         reason: reason.to_owned(),
         allow_command,
     }
+}
+
+/// Whether this name is the npm registry, in any spelling that the rules know.
+pub(crate) fn is_npm_registry(host: &str) -> bool {
+    validate_server_target(&format!("{host}:443")).is_ok_and(|server| server.host == NPM_REGISTRY)
+}
+
+/// One hint for a run in which the npm registry never got past the proxy sign-in.
+pub(crate) fn npm_apt_hint() -> BlockedHint {
+    hint_for_shown(NPM_REGISTRY, 443, NO_SIGN_IN_RULE, Some(&[]))
 }
 
 /// Whether both are about the same server, also when the yard has spelled its name differently.
@@ -327,5 +345,24 @@ mod tests {
             closed.reason,
             "This server stays closed because this run uses a model server."
         );
+    }
+
+    #[test]
+    fn npm_registry_sign_in_names_apt_npm_as_a_possibility() {
+        let hint = hint_for_shown("registry.npmjs.org", 443, NO_SIGN_IN_RULE, Some(&[]));
+        assert_eq!(hint.allow_command, "");
+        assert_eq!(hint.reason, NPM_APT_TEXT);
+        assert!(hint.reason.contains("may never send"));
+        assert!(hint.reason.contains("owner of this computer"));
+        assert!(hint.reason.contains("sudo npm install -g npm@10"));
+
+        let other = hint_for_shown("shop.example", 443, NO_SIGN_IN_RULE, Some(&[]));
+        assert_eq!(other.reason, NO_SIGN_IN_TEXT);
+        assert!(!other.reason.contains("npm 9.2"));
+
+        let listed = hint_for_shown("registry.npmjs.org", 443, "not-on-list", Some(&[]));
+        assert_eq!(listed.reason, "Not on the list.");
+        assert_eq!(listed.allow_command, "sandyard allow registry.npmjs.org");
+        assert!(!listed.reason.contains("npm 9.2"));
     }
 }

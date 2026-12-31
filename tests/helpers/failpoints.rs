@@ -222,6 +222,11 @@ fn supervisor() -> i32 {
         spec_path: value("--spec=").into(),
     };
     let fail = fs::read_to_string(home().join("fail")).unwrap_or_default();
+    // The library reads this line itself. It can stand below any other order.
+    let fail = fail
+        .strip_suffix("\npixi hangs")
+        .unwrap_or(&fail)
+        .to_owned();
     #[cfg(debug_assertions)]
     if fail.contains("no systemd") {
         sandyard::supervisor::closed::DEAF.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -654,18 +659,26 @@ impl Lab {
     /// meet a full disk (`fill Copy`, only on a disk made for that), be held after a step until
     /// [`Lab::release`] (`hold Copy`), or lose a part (`lose nono Checked`) after a step. With
     /// `end yard with sleep AskWall`, this program is killed and the step lasts until the whole
-    /// wall has ended.
+    /// wall has ended. With `pixi hangs`, alone or as the last line, the check of pixi stands still
+    /// until [`Lab::release_pixi`].
     pub fn fail(&self, what: &str) {
         // Only the debug starter calls the hooks around spawning the command. Fail in the
         // test itself, before the launcher can mistake a missing hook for the planted failure.
         #[cfg(not(debug_assertions))]
         assert!(
-            !what.starts_with("starter "),
+            !what.starts_with("starter ") && !what.contains("pixi hangs"),
             "The step `{what}` needs a build with debug assertions."
         );
         // An old `release` from an earlier hold would lift the next hold at once, and an old
         // `hold-over` would say that this hold ran out when it did not.
-        for name in ["release", "hold-over", "held", "now"] {
+        for name in [
+            "release",
+            "hold-over",
+            "held",
+            "now",
+            "pixi-held",
+            "pixi-release",
+        ] {
             match fs::remove_file(self.base.join(name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -678,6 +691,18 @@ impl Lab {
     /// Lifts the hold that [`Lab::fail`] planted with `hold <step>`.
     pub fn release(&self) {
         fs::write(self.base.join("release"), "").unwrap();
+    }
+
+    /// Waits until the check of pixi stands still, as [`Lab::fail`] has planted with `pixi hangs`.
+    pub fn until_pixi_hangs(&self) {
+        until("the pixi check is held", PATIENCE, || {
+            self.base.join("pixi-held").exists()
+        });
+    }
+
+    /// Lets that check go on.
+    pub fn release_pixi(&self) {
+        fs::write(self.base.join("pixi-release"), "").unwrap();
     }
 
     /// From here on a supervisor that was started with `later <step>` is held after that step, as

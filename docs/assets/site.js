@@ -70,7 +70,7 @@ function offerCopy(pre) {
 // Limit copying to installation sections. The same page also explains how to remove everything.
 if (navigator.clipboard?.writeText) {
   const sections = new Set([
-    'install-or-update-in-one-command', 'check-the-file-first',
+    'install-or-update', 'check-the-file-first',
     'install-from-an-archive', 'build-the-archive-yourself', '1-install-sandyard-nono-and-pixi'
   ]);
   let installing = false;

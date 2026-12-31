@@ -44,15 +44,19 @@ pub(crate) fn refused(e: Refusal) -> SandyardResult<i32> {
     refused_to(&mut std::io::stdout().lock(), e)
 }
 
-pub fn check(paths: &SandyardPaths) -> SandyardResult<i32> {
+pub fn check(
+    paths: &SandyardPaths,
+    agent: Option<crate::types::PresetKind>,
+) -> SandyardResult<i32> {
     let (report, sockets) = match crate::check::collect_with_sockets(paths) {
         Ok(r) => r,
         Err(e) => return refused(e),
     };
+    let agent = agent.map(|kind| crate::check::find_agent(paths, kind));
     let logs = crate::check::log_folder(paths);
     emit(
-        check_data(&report, sockets),
-        logs.map(|()| crate::cli::check_status(&report)),
+        check_data(&report, sockets, agent.as_ref()),
+        logs.map(|()| crate::check::status(&report, agent.as_ref())),
     )
 }
 
@@ -82,7 +86,12 @@ pub fn prove(
     emit_or(out, data, Ok(status), ("failed-proof", NOT_PROVEN))
 }
 
-pub(crate) fn check_data(report: &CheckReport, sockets: crate::socket_wall::SocketWall) -> Value {
+/// `agent` is in the answer only when somebody has asked for one.
+pub(crate) fn check_data(
+    report: &CheckReport,
+    sockets: crate::socket_wall::SocketWall,
+    agent: Option<&crate::check::AgentReport>,
+) -> Value {
     let mut checks = Vec::new();
     for probe in &report.probes {
         let (detail, advice) = crate::check::explanation(probe);
@@ -92,7 +101,7 @@ pub(crate) fn check_data(report: &CheckReport, sockets: crate::socket_wall::Sock
         }));
     }
     let (summary, reason, help) = crate::socket_wall::describe_for_check(sockets);
-    json!({
+    let mut data = json!({
         "checks": checks,
         "socket_files": {
             "allowed": sockets.is_own_only(),
@@ -100,7 +109,20 @@ pub(crate) fn check_data(report: &CheckReport, sockets: crate::socket_wall::Sock
             "reason": reason,
             "help": help,
         }
-    })
+    });
+    if let Some(agent) = agent {
+        let (detail, more) = agent.explanation();
+        let program = agent.found.as_ref().ok().map(|found| &found.path);
+        let (advice, note) = match program {
+            Some(_) => (None, more),
+            None => (more, None),
+        };
+        data["agent"] = json!({
+            "name": agent.kind.as_str(), "passed": program.is_some(), "program": program,
+            "detail": detail, "advice": advice, "note": note
+        });
+    }
+    data
 }
 
 pub fn keys(paths: &SandyardPaths) -> SandyardResult<i32> {

@@ -30,8 +30,14 @@ pub(super) const YARDS: usize = 10;
 /// How long the ten work. The longest small task needs 144 seconds, and the agents do not begin at the same
 /// moment. With less, that task would be cut off.
 pub(super) const PLAY_SECONDS: usize = 160;
-/// What a yard needs beside the memory that the program holds. Measured.
-pub(super) const ITSELF_MIB: u64 = 45;
+/// What a yard needs beside the memory that its program holds. Measured with the ten of `prove --ten` on Ubuntu
+/// 24.04 and 26.04, at shared limits from 1600 to 7950 MiB: 16 to 17.3 MiB for each of the ten on average, and up
+/// to 20 MiB for the greedy one with its page tables. It was 45 MiB while each yard kept a copy of nono. With too
+/// small a number, the ten can pass the hard limit, and with too large a one, the greedy yard stops before the line.
+pub(super) const ITSELF_MIB: u64 = 17;
+/// The plan of their work counts each yard with the older, larger size. So the ten stay further below the line
+/// than planned, and a computer gets the same tasks as before.
+const PLANNED_ITSELF_MIB: u64 = 45;
 /// The agent of a measured small task was a short one. A long session holds so much more. Measured.
 const LONG_SESSION_MIB: u64 = 60;
 /// The sum of all ten stays below this part of the line at which Sandyard acts, in percent.
@@ -99,7 +105,12 @@ pub(super) fn timetable(line_mib: u64) -> Timetable {
         tapes.push(part.copied().collect());
     }
     let mut sums: Vec<u64> = (0..PLAY_SECONDS)
-        .map(|s| tapes.iter().map(|tape| tape[s].0 + ITSELF_MIB).sum())
+        .map(|s| {
+            tapes
+                .iter()
+                .map(|tape| tape[s].0 + PLANNED_ITSELF_MIB)
+                .sum()
+        })
         .collect();
     let mut place = |yard: usize, task: &[Second], more: u64, at: usize| {
         let seconds = at..at + task.len();
@@ -422,7 +433,12 @@ mod tests {
             let plan = timetable(line);
             assert_eq!(plan.tapes.len(), YARDS);
             let sums: Vec<u64> = (0..PLAY_SECONDS)
-                .map(|s| plan.tapes.iter().map(|tape| tape[s].0 + ITSELF_MIB).sum())
+                .map(|s| {
+                    plan.tapes
+                        .iter()
+                        .map(|tape| tape[s].0 + PLANNED_ITSELF_MIB)
+                        .sum()
+                })
                 .collect();
             assert_eq!(sums.iter().max(), Some(&plan.highest_mib));
             assert!(plan.highest_mib <= line * 85 / 100, "{line}: {plan:?}");

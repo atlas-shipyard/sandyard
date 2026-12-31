@@ -4502,6 +4502,7 @@ ActiveEnterTimestamp=@1797296523\n";
                 time: Timestamp::from_unix_ms(3_000),
                 reason: crate::types::EndReason::LogLimitExceeded,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: None,
                 nono_audit: crate::types::NonoAuditStatus::Intact,
             },
@@ -4670,6 +4671,7 @@ ActiveEnterTimestamp=@1797296523\n";
                 time: Timestamp::from_unix_ms(3_000),
                 reason: crate::types::EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: crate::types::NonoAuditStatus::Truncated {
                     detail: "cut".into(),

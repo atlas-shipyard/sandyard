@@ -1,6 +1,6 @@
 # Threat model
 
-Status: version 0.7.0, Linux only (Arch, Omarchy, Debian 13 desktop and server, Ubuntu 24.04, and Ubuntu 26.04 on 64-bit PCs). The tests in `tests/` make a forbidden attempt inside a yard and, as a control, the same attempt outside it.
+Status: version 0.8.0, Linux only (Arch, Omarchy, Debian 13 desktop and server, Ubuntu 24.04, and Ubuntu 26.04 on 64-bit PCs). The tests in `tests/` make a forbidden attempt inside a yard and, as a control, the same attempt outside it.
 
 ## The attacker and what we trust
 

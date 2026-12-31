@@ -2053,6 +2053,12 @@ pub enum LogEvent {
         /// logs from before 0.5 and omitted for every other reason.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory_cause: Option<MemoryCause>,
+        /// How much file data of the yard was not on the disk yet when Linux ended it at its own limit
+        /// ([`MemoryCause::OwnLimit`]). The number is the one of the last look before the end. Only
+        /// there when it was more than half of the limit. Absent in logs from before 0.8 and when
+        /// nobody knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_unwritten: Option<u64>,
         exit_code: Option<i32>,
         nono_audit: NonoAuditStatus,
     },
@@ -2069,6 +2075,9 @@ pub struct RunEnd {
     /// What the yard held when Sandyard ended it for the memory, if its watch knew. Not in the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_held: Option<MemoryHeld>,
+    /// As in [`LogEvent::End`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_unwritten: Option<u64>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub nono_audit: NonoAuditStatus,

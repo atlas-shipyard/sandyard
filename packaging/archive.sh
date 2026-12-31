@@ -3,10 +3,10 @@
 # 64-bit Arm64, with the installer that accepts both kinds of computer.
 #
 #   sh packaging/archive.sh OUT                       builds the PC programs, then packs them into OUT
-#   sh packaging/archive.sh OUT --reproduce           the same, only from the public commit of a release
+#   sh packaging/archive.sh OUT --reproduce           the same, only from the commit of a release
 #   sh packaging/archive.sh OUT PROGRAMS              packs the PC programs that are in the folder PROGRAMS
 #   sh packaging/archive.sh --arm64 OUT               builds the Arm64 programs, then packs them into OUT
-#   sh packaging/archive.sh --arm64 OUT --reproduce   the same, only from the public commit of a release
+#   sh packaging/archive.sh --arm64 OUT --reproduce   the same, only from the commit of a release
 #   sh packaging/archive.sh --arm64-trial OUT         the same archive as --arm64, and beside it a file
 #                                                     about the build that the release tests read
 #   sh packaging/archive.sh --source [COMMIT]         prints the checksum of what COMMIT (HEAD) is built from
@@ -347,7 +347,7 @@ if [ -z "$programs" ] || [ "$programs" = --reproduce ]; then
     flags=$(printf -- '--remap-path-prefix=%s=.\037--remap-path-prefix=%s=.\037--remap-path-prefix=%s=cargo' \
         "$source" "$tree" "${CARGO_HOME:-$HOME/.cargo}")
     if [ "$programs" = --reproduce ]; then
-        # Only from the exact public files that publish.py recorded.
+        # Only from the commit of a release, and never from a later one with other pages beside the same program.
         if [ -n "$commit_full" ]; then
             changed=$(git_here status --porcelain --untracked-files=no)
         fi
@@ -355,11 +355,30 @@ if [ -z "$programs" ] || [ "$programs" = --reproduce ]; then
             echo "Rebuilding a release needs a clean Git checkout." >&2
             exit 1
         fi
-        public=$(git_here rev-parse 'HEAD^{tree}')
-        if ! git_here log -1 --format=%b |
-            grep -xEq "Sandyard-source: [0-9a-f]{12} $digest $public"; then
-            echo "Check out the published release commit to reproduce its archive." >&2
-            exit 1
+        message=$(git_here log -1 --format=%B)
+        record=$(printf '%s\n' "$message" | tr '[:upper:]' '[:lower:]' | sed -n '/^[[:space:]]*sandyard-source/p')
+        if [ -n "$record" ]; then
+            # Up to 0.7.0 the commit of a release records its source and all its files. No tag stands for a wrong record.
+            public=$(git_here rev-parse 'HEAD^{tree}')
+            if ! git_here log -1 --format=%b |
+                grep -xEq "Sandyard-source: [0-9a-f]{12} $digest $public"; then
+                echo "Check out the published release commit to reproduce its archive." >&2
+                exit 1
+            fi
+        else
+            # Later ones are ordinary commits, and the tag of their own version leads to them.
+            version=$(git_here show HEAD:./Cargo.toml |
+                sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p')
+            case $version in
+            '' | *[!0-9.]*)
+                echo "This commit has the version ${version:-unknown}, which is no release. Check out the tag of a release." >&2
+                exit 1
+                ;;
+            esac
+            if [ "$(git_here rev-parse --verify --quiet "refs/tags/v$version^{commit}")" != "$commit_full" ]; then
+                echo "The tag v$version does not lead to this commit. Fetch the tags and check out v$version, as docs/install.md says." >&2
+                exit 1
+            fi
         fi
     fi
     # cargo build --bins fetches only the programs. The licence list also needs the packages of the tests.

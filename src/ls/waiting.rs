@@ -793,6 +793,13 @@ fn text(list: &List) -> String {
             continue;
         }
         writeln!(out, "{title}").unwrap();
+        // After an amend, a rebase or a reset, an old commit of the owner counts like new work.
+        if group.iter().any(|row| row.commits > 0) {
+            out.push_str(
+                "  Your branch does not have these commits now. \
+                 Some may be commits that it had before.\n",
+            );
+        }
         for row in group {
             let ended = row
                 .ended_at
@@ -990,6 +997,7 @@ mod tests {
                     time,
                     reason,
                     memory_cause: None,
+                    memory_unwritten: None,
                     exit_code: None,
                     nono_audit: crate::types::NonoAuditStatus::Intact,
                 },

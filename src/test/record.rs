@@ -86,6 +86,16 @@ struct StoredFromBaseCounts {
     packages: StoredAmount,
 }
 
+impl StoredFromBaseCounts {
+    // Each distinct path covers at least one file in the base, and none overlap.
+    fn covers(self, paths: u64) -> bool {
+        self.back
+            .checked_add(self.replaced)
+            .and_then(|n| n.checked_add(self.same))
+            .is_some_and(|total| total >= paths)
+    }
+}
+
 impl From<FromBaseCounts> for StoredFromBaseCounts {
     fn from(value: FromBaseCounts) -> Self {
         Self {
@@ -185,12 +195,7 @@ impl Record {
             VERSION => {
                 let left_out = matches!(self.left_out, Some(Some(_)));
                 let from_base_counts = match (&self.from_base, self.from_base_counts) {
-                    // Each distinct path covers at least one file, and none overlap.
-                    (Some(paths), Some(Some(counts))) => counts
-                        .back
-                        .checked_add(counts.replaced)
-                        .and_then(|n| n.checked_add(counts.same))
-                        .is_some_and(|total| total >= paths.count),
+                    (Some(paths), Some(Some(counts))) => counts.covers(paths.count),
                     (None, Some(None)) => true,
                     _ => false,
                 };
@@ -547,6 +552,8 @@ impl LastTest {
             && self.warning == warning(self.from_base)
             && self.left_out.is_some() == has_counts
             && self.from_base_counts.is_some() == (has_counts && self.from_base)
+            // The short record omits the paths, but `--from-base` needs at least one.
+            && self.from_base_counts.is_none_or(|counts| StoredFromBaseCounts::from(counts).covers(1))
             && self.worth.is_none_or(|worth| worth.fits_together())
     }
 }
@@ -723,6 +730,35 @@ pub(crate) mod tests {
             paths,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_short_record_requires_a_positive_from_base_total_without_overflow() {
+        let case = Case::new();
+        good(&case);
+        let mut test = now(&case).unwrap().facts(false).unwrap();
+        assert!(test.fits_together());
+        test.from_base = true;
+        test.warning = warning(true);
+        let fits = |(back, replaced, same)| {
+            test.from_base_counts = Some(FromBaseCounts {
+                back,
+                replaced,
+                same,
+                gone: 1,
+                packages: Amount::default(),
+            });
+            test.fits_together()
+        };
+        let cases = [
+            (1, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (0, 0, 0),
+            (u64::MAX, 2, 0),
+            (1, 1, u64::MAX),
+        ];
+        assert_eq!(cases.map(fits), [true, true, true, false, false, false]);
     }
 
     #[test]
@@ -921,6 +957,7 @@ pub(crate) mod tests {
             fs::write(file(&case), v1.to_string()).unwrap();
             let last = now(&case).unwrap();
             let facts = last.facts(true).expect("version 1 record must still read");
+            assert!(last.facts(false).unwrap().fits_together());
             assert_eq!(facts.end, TestEnd::CommandFailed);
             assert_eq!(facts.exit_code, Some(1));
             assert_eq!(facts.from_base, with_from_base);
@@ -1345,6 +1382,7 @@ pub(crate) mod tests {
             reason: EndReason::CommandExited,
             memory_cause: None,
             memory_held: None,
+            memory_unwritten: None,
             exit_code: Some(0),
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -1435,6 +1473,7 @@ pub(crate) mod tests {
                     reason,
                     memory_cause: None,
                     memory_held: None,
+                    memory_unwritten: None,
                     exit_code,
                     signal: None,
                     nono_audit: NonoAuditStatus::Intact,

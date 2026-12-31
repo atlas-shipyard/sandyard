@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ page.title | escape }} · Sandyard</title>
-  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.7.0.">
+  <meta name="description" content="{{ page.title | escape }} — Documentation for Sandyard, a Linux launcher for isolated coding agents. Version 0.8.0.">
   <meta property="og:image" content="https://atlas-shipyard.github.io/sandyard/assets/share.png">
   <link rel="icon" href="{{ '/assets/fence.svg' | relative_url }}">
   <link rel="stylesheet" href="{{ '/assets/site.css' | relative_url }}">
@@ -67,12 +67,20 @@
   </details>
   {% endif %}
   <main id="main">
-    <div class="label">Sandyard / v0.7.0</div>
-    {{ content
+    <div class="label">Sandyard / v0.8.0</div>
+    {% assign rendered = content
       | replace: '"../SECURITY.md"', '"https://github.com/atlas-shipyard/sandyard/blob/main/SECURITY.md"'
       | replace: '<table>', '<div class="table" tabindex="0" role="group" aria-label="Scrollable table"><table>'
       | replace: '</table>', '</table></div>'
-      | replace: '<pre ', '<pre tabindex="0" ' }}
+      | replace: '<pre ', '<pre tabindex="0" ' %}
+    {% assign os_parts = rendered | split: '<!-- os-tabs -->' %}
+    {% if os_parts.size == 2 %}
+      {% assign os_after = os_parts[1] | split: '<!-- /os-tabs -->' %}
+      {% assign os_panels = os_after[0] | split: '<!-- os-tab:' %}
+      {% capture os_tabs_html %}<div class="os-tabs" role="group" aria-label="Install commands by system">{% for p in os_panels offset:1 %}{% assign meta = p | split: ' -->' | first | split: ':' %}<input type="radio" name="install-os" id="os-{{ meta[0] }}"{% if forloop.first %} checked{% endif %}><label for="os-{{ meta[0] }}">{{ meta[1] }}</label>{% endfor %}{% for p in os_panels offset:1 %}{% assign head = p | split: ' -->' | first %}{% assign body = p | remove_first: head | remove_first: ' -->' %}<div class="os-panel" data-os="{{ head | split: ':' | first }}">{{ body }}</div>{% endfor %}</div>{% endcapture %}
+      {% assign rendered = os_parts[0] | append: os_tabs_html | append: os_after[1] %}
+    {% endif %}
+    {{ rendered }}
     <a href="#main">Back to top ↑</a>
   </main>
 </div>

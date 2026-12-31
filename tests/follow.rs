@@ -81,6 +81,7 @@ fn end_event(ms: u64) -> LogEvent {
         time: Timestamp::from_unix_ms(ms),
         reason: EndReason::CommandExited,
         memory_cause: None,
+        memory_unwritten: None,
         exit_code: Some(0),
         nono_audit: NonoAuditStatus::Intact,
     }

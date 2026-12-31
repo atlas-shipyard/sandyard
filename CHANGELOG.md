@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.0
+
+- **A first start with less typing.** When a yard cannot show your agent, `sandyard run` prints a `sandyard tools add`
+  command, or a `tool_dirs` line where no command fits. `tools add` shows what lies in the folders, and after your
+  `yes` every yard can read them.
+- **`sandyard check --agent claude`** says which program a new yard would start, or why it cannot.
+- **Stricter.** A start refuses a `tool_dirs` folder that is or lies in its own project (a `.venv` there, too), and an
+  agent whose program lies there: work that you land could bring in another program. Take such a folder out of
+  `tool_dirs` and install the program outside the project; the agent can install in the yard what the project needs.
+- **Faster and lighter.** More checks before a start run at the same time, and every one is still made at each start.
+  The checksum of `pixi` is computed while the yard is built; a start that has waited 30 seconds in all for it is
+  refused. A yard no longer keeps a copy of `nono` in its `/tmp`, so it uses less memory.
+- `sandyard test` no longer reads its caller's standard input, and no longer refuses a yard whose `.git` holds a
+  read-only folder.
+- `sandyard result` and `sandyard task` now agree when Git has more commits to apply or has put changes aside for a
+  merge, and report no work as finished when that cannot be checked. `result` ignores review information from a failed
+  Git command, and reports the last landing as unknown if its saved test has impossible file counts.
+- **Clearer words.** The yard guide points to the other tools in `yard.json` again, and `ls --waiting` says that a
+  counted commit can be one that your branch had before. [Common problems](docs/problems.md) has what to do when your
+  branch moved during `land`, or `npm install` ends with `E407`, as with `apt` `npm` 9.2. More pages now say that a
+  `sandyard test` can read a sign-in that the agent copied into a package folder or `~/env`; so it was in 0.7 too.
+- When Linux ends a yard at its own memory limit, and Sandyard saw shortly before that most of it was file data not
+  yet written to the disk, the end says so. [Limits](docs/limits.md) has the reason and what helps.
+- README shows a first piece of work in three commands, the install pages have commands per system, and
+  [When Sandyard refuses](docs/refusals.md) starts with the refusals of a first day.
+
 ## 0.7.0
 
 For this fast release we ran the complete tests on Ubuntu 24.04 and 26.04. We tried a first installation and run on

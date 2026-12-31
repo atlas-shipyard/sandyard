@@ -4,7 +4,7 @@
 mod helpers;
 
 use helpers::{
-    failpoints::{self, Lab},
+    failpoints::{self, Lab, Run},
     needs::own_sockets,
     owner::{Owner, end},
     terminal::Window,
@@ -15,13 +15,13 @@ use sandyard::{
         PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION, verify_pixi_binary,
     },
     presets::get_preset,
-    types::{PresetKind, REFUSAL_EXIT_CODE, RefusalKind},
+    types::{EndReason, LogEvent, PresetKind, REFUSAL_EXIT_CODE, RefusalKind},
 };
 use serde_json::Value;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -343,6 +343,267 @@ fn f106_concurrent_copy_and_pixi_failures_leave_nothing_behind() {
     assert_eq!(run3.refused().code, "stopped");
     assert!(!mark.exists());
     assert!(lab.run_files().is_empty());
+}
+
+/// What the command of these tests says. Nothing else writes it.
+const RAN: &str = "THE_COMMAND_RAN";
+
+/// Gives this lab a pixi of its own. The one from [`Lab::new`] is a second name of the file of all
+/// tests, which nobody may write to.
+fn own_pixi(lab: &Lab) -> PathBuf {
+    let pixi = lab.base.join("bin/pixi");
+    fs::remove_file(&pixi).unwrap();
+    helpers::install(&target_pixi(), &pixi);
+    pixi
+}
+
+/// Writes one byte in the middle of this very file, another one or the same again.
+fn write_one_byte(pixi: &Path, another: bool) {
+    let mut options = fs::OpenOptions::new();
+    let file = options.read(true).write(true).open(pixi).unwrap();
+    let middle = file.metadata().unwrap().len() / 2;
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, middle).unwrap();
+    byte[0] ^= u8::from(another);
+    file.write_all_at(&byte, middle).unwrap();
+}
+
+/// The start was refused because of pixi: the command never ran, and of the run only its log is left.
+fn refused_for_pixi(lab: &Lab, run: &mut Run, said: &str, yards: &[String]) {
+    let refusal = run.refused();
+    assert_eq!(
+        refusal.kind,
+        RefusalKind::PixiVerificationFailed,
+        "{refusal:?}"
+    );
+    assert!(refusal.message.contains(said), "{refusal:?}");
+    assert!(!run.out().contains(RAN), "{}", run.out());
+    let end = run.events().pop();
+    assert!(
+        matches!(
+            &end,
+            Some(LogEvent::End {
+                reason: EndReason::StartRefused,
+                ..
+            })
+        ),
+        "{end:?}"
+    );
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    assert_eq!(lab.yards(), yards);
+}
+
+/// The checksum is computed while the yard is built. Whoever writes to the file meanwhile, also
+/// after its last byte was read, gets no other pixi into a yard.
+#[test]
+fn f106_a_pixi_that_changes_while_the_yard_is_built_never_starts_the_command() {
+    let Some(lab) = Lab::new() else { return };
+    let pixi = own_pixi(&lab);
+    let script = format!("echo {RAN}; pixi --version");
+    for step in ["Folders", "Helper", "Filter", "Checked", "Record"] {
+        println!("{step}");
+        lab.fail(&format!("hold {step}"));
+        let mut run = lab.start(&lab.plan(&script));
+        lab.until_held();
+        // By now the whole file has been read, and the answer was yes.
+        std::thread::sleep(Duration::from_secs(2));
+        write_one_byte(&pixi, true);
+        lab.release();
+        refused_for_pixi(&lab, &mut run, "its checksum is", &[]);
+        assert!(!lab.hold_ran_out(), "{step}");
+        write_one_byte(&pixi, true);
+    }
+    // The control: the same write with the same byte. The file is read again, and it is right.
+    lab.fail("hold Record");
+    let mut run = lab.start(&lab.plan(&script));
+    lab.until_held();
+    std::thread::sleep(Duration::from_secs(2));
+    write_one_byte(&pixi, false);
+    lab.release();
+    assert_eq!(run.finished().exit_code, Some(0), "{}", run.err());
+    assert!(!lab.hold_ran_out());
+    let out = run.out();
+    let version = format!("pixi {PIXI_REQUIRED_VERSION}");
+    assert!(out.contains(RAN) && out.contains(&version), "{out}");
+    run.vanishes(&[]);
+}
+
+/// The file that is opened first is the one that is read and the one that is mounted. Whoever puts
+/// another file at its path in between gets neither a right answer for a wrong file nor a wrong file
+/// after a right answer.
+#[test]
+#[cfg(debug_assertions)]
+fn f106_the_pixi_that_is_hashed_is_the_one_that_is_mounted() {
+    let Some(lab) = Lab::new() else { return };
+    let pixi = own_pixi(&lab);
+    // Another file comes to the path when the first one is open, and nobody has read or mounted it.
+    let start_and_exchange = |other: &Path| {
+        lab.fail("hold Copy\npixi hangs");
+        let run = lab.start(&lab.plan(&format!("echo {RAN}; pixi --version")));
+        lab.until_held();
+        lab.until_pixi_hangs();
+        fs::rename(other, &pixi).unwrap();
+        lab.release();
+        lab.release_pixi();
+        run
+    };
+
+    // The right file comes too late: the open one is wrong.
+    let right = lab.base.join("bin/right");
+    helpers::install(&target_pixi(), &right);
+    write_one_byte(&pixi, true);
+    let mut run = start_and_exchange(&right);
+    refused_for_pixi(&lab, &mut run, "its checksum is", &[]);
+    assert!(!lab.hold_ran_out());
+
+    // Now the right one is open, and a program of somebody else comes to its path. A bubblewrap that
+    // mounts by the name of the open file can only refuse then.
+    let other = lab.base.join("bin/other");
+    helpers::write(&other, "#!/bin/sh\necho ANOTHER_PIXI\n", 0o755);
+    let mut run = start_and_exchange(&other);
+    let outcome = run.end().1;
+    let out = run.out();
+    assert!(!out.contains("ANOTHER_PIXI"), "{out}");
+    match outcome {
+        Ok(sandyard::types::RunOutcome::Finished(end)) => {
+            assert_eq!(end.exit_code, Some(0), "{}", run.err());
+            let version = format!("pixi {PIXI_REQUIRED_VERSION}");
+            assert!(out.contains(RAN) && out.contains(&version), "{out}");
+        }
+        Ok(sandyard::types::RunOutcome::Refused(refusal)) => {
+            println!("refused: {refusal}");
+            assert!(!out.contains(RAN), "{out}");
+        }
+        other => panic!("{other:?}\n{}", run.err()),
+    }
+    assert!(!lab.hold_ran_out());
+    run.vanishes(&[]);
+}
+
+/// A wrong pixi in a yard with work: the refusal comes after more of the start than before. The work
+/// is the same as after the last run, and the yard is free. The start has already emptied `.tmp` and
+/// written Sandyard's own files in the yard anew, as every start does.
+#[test]
+fn f106_a_wrong_pixi_leaves_an_existing_yard_as_it_was() {
+    let Some(lab) = Lab::new() else { return };
+    let pixi = own_pixi(&lab);
+    let mut first = lab.start(&lab.plan("echo of the agent > work"));
+    assert_eq!(first.finished().exit_code, Some(0), "{}", first.err());
+    first.vanishes(&[]);
+    let yards = lab.yards();
+    assert_eq!(yards, ["yard-1"]);
+    let lock = lab.paths().yards_dir.join("yard-1/.lock");
+
+    write_one_byte(&pixi, true);
+    let mut run = lab.start(&lab.plan(&format!("echo {RAN}; echo other > work")));
+    refused_for_pixi(&lab, &mut run, "its checksum is", &yards);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "");
+
+    write_one_byte(&pixi, true);
+    let mut last = lab.start(&lab.plan("cat work"));
+    assert_eq!(last.finished().exit_code, Some(0), "{}", last.err());
+    assert_eq!(last.out(), "of the agent\n");
+    last.vanishes(&[]);
+}
+
+/// The yard is complete and waits for nothing but the answer about pixi.
+#[test]
+#[cfg(debug_assertions)]
+fn f106_the_command_waits_for_a_pixi_check_that_stands_still() {
+    let Some(lab) = Lab::new() else { return };
+    let waiting = || {
+        lab.fail("pixi hangs");
+        let mut run = lab.start(&lab.plan(&format!("echo {RAN}")));
+        lab.until_pixi_hangs();
+        failpoints::until("the starter is there", Duration::from_secs(30), || {
+            let all = run.processes();
+            // nono and bubblewrap have the same word further behind.
+            all.iter()
+                .any(|(_, line)| line.split(' ').nth(1) == Some("internal-starter"))
+        });
+        // Enough for everything that the start still does.
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(run.launcher.try_wait().unwrap().is_none(), "{}", run.err());
+        assert!(!run.out().contains(RAN), "{}", run.out());
+        run
+    };
+
+    // An order to stop ends the wait at once.
+    let mut run = waiting();
+    let begin = Instant::now();
+    let mut stop = lab.sandyard();
+    let stop = stop.args(["stop", "--run", &run.name]).output().unwrap();
+    assert!(stop.status.success(), "{stop:?}");
+    assert_eq!(run.refused().code, "stopped");
+    assert!(begin.elapsed() < Duration::from_secs(10));
+    assert!(!run.out().contains(RAN), "{}", run.out());
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    assert_eq!(lab.yards(), [""; 0]);
+
+    // A supervisor that dies in the wait leaves no yard either.
+    let mut run = waiting();
+    failpoints::kill(run.process("internal-supervisor"));
+    let (code, outcome) = run.end();
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert!(!run.out().contains(RAN), "{}", run.out());
+    run.vanishes(&[]);
+    assert_eq!(lab.run_files(), [""; 0]);
+    assert_eq!(lab.yards(), [""; 0]);
+
+    // Without any order, the wait has its own limit of 30 seconds.
+    let mut run = waiting();
+    refused_for_pixi(&lab, &mut run, "The pixi check timed out.", &[]);
+
+    // The control: the same start goes on when the check does.
+    let mut run = waiting();
+    lab.release_pixi();
+    assert_eq!(run.finished().exit_code, Some(0), "{}", run.err());
+    assert!(run.out().contains(RAN), "{}", run.out());
+    run.vanishes(&[]);
+}
+
+/// When pixi is wrong and another step fails too, the order of the steps decides what the owner
+/// reads, and not which of the two was faster.
+#[test]
+fn f106_the_order_of_the_start_decides_between_pixi_and_another_failure() {
+    let Some(lab) = Lab::new() else { return };
+    let pixi = own_pixi(&lab);
+    write_one_byte(&pixi, true);
+    let plan = || lab.plan(&format!("echo {RAN}"));
+    // The copy is ready before anybody asks for pixi.
+    lab.fail("fail Copy");
+    let mut run = lab.start(&plan());
+    assert_eq!(run.refused().message, "a planted error");
+    run.vanishes(&[]);
+    for step in ["Folders", "Helper", "Filter", "Checked", "Record"] {
+        println!("{step}");
+        lab.fail(&format!("fail {step}"));
+        let mut run = lab.start(&plan());
+        refused_for_pixi(&lab, &mut run, "its checksum is", &[]);
+    }
+    #[cfg(debug_assertions)]
+    {
+        // The other step has failed long before the answer is there.
+        let slow = || {
+            lab.fail("fail Helper\npixi hangs");
+            let mut run = lab.start(&plan());
+            lab.until_pixi_hangs();
+            std::thread::sleep(Duration::from_secs(2));
+            assert!(run.launcher.try_wait().unwrap().is_none(), "{}", run.err());
+            lab.release_pixi();
+            run
+        };
+        refused_for_pixi(&lab, &mut slow(), "its checksum is", &[]);
+        // The control: with the right pixi the same start names the other failure.
+        write_one_byte(&pixi, true);
+        let mut run = slow();
+        assert_eq!(run.refused().message, "a planted error");
+        run.vanishes(&[]);
+        assert_eq!(lab.yards(), [""; 0]);
+    }
 }
 
 #[test]

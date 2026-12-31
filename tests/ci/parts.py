@@ -2,6 +2,7 @@
 
   parts.py list          the steps and test files of each part
   parts.py run PART      runs one part here. It uses sudo and changes the computer: only on a throwaway machine
+  parts.py identity      prints the commit and the system of this run, in the form packaging/gate_ci.py reads
   parts.py inherit       says on GitHub whether a merge has the files of a commit that has passed all parts
 
 ci.yml stays the only list of steps. A step belongs to the part of the last SECTIONS line at or before it, so a new
@@ -72,6 +73,12 @@ COMMAND = re.compile(r"^cargo test --no-fail-fast((?: --test \w+)+) -- ", re.M)
 SKIPPED = "bash tests/ci/none.sh grep SKIPPED target/log\n"
 TAIL_ENDS = "bash tests/ci/none.sh systemctl --user list-units --all"
 TESTS = re.compile(r"\bcargo test\b(?!.*--no-run)|\bpython3 .*\btest_\w+\.py\b|\brehearse\.py\b")
+COMMIT = re.compile(r"^[0-9a-f]{40}$")
+# The test machines copy the files without .git, then make one commit of their own with this author.
+THROWAWAY_EMAIL = "ci@example.invalid"
+DIRTY = "=== the checked-out files are changed against the commit"
+UNKNOWN_COMMIT = "=== the commit is not known: Git in this folder cannot say it, and GITHUB_SHA is missing"
+UNKNOWN_SYSTEM = "=== the system is not known: /etc/os-release has no ID and VERSION_ID"
 
 
 def require(ok, message):
@@ -243,7 +250,113 @@ def inherit(root=ROOT):
         return False, f"no clear answer: {type(error).__name__}: {error}"
 
 
+def git_text(*arguments):
+    """One answer of Git in this folder, or None when Git cannot say it."""
+    try:
+        done = subprocess.run(
+            ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "--no-optional-locks", *arguments],
+            cwd=ROOT, env=evidence.git_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+    except OSError:
+        return None
+    if done.returncode:
+        return None
+    return done.stdout.strip()
+
+
+def checkout_commit():
+    """The commit of the checked-out folder, or None when Git here cannot say the tested commit."""
+    if not (ROOT / ".git").exists():
+        return None
+    head = git_text("rev-parse", "--verify", "HEAD")
+    if not head or not COMMIT.fullmatch(head):
+        return None
+    if git_text("log", "-1", "--format=%an %ae") == f"ci {THROWAWAY_EMAIL}" and git_text("rev-list", "--count", "HEAD") == "1":
+        return None
+    return head
+
+
+def github_sha():
+    sha = os.environ.get("GITHUB_SHA", "")
+    return sha if COMMIT.fullmatch(sha) else None
+
+
+def pull_request_head():
+    """The last commit of the pull request that started this run, or None. GITHUB_SHA is then a merge made by GitHub."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+        return None
+    try:
+        sha = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["pull_request"]["head"]["sha"]
+        return sha if COMMIT.fullmatch(sha) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def os_release_system():
+    """ID and VERSION_ID of this computer, as `/etc/os-release` writes them."""
+    try:
+        text = Path("/etc/os-release").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    values = {}
+    for line in text.splitlines():
+        if "=" not in line or line.startswith("#"):
+            continue
+        key, _, raw = line.partition("=")
+        values[key] = raw.strip().strip('"')
+    ident, version = values.get("ID"), values.get("VERSION_ID")
+    if ident and version:
+        return f"{ident} {version}"
+    return None
+
+
+def git_head():
+    """The 40-character HEAD of this folder, or None when Git cannot say it."""
+    if not (ROOT / ".git").exists():
+        return None
+    head = git_text("rev-parse", "--verify", "HEAD")
+    if not head or not COMMIT.fullmatch(head):
+        return None
+    return head
+
+
+def say_identity():
+    """Print the commit and the system once, before the first test, in the form gate_ci reads."""
+    has_git = (ROOT / ".git").exists()
+    head = git_head()
+    git_commit = checkout_commit()
+    asked = github_sha()
+    # A Git folder is looked at in every case, also the throwaway one. A look that fails counts as changed.
+    if has_git:
+        changed = git_text("status", "--porcelain")
+        if changed is None or changed:
+            print(DIRTY, flush=True)
+    # A real checkout whose HEAD is not the commit this run was asked for is not known, never the other one.
+    # parts.yml checks out the last commit of a pull request itself, because main moves forward to exactly that one.
+    if git_commit and asked and git_commit not in (asked, pull_request_head()):
+        commit = None
+    elif git_commit:
+        commit = git_commit
+    elif has_git and head is None:
+        # Git is missing or cannot say HEAD, so GITHUB_SHA cannot stand for a folder Git should have named.
+        commit = None
+    else:
+        commit = asked
+    if commit:
+        print(f"=== commit {commit}", flush=True)
+    else:
+        print(UNKNOWN_COMMIT, flush=True)
+    system = os_release_system()
+    if system:
+        print(f"=== system {system}", flush=True)
+    else:
+        print(UNKNOWN_SYSTEM, flush=True)
+
+
 def main(words):
+    if words == ["identity"]:
+        say_identity()
+        return 0
     if words == ["inherit"]:
         unneeded, why = inherit()
         print(f"no tests needed: {unneeded}. {why}")
@@ -264,7 +377,9 @@ def main(words):
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("A part installs and removes programs with sudo. It runs only on GitHub or a throwaway machine.")
     # Several parts have the same names of steps, and packaging/gate_ci.py must know which of them this log is.
+    # The identity of this part is the first lines after that header.
     print(f"Part {words[1]} of ci.yml begins.", flush=True)
+    say_identity()
     with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as folder:
         return int(bool(run_steps(env, parts[words[1]], Path(folder))))
 

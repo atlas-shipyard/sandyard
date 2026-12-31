@@ -78,6 +78,52 @@
               ]
             }
           }
+        },
+        "agent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "passed",
+            "program",
+            "detail",
+            "advice",
+            "note"
+          ],
+          "properties": {
+            "name": {
+              "enum": [
+                "claude",
+                "codex",
+                "grok",
+                "omp"
+              ]
+            },
+            "passed": {
+              "type": "boolean"
+            },
+            "program": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "advice": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
         }
       }
     },

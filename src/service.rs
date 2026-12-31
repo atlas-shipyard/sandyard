@@ -437,6 +437,7 @@ fn cleanup_of(
         && let Some(cause) = memory_kill_cause(id, &state, slice_look, &look_path)?
         && let Some(mut record) = recovery_record
     {
+        let unwritten = unwritten_of_kill(cause, state.exit_ms(), &look_path);
         // Replace the locked record only after cleanup. A waiter on the old
         // inode sees nlink == 0. An interrupted write leaves the original intact.
         record.oom = Some(GroupKill {
@@ -454,6 +455,7 @@ fn cleanup_of(
                 id,
                 EndReason::MemoryLimitExceeded,
                 Some(cause),
+                unwritten,
                 None,
             )?;
         }
@@ -471,6 +473,7 @@ fn cleanup_of(
             id,
             reason.unwrap_or(EndReason::SupervisorError),
             result.and_then(|r| r.memory_cause),
+            None,
             None,
         )
     {
@@ -962,11 +965,6 @@ fn memory_kill_cause(
         .parent()
         .and_then(|slice| fs::read_to_string(slice.join("memory.events.local")).ok())
         .and_then(|raw| event_count(&raw, "oom "));
-    let exit_ms = if state.exit_monotonic_ms > 0 {
-        state.exit_monotonic_ms
-    } else {
-        crate::memory::monotonic_ms()
-    };
     Ok(classify_memory_kill(
         order,
         oomd_marked,
@@ -974,9 +972,17 @@ fn memory_kill_cause(
         unit_local_oom,
         slice_local_oom,
         look,
-        exit_ms,
+        state.exit_ms(),
         state.result == "oom-kill",
     ))
+}
+
+/// How much file data was not on the disk yet when Linux ended a yard at its own limit, if that was more
+/// than half of the limit. No other end is explained by it.
+fn unwritten_of_kill(cause: MemoryCause, exit_ms: u64, look_path: &Path) -> Option<u64> {
+    (cause == MemoryCause::OwnLimit)
+        .then(|| crate::memory::unwritten_at_the_end(look_path, exit_ms, OOM_WINDOW_MS))
+        .flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1237,6 +1243,14 @@ struct UnitState {
 impl UnitState {
     fn running(&self) -> bool {
         !matches!(self.active.as_str(), "inactive" | "failed" | "gone")
+    }
+
+    /// When the yard ended, on the clock of [`crate::memory::monotonic_ms`].
+    fn exit_ms(&self) -> u64 {
+        match self.exit_monotonic_ms {
+            0 => crate::memory::monotonic_ms(),
+            at => at,
+        }
     }
 
     fn killed(&self) -> bool {
@@ -1701,19 +1715,37 @@ fn probe_timeout(found: bool, memory: bool, unified: bool) -> Refusal {
     })
 }
 
-/// Starts a small service in the shared slice, as a yard would start, and hands its control group
-/// to `look`. It asks for no place below the shared limit, so a full limit is no missing
-/// protection. The kernel holds the service to that limit all the same.
+/// What one probe looks at in the control group of the test service.
+pub(crate) type Look<'a> = &'a dyn Fn(&Path, &YardLimits) -> SandyardResult<()>;
+
+/// [`probe_service_for`] with one probe, for tests that need such a service.
+#[cfg(test)]
 pub(crate) fn probe_service(
     kind: ProbeKind,
     rules: &crate::types::Rules,
     look: impl Fn(&Path, &YardLimits) -> SandyardResult<()>,
 ) -> SandyardResult<()> {
+    let look: Look<'_> = &look;
+    let [answer] = probe_service_for(rules, [(kind, look)]);
+    answer
+}
+
+/// Starts a small service in the shared slice, as a yard would start, and hands its control group
+/// to each of `looks`. It asks for no place below the shared limit, so a full limit is no missing
+/// protection. The kernel holds the service to that limit all the same.
+///
+/// Each probe has an answer of its own, in the order of `looks`. One that fails or has not looked
+/// when the time is over changes nothing about the others. Only what they share is the answer of
+/// all: a service that does not start, and an order to stop.
+pub(crate) fn probe_service_for<const N: usize>(
+    rules: &crate::types::Rules,
+    looks: [(ProbeKind, Look<'_>); N],
+) -> [SandyardResult<()>; N] {
     let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let number = format!("{}-{}", std::process::id(), since.as_nanos());
     let unit = format!("{}{number}.service", crate::budget::PROBE);
     let l = probe_limits();
-    launch_unit(
+    if let Err(e) = launch_unit(
         &unit,
         &l,
         0,
@@ -1722,13 +1754,16 @@ pub(crate) fn probe_service(
         rules,
         false,
         || (),
-    )?;
-    let result = (|| {
+    ) {
+        return std::array::from_fn(|_| Err(e.clone()));
+    }
+    let mut answers: [Option<SandyardResult<()>>; N] = std::array::from_fn(|_| None);
+    let ended: SandyardResult<()> = (|| {
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut found = false;
         let mut memory = false;
         let mut group = None;
-        let hangs = crate::check::planted(kind, "hangs");
+        let hangs = looks.map(|(kind, _)| crate::check::planted(kind, "hangs"));
         loop {
             asked_to_end()?;
             // systemd can name the group before sleep reaches main. Poll the files directly
@@ -1748,14 +1783,22 @@ pub(crate) fn probe_service(
                 if !present || !dir.ends_with(&unit) {
                     group = None;
                 } else if memory
-                    && !hangs
                     && fs::read_to_string(dir.join("main/cgroup.procs"))
                         .is_ok_and(|s| !s.trim().is_empty())
                 {
-                    if crate::check::planted(kind, "fails") {
-                        return Err(limits("Planted by a test."));
+                    for (((kind, look), hangs), answer) in looks.iter().zip(hangs).zip(&mut answers)
+                    {
+                        if hangs || answer.is_some() {
+                            continue;
+                        }
+                        *answer = Some(match crate::check::planted(*kind, "fails") {
+                            true => Err(limits("Planted by a test.")),
+                            false => look(dir, &l),
+                        });
                     }
-                    return look(dir, &l);
+                    if answers.iter().all(Option::is_some) {
+                        return Ok(());
+                    }
                 }
             }
             if Instant::now() >= deadline {
@@ -1768,24 +1811,38 @@ pub(crate) fn probe_service(
     })();
     // The slice ends with its last service. Between the two steps of somebody else's start, that
     // would take the limits away from the new yard, which then refuses itself.
-    let _starts = match crate::budget::hold_starts() {
-        Ok(lock) => lock,
-        // The service ends by itself after a few seconds.
-        Err(e) => return result.and(Err(e)),
-    };
-    // After a long wait it can have ended by itself.
-    let _ = manager("/usr/bin/systemctl", &["stop", &unit]);
-    result
+    let starts = crate::budget::hold_starts();
+    // Without the lock, the service ends by itself after a few seconds.
+    if starts.is_ok() {
+        // After a long wait it can have ended by itself.
+        let _ = manager("/usr/bin/systemctl", &["stop", &unit]);
+    }
+    answers.map(|answer| {
+        let answer = answer.unwrap_or_else(|| match &ended {
+            Err(e) => Err(e.clone()),
+            Ok(()) => Err(limits("Nobody has looked at the test service.")),
+        });
+        match &starts {
+            Ok(_) => answer,
+            Err(e) => answer.and(Err(e.clone())),
+        }
+    })
 }
 
-pub fn probe(rules: &crate::types::Rules) -> ProbeReport {
+/// The probe of the limits of a yard itself.
+fn look_at_own_limits(dir: &Path, l: &YardLimits) -> SandyardResult<()> {
+    // The probe runs sleep. Exercise delegation on its behalf.
+    arm_group(dir)?;
+    let mut expected = l.clone();
+    // With this, a debug test shows that a start really makes this look.
+    expected.max_processes += u32::from(crate::check::planted(ProbeKind::Limits, "differs"));
+    verify(dir, &expected, Layout::Yard)
+}
+
+fn own_limits_report(looked: SandyardResult<()>) -> ProbeReport {
     ProbeReport {
         kind: ProbeKind::Limits,
-        status: match probe_service(ProbeKind::Limits, rules, |dir, l| {
-            // The probe runs sleep. Exercise delegation on its behalf.
-            arm_group(dir)?;
-            verify(dir, l, Layout::Yard)
-        }) {
+        status: match looked {
             Ok(()) => ProbeStatus::Pass {
                 detail: "Verified user service limits.".into(),
             },
@@ -1795,6 +1852,20 @@ pub fn probe(rules: &crate::types::Rules) -> ProbeReport {
             },
         },
     }
+}
+
+/// The probes `limits` and `shared-limit`, on one test service: its own limits, and those of the
+/// slice that it stands in. The slice comes first, because that look only reads files. The other
+/// one changes the group of the service and asks systemd, which can take seconds.
+pub fn probe_limits_of_both(rules: &crate::types::Rules) -> [ProbeReport; 2] {
+    let shared = crate::budget::SliceProbe::new(rules);
+    let look_at_slice = |group: &Path, _: &YardLimits| shared.look(group);
+    let looks: [(ProbeKind, Look<'_>); 2] = [
+        (ProbeKind::SharedLimit, &look_at_slice),
+        (ProbeKind::Limits, &look_at_own_limits),
+    ];
+    let [slice, own] = probe_service_for(rules, looks);
+    [own_limits_report(own), shared.report(slice)]
 }
 
 #[cfg(test)]
@@ -2321,6 +2392,82 @@ mod tests {
         assert!(!look.exists() && !stage.exists());
         assert_eq!(asks(), None);
         assert_eq!(logged_memory_death(&paths, &id), Some(why));
+    }
+
+    /// `limits` and `shared-limit` look at one service. What one finds changes nothing for the other.
+    #[test]
+    fn two_looks_at_one_service_have_answers_of_their_own() {
+        let rules = crate::types::Rules::default();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let right = |dir: &Path, _: &YardLimits| -> SandyardResult<()> {
+            seen.borrow_mut().push(dir.to_owned());
+            Ok(())
+        };
+        let wrong = |dir: &Path, l: &YardLimits| -> SandyardResult<()> {
+            right(dir, l)?;
+            Err(limits("wrong"))
+        };
+        for passes in [[true, true], [true, false], [false, true], [false, false]] {
+            seen.borrow_mut().clear();
+            let [slice, own] = passes.map(|passes| -> Look<'_> {
+                match passes {
+                    true => &right,
+                    false => &wrong,
+                }
+            });
+            let looks = [(ProbeKind::SharedLimit, slice), (ProbeKind::Limits, own)];
+            let answers = probe_service_for(&rules, looks);
+            assert_eq!(answers.each_ref().map(|a| a.is_ok()), passes);
+            // Each has looked once, and at the same group.
+            let seen = seen.borrow();
+            assert!(seen.len() == 2 && seen[0] == seen[1], "{seen:?}");
+        }
+    }
+
+    /// The same service for both probes. Each limit is expected wrong once, and only then the look
+    /// that is for it says no.
+    #[test]
+    fn each_limit_on_the_one_service_is_missed_by_its_own_probe() {
+        let rules = crate::types::Rules::default();
+        type Change = (&'static str, fn(&mut YardLimits));
+        let changes: [Change; 5] = [
+            ("memory.max expected", |l| l.memory_bytes += 1 << 20),
+            ("memory.low expected", |l| {
+                l.guaranteed_memory_bytes = Some(10 << 20);
+            }),
+            ("pids.max expected", |l| l.max_processes += 1),
+            ("cpu.max expected", |l| l.cpu_quota_percent += 10),
+            ("RuntimeMaxUSec expected", |l| l.runtime_limit_secs += 1),
+        ];
+        let own = |dir: &Path, l: &YardLimits| -> SandyardResult<()> {
+            // Before the group is prepared, its own kill as a group is missing.
+            assert!(verify(dir, l, Layout::Yard).is_err());
+            for (said, change) in changes {
+                let mut other = l.clone();
+                change(&mut other);
+                let refused = look_at_own_limits(dir, &other).unwrap_err();
+                assert!(refused.message.contains(said), "{said}: {refused}");
+            }
+            look_at_own_limits(dir, l)
+        };
+        let shared = |dir: &Path, _: &YardLimits| -> SandyardResult<()> {
+            let slice = dir.parent().unwrap();
+            let right = crate::budget::limits(&rules)?;
+            let mut memory = right.clone();
+            memory.max_memory_bytes += 1 << 20;
+            let refused = crate::budget::verify(slice, &memory).unwrap_err();
+            assert!(refused.message.contains("memory.max"), "{refused}");
+            let mut cpu = right.clone();
+            cpu.cpu_quota_percent = Some(right.cpu_quota_percent.map_or(50, |now| now + 1));
+            let refused = crate::budget::verify(slice, &cpu).unwrap_err();
+            assert!(refused.message.contains("cpu.max"), "{refused}");
+            crate::budget::verify(slice, &right)
+        };
+        let looks: [(ProbeKind, Look<'_>); 2] =
+            [(ProbeKind::SharedLimit, &shared), (ProbeKind::Limits, &own)];
+        for answer in probe_service_for(&rules, looks) {
+            answer.unwrap();
+        }
     }
 
     #[test]
@@ -3301,6 +3448,31 @@ finally:
         // But Linux has ended a program for memory.
         let oom = classify_memory_kill(taken, false, false, Some(0), Some(5), None, 10_000, true);
         assert_eq!(oom, Some(MemoryCause::Unknown));
+    }
+
+    /// File data explains only an end at the yard's own limit, and only when the watch has just seen it.
+    #[test]
+    fn unwritten_file_data_belongs_to_an_end_at_the_own_limit_only() {
+        use MemoryCause::*;
+        let folder = tempfile::tempdir().unwrap();
+        let look = folder.path().join("run.look");
+        let of = |cause, exit_ms| unwritten_of_kill(cause, exit_ms, &look);
+        assert_eq!(of(OwnLimit, 9_100), None);
+        fs::write(&look, "0 0 1 9000\n7 0\n300 9000\n").unwrap();
+        assert_eq!(of(OwnLimit, 9_100), Some(300));
+        assert_eq!(of(OwnLimit, 9_000 + OOM_WINDOW_MS), Some(300));
+        assert_eq!(of(OwnLimit, 9_001 + OOM_WINDOW_MS), None);
+        for other in [
+            ForOtherYards,
+            ForComputer,
+            BeforeMemoryGuard,
+            SharedLimit,
+            MemoryGuard,
+            Computer,
+            Unknown,
+        ] {
+            assert_eq!(of(other, 9_100), None, "{other:?}");
+        }
     }
 
     /// The same after a cleanup that was cut off.

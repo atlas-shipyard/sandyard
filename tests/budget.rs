@@ -35,6 +35,12 @@ fn ctl(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+/// The probe `shared-limit`, as a start makes it.
+fn shared_limit_probe(rules: &Rules) -> ProbeReport {
+    let [_, shared] = sandyard::service::probe_limits_of_both(rules);
+    shared
+}
+
 fn plan(lab: &Lab) -> Plan {
     let mut p = lab.plan("echo ready; sleep 90");
     p.shared = Some(1024 << 20);
@@ -161,7 +167,7 @@ fn many_starts_in_a_row_do_not_wait_for_the_slice_to_end() {
     let mut empty = 0;
     for number in 0..40 {
         let began = Instant::now();
-        let report = sandyard::budget::probe(&Rules::default());
+        let report = shared_limit_probe(&Rules::default());
         let took = began.elapsed();
         let passed = matches!(report.status, ProbeStatus::Pass { .. });
         assert!(passed, "{number}, {empty} times empty: {report:?}");
@@ -186,7 +192,7 @@ fn a_slice_of_somebody_else_is_never_stopped() {
     let Some((_alone, _lab)) = alone() else {
         return;
     };
-    let probe = || sandyard::budget::probe(&Rules::default());
+    let probe = || shared_limit_probe(&Rules::default());
     let state = |unit: &str| ctl(&["show", unit, "-p", "ActiveState", "--value"]);
     let busy = "Cannot replace a busy or configured sandyard.slice.";
     // The name of the first service is like one of a yard. The second one is unknown.
@@ -243,7 +249,7 @@ fn a_start_waits_for_what_a_killed_start_has_left_in_the_slice() {
         .status();
     assert!(started.unwrap().success());
     let shown = ctl(&["show", "sandyard.slice", "-p", "Transient,MemoryMax"]);
-    let report = sandyard::budget::probe(&Rules::default());
+    let report = shared_limit_probe(&Rules::default());
     if !report.is_passed() {
         for unit in [&*unit, "sandyard.slice"] {
             let stop = ["--user", "stop", unit];
@@ -295,7 +301,7 @@ fn a_file_that_an_earlier_version_left_does_not_stop_the_starts() {
             fs::remove_file(&file).unwrap();
         }
         let named = ctl(&["show", "sandyard.slice", "-p", "DropInPaths", "--value"]);
-        let report = sandyard::budget::probe(&Rules::default());
+        let report = shared_limit_probe(&Rules::default());
         let is_there = file.exists();
         if !report.is_passed() {
             ctl(&["stop", "sandyard.slice"]);
@@ -716,8 +722,8 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     // Flush dirty pages left by earlier work so `usable` and `available` agree, then size the
     // yard from `usable` (the same figure `Free::of` checks).
     everything_is_written();
-    let (_, usable_before) = free_mib();
-    let size = format!("{}M", usable_before - 512);
+    let (_, usable) = free_mib();
+    let size = format!("{}M", usable - 512);
     let start = || {
         let words = [
             "--memory",
@@ -732,6 +738,8 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     };
     let (code, out, err) = start();
     assert_eq!((code, &*out), (Some(0), "in\n"), "{err}");
+    // Only now, so that the wait below is for the memory of the holder and not for that of the yard before.
+    let (_, usable_before) = free_mib();
     let holder = Path::new("/dev/shm").join(format!("sandyard-test-{}", std::process::id()));
     let holder = Filled::new(holder, 1024);
     let refused = start();
@@ -799,7 +807,7 @@ fn one_place_for_two_starts_and_recovery_after_death() {
     let Some((_alone, lab)) = alone() else { return };
     // Emulate a slice left by earlier releases in this disposable user manager.
     ctl(&["start", "sandyard.slice"]);
-    let report = sandyard::budget::probe(&Rules::default());
+    let report = shared_limit_probe(&Rules::default());
     assert!(report.is_passed(), "{report:?}");
     gone();
     let mut first = lab.start(&plan(&lab));

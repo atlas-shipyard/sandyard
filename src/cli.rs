@@ -163,6 +163,10 @@ pub enum Command {
         /// Give one report with every check and its advice.
         #[arg(long)]
         json: bool,
+
+        /// Say too whether a new yard can start this agent, and from where. The agent is not started, and its sign-in is not looked at.
+        #[arg(long, value_name = "NAME")]
+        agent: Option<PresetKind>,
     },
 
     /// Try which promises of Sandyard hold on this computer today.
@@ -427,6 +431,12 @@ pub enum Command {
         action: ModelAction,
     },
 
+    /// Choose the folders with programs that every yard can read.
+    Tools {
+        #[command(subcommand)]
+        action: ToolsAction,
+    },
+
     /// Delete a yard, with its copies, checkpoints and sign-ins. The logs stay.
     Delete {
         /// Only this instance of the named yard, or what is left of its removal.
@@ -602,6 +612,19 @@ pub enum PushAction {
     },
 }
 
+/// `sandyard tools`.
+#[derive(Debug, Subcommand)]
+pub enum ToolsAction {
+    /// Let every yard read these folders from its next start, for example the one of an agent. Shows
+    /// what they hold and asks you, so it needs a terminal. To take a folder out again, delete it from
+    /// `tool_dirs` in the settings file.
+    Add {
+        /// A folder with programs. It is shown read-only, with everything below it.
+        #[arg(value_name = "FOLDER", required = true)]
+        folders: Vec<PathBuf>,
+    },
+}
+
 /// `sandyard key`.
 #[derive(Debug, Subcommand)]
 pub enum KeyAction {
@@ -628,7 +651,7 @@ pub enum KeyAction {
         /// A project that may use the key. Can be given again. Needed for a new key, an unassigned key, and a key whose secret is gone. Any other key keeps its projects, and these are added.
         #[arg(long = "project", value_name = "FOLDER")]
         projects: Vec<PathBuf>,
-        /// The name of the key.
+        /// The name of the key: up to 63 letters, digits, `.`, `_` and `-`, with a letter or digit at both ends. A new name is refused if another key already gives its variable.
         #[arg(value_name = "NAME")]
         name: String,
 
@@ -804,7 +827,7 @@ pub fn parse_and_dispatch() -> i32 {
             match Cli::try_parse() {
                 Ok(Cli {
                     command:
-                        Command::Check { json: true }
+                        Command::Check { json: true, .. }
                         | Command::Prove { json: true, .. }
                         | Command::Key {
                             action: KeyAction::Ls { json: true },
@@ -1272,6 +1295,7 @@ fn believes(command: &Command) -> bool {
         | Command::Push { .. }
         | Command::Key { .. }
         | Command::Model { .. }
+        | Command::Tools { .. }
         | Command::Delete { force: false, .. }
         | Command::Setup { remove: false } => true,
         Command::Stop { .. }
@@ -1299,7 +1323,7 @@ fn dispatch_with_output(
 ) -> SandyardResult<i32> {
     // Before a check, a proof, a setup, a start or a preview asks, changes or starts anything.
     match &cli.command {
-        Command::Check { json: true } | Command::Prove { json: true, .. } => {
+        Command::Check { json: true, .. } | Command::Prove { json: true, .. } => {
             if let Err(refusal) = refuse_wsl_from(signs) {
                 return crate::json_commands::refused_to(stdout, refusal);
             }
@@ -1320,7 +1344,7 @@ fn dispatch_with_output(
                 ));
             }
         }
-        Command::Check { json: false }
+        Command::Check { json: false, .. }
         | Command::Prove { json: false, .. }
         | Command::Run { .. }
         | Command::Setup { remove: false } => {
@@ -1346,7 +1370,7 @@ fn dispatch_with_output(
                 ))
             }
             Command::Prune { json, .. } => Ok(refuse_prune(refusal, *json, stderr)),
-            Command::Check { json: true }
+            Command::Check { json: true, .. }
             | Command::Prove { json: true, .. }
             | Command::Delete { json: true, .. }
             | Command::Result { json: true, .. }
@@ -1479,11 +1503,8 @@ fn dispatch_with_output(
             crate::project_settings::run_approve(paths, project.as_deref(), action.action())
         }
         Command::Sync { place } => crate::sync::run_sync(paths, place.project(), place.yard()),
-        Command::Check { json: true } => crate::json_commands::check(paths),
-        Command::Check { json: false } => {
-            let report = check::run_check_command(paths)?;
-            Ok(check_status(&report))
-        }
+        Command::Check { json: true, agent } => crate::json_commands::check(paths, agent),
+        Command::Check { json: false, agent } => check::run_check_command(paths, agent),
         Command::Prove {
             json: true,
             server,
@@ -1745,6 +1766,9 @@ fn dispatch_with_output(
             }
             Ok(0)
         }
+        Command::Tools {
+            action: ToolsAction::Add { folders },
+        } => crate::tools::add::run(paths, &folders),
         Command::Model { action } => {
             match action {
                 ModelAction::Add {
@@ -2235,7 +2259,9 @@ mod tests {
             ],
             &["sandyard", "run", "claude", "--", "-p", "hello"],
             &["sandyard", "check"],
+            &["sandyard", "check", "--agent", "claude", "--json"],
             &["sandyard", "allow", "registry.npmjs.org"],
+            &["sandyard", "tools", "add", "--", "/a", "/b c"],
             &["sandyard", "allow", "--global", "example.com:8443"],
             &["sandyard", "admit", ".env"],
             &["sandyard", "diff"],
@@ -2371,6 +2397,7 @@ mod tests {
         }
 
         assert!(parse_args(["sandyard", "check", "--project", "."]).is_err());
+        assert!(parse_args(["sandyard", "check", "--agent", "vim"]).is_err());
         // Each of these is a mistake of the command line, and not a command that is not built.
         for bad in [
             &["sandyard", "delete", "--json"][..],
@@ -2541,6 +2568,7 @@ mod tests {
             reason: EndReason::CommandExited,
             memory_cause: None,
             memory_held: None,
+            memory_unwritten: None,
             exit_code: Some(1),
             signal: None,
             nono_audit: NonoAuditStatus::Intact,
@@ -2571,6 +2599,7 @@ mod tests {
                 reason: EndReason::CommandExited,
                 memory_cause: None,
                 memory_held: None,
+                memory_unwritten: None,
                 exit_code: Some(expected),
                 signal: None,
                 nono_audit: NonoAuditStatus::Intact,

@@ -49,6 +49,28 @@ code, pre { font-family: var(--mono); font-size: .92em }
 }
 .copy:hover { background: #234854; border-color: #a8e9c7 }
 .copy:focus-visible { outline-color: #ffce83; outline-offset: 2px }
+.os-tabs { position: relative; display: flex; flex-wrap: wrap; gap: 0 8px; align-items: flex-end; min-width: 0; margin: 24px 0 }
+.os-tabs > input[type="radio"] { position: absolute; top: 0; left: 0; opacity: 0; width: 1px; height: 1px; pointer-events: none }
+.os-tabs > label {
+  order: 0; cursor: pointer; padding: 9px 16px; border: 1px solid var(--rule); border-bottom: 0;
+  border-radius: 9px 9px 0 0; background: var(--panel); color: var(--text);
+  font: 750 15px/1.3 Manrope, sans-serif;
+}
+.os-tabs > label:hover { color: var(--ink) }
+.os-tabs > input[type="radio"]:checked + label {
+  background: var(--shell); color: #fffbe9; border-color: light-dark(var(--shell), #2b4549);
+  position: relative; z-index: 1; margin-bottom: -1px; padding-bottom: 10px; box-shadow: inset 0 3px #89e2b7;
+}
+.os-tabs > input[type="radio"]:focus-visible + label { outline: solid 3px var(--green); outline-offset: 2px }
+.os-panel { order: 1; display: none; flex: 1 0 100%; width: 100%; min-width: 0 }
+#os-ubuntu:checked ~ .os-panel[data-os="ubuntu"],
+#os-debian:checked ~ .os-panel[data-os="debian"],
+#os-arch:checked ~ .os-panel[data-os="arch"] { display: block }
+.os-panel > h3:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); margin: 0 }
+.os-tabs .os-panel pre { margin-top: 0; border-top-left-radius: 0; white-space: pre-wrap; overflow-wrap: anywhere }
+/* A second block, below a note, is not joined to the tabs. */
+.os-tabs .os-panel p ~ * pre, .os-tabs .os-panel p ~ pre { margin-top: 12px; border-top-left-radius: 10px }
+.os-note { font-size: 14px; margin: 12px 0 0 }
 .hills { height: clamp(96px, 11vw, 200px); overflow: hidden; background: center bottom/100% 100% no-repeat var(--ridge); image-rendering: pixelated }
 .hills div { height: 100%; background: center bottom/100% 100% no-repeat var(--forest) }
 .hills { --ridge: url(ridge.png); --forest: url(hills.png) }

@@ -65,6 +65,12 @@ pub fn shell_name(name: &[u8]) -> String {
     }
 }
 
+/// Whether a screen shows every letter of this name, so that it is the name that a reader takes it for.
+/// A space in it is no hindrance.
+pub(crate) fn is_plain_name(name: &[u8]) -> bool {
+    std::str::from_utf8(name).is_ok_and(|name| !name.chars().any(|c| c != ' ' && is_unseen(c)))
+}
+
 /// Dash does not know these quotes, and `\'` would end them there. With `\x27` it gets another word,
 /// but one word, and nothing in it becomes a command.
 fn dollar_quoted(name: &[u8]) -> String {
@@ -125,6 +131,24 @@ mod tests {
             let said = std::process::Command::new("bash").args(echo).output();
             assert_eq!(said.unwrap().stdout, name, "{word}");
         }
+    }
+
+    #[test]
+    fn a_name_is_plain_only_if_everything_in_it_is_seen() {
+        for name in ["/home/you/.local/bin", "/a b/it's \"q\" \\", "/Grüße 漢字"] {
+            assert!(is_plain_name(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "/a\nb",
+            "/a\tb",
+            "/\x1b[2J",
+            "/a\u{202e}b",
+            "/a\u{200b}b",
+            "/a\u{a0}b",
+        ] {
+            assert!(!is_plain_name(name.as_bytes()), "{name:?}");
+        }
+        assert!(!is_plain_name(b"/a\xffb"));
     }
 
     #[test]

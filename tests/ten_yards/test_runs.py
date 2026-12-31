@@ -1142,7 +1142,7 @@ class Timetable(unittest.TestCase):
                 tapes, info = tape.make(run["seconds"], self.LINE, run["seed"], run["speed"])
                 self.assertEqual(len(tapes), 10)
                 together = [sum(points[i].anon_mib + points[i].shmem_mib for points in tapes) for i in range(len(tapes[0]))]
-                self.assertLess(max(together) + 10 * tape.YARD_ITSELF_MIB, self.LINE * 0.86)
+                self.assertLess(max(together) + 10 * tape.PLANNED_ITSELF_MIB, self.LINE * 0.86)
                 self.assertEqual(tapes[0][-1].time_s, run["seconds"])
                 self.assertGreaterEqual(sum(info["large_builds_of_each"]), 3)
                 if run["seconds"] == 7200:

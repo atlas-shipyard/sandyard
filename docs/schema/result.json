@@ -79,7 +79,7 @@
           "description": "Whether your branch on this computer has head_commit now, whoever has brought it there. A squash or a rebase makes other commits, so it stays false after them. null when Sandyard cannot tell, for example because Git cannot read the history, or because your project has only a part of it and head_commit is not in that part."
         },
         "not_committed": {
-          "description": "What is in the agent's copy and in no commit, in the numbers of `sandyard diff --json`. If this is null, a successful `sandyard diff` says why. When up_to_date is false, the agent needs your present commit first.",
+          "description": "Uncommitted work in the agent's copy. The file counts match those in `sandyard diff --json`. If this is null, a successful `sandyard diff` says why. When up_to_date is false, the agent needs your present commit first.",
           "type": [
             "object",
             "null"
@@ -115,7 +115,7 @@
             },
             "unfinished": {
               "type": "boolean",
-              "description": "The agent is in the middle of a merge, a rebase or the like."
+              "description": "The agent is in the middle of a merge, a rebase or the like. Both `result` and `task` also set this to true when Git still has commits to apply or has put changes aside for a merge. `diff` does not show these two states on their own."
             },
             "ignored": {
               "type": "integer",

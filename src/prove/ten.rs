@@ -1023,6 +1023,25 @@ mod tests {
         assert!(refusal.message.contains("may use 39936 MiB"), "{refusal}");
     }
 
+    /// Also when nobody stops the greedy yard, the ten together pass the line clearly and stay below the hard limit.
+    #[test]
+    fn the_greedy_yard_passes_the_line_and_stays_below_the_hard_limit() {
+        // Measured: what each of the ten holds beside its program, in MiB. See `ITSELF_MIB`.
+        for itself in [16, 18] {
+            for limit in [1600, 1950, 3950, 7950] {
+                let sizes = Sizes::of(limit, (limit / 10).min(768), 15_900).unwrap();
+                let Order::Grow { most, .. } = sizes.grow() else {
+                    panic!("{sizes:?}");
+                };
+                let quiet = sizes.quiet - ITSELF_MIB + itself;
+                let all = 9 * quiet + most + itself;
+                let what = format!("{all} MiB with {itself} MiB for each yard, {sizes:?}");
+                assert!(all * 100 >= sizes.line * 103, "{what}");
+                assert!(all < sizes.limit, "{what}");
+            }
+        }
+    }
+
     #[test]
     fn a_look_sees_when_others_need_the_memory_and_when_it_sees_nothing() {
         let folder = tempfile::tempdir().unwrap();

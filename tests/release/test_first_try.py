@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -39,8 +40,100 @@ runner = _load("sandyard_first_try_tested", ROOT / "packaging" / "first_try.py")
 release = _load("sandyard_release_for_first_try", ROOT / "packaging" / "release.py")
 gate_ci = _load("sandyard_gate_ci_tested", ROOT / "packaging" / "gate_ci.py")
 
+# Automatic maintenance stays off in every test that starts Git.
+GIT = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+WITH_NAME_RE = re.compile(r"""with_name\(\s*["']([A-Za-z0-9_.-]+\.(?:py|tsv|json))["']\s*\)""")
+LOAD_SIBLING_RE = re.compile(r"""_load_sibling\(\s*["'][^"']+["']\s*,\s*["']([^"']+)["']\s*\)""")
+PARENTS_PACKAGING_RE = re.compile(
+    r"""parents\[2\]\s*/\s*["']packaging["']\s*/\s*["']([^"']+)["']"""
+)
+ROOT_AGENTS_RE = re.compile(
+    r"""ROOT\s*/\s*["']tests["']\s*/\s*["']next_start_loads["']\s*/\s*["']([^"']+)["']"""
+)
+DOC_PAGE_RE = re.compile(r"docs/[A-Za-z0-9_.-]+\.md")
+
+
+def files_a_tool_loads(path: Path, seen: set[Path] | None = None) -> set[str]:
+    """Repo files this tool loads or names, and the same for each Python file it loads."""
+    seen = set() if seen is None else seen
+    path = path.resolve()
+    if path in seen or not path.is_file():
+        return set()
+    seen.add(path)
+    text = path.read_text(encoding="utf-8")
+    found: set[str] = set()
+    here = path.parent
+    for name in WITH_NAME_RE.findall(text):
+        found.add(str((here / name).relative_to(ROOT)))
+    for name in LOAD_SIBLING_RE.findall(text):
+        found.add(str((here / name).relative_to(ROOT)))
+    for name in PARENTS_PACKAGING_RE.findall(text):
+        found.add(f"packaging/{name}")
+    for name in ROOT_AGENTS_RE.findall(text):
+        found.add(f"tests/next_start_loads/{name}")
+    if path.parent == ROOT / "packaging":
+        found.update(DOC_PAGE_RE.findall(text))
+        if "packaging/install.sh" in text:
+            found.add("packaging/install.sh")
+    if re.search(r"^import evidence\b", text, re.M):
+        found.add("packaging/evidence.py")
+    for rel in list(found):
+        if rel.endswith(".py"):
+            found.update(files_a_tool_loads(ROOT / rel, seen))
+    return found
+
+
+def real_part_run_steps() -> dict[str, list[str]]:
+    """The run steps of each part of the real ci.yml, without uses and without if."""
+    parts_mod = _load("sandyard_ci_parts_for_public_log", ROOT / "tests" / "ci" / "parts.py")
+    _env, yaml_steps = parts_mod.the_job((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    planned = parts_mod.plan(yaml_steps)
+    return {
+        part: [step["name"] for step in planned[part] if "uses" not in step and not step.get("if")]
+        for part in parts_mod.PARTS
+    }
+
+
+def real_whole_steps() -> list[str]:
+    parts_mod = _load("sandyard_ci_parts_for_whole_steps", ROOT / "tests" / "ci" / "parts.py")
+    _env, yaml_steps = parts_mod.the_job((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    return [step["name"] for step in yaml_steps if not step.get("if")]
+
+
+def write_public_log(
+    path: Path,
+    commit: str,
+    *,
+    system: str = "ubuntu-24.04",
+    green: bool = True,
+    parts: tuple[str, ...] | None = None,
+    drop_step: tuple[str, str] | None = None,
+) -> Path:
+    """A six-part GitHub log that gate_ci can read. It asks no server."""
+    ident, _, version = system.partition("-")
+    wanted = parts or ("checks", "walls", "prove", "memory", "tasks", "yards")
+    steps_of = real_part_run_steps()
+    lines = [
+        f'check ({system})\tEvery part has passed\t2026-12-30T08:00:00.0000000Z All parts together: '
+        + ("success." if green else "failure.")
+    ]
+    for part in wanted:
+        lines.append(f"Part {part} ({system})\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z Part {part} of ci.yml begins.")
+        lines.append(f"Part {part} ({system})\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z === commit {commit}")
+        lines.append(f"Part {part} ({system})\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z === system {ident} {version}")
+        names = list(steps_of[part])
+        if drop_step is not None and drop_step[0] == part:
+            names = [name for name in names if name != drop_step[1]]
+        for name in names:
+            lines.append(
+                f"Part {part} ({system})\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z ok, exit code 0, 1 s: {name}"
+            )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 COMMIT = "a" * 40
-TOOL_COMMIT = "c" * 40
+TOOL_COMMIT = "c" * 64
 OTHER_COMMIT = "b" * 40
 SOURCE_DIGEST = "d" * 40
 ARCHIVE_SHA = "1" * 64
@@ -465,6 +558,21 @@ class FirstTryJudgeTests(unittest.TestCase):
         next(s for s in recs["ubuntu-24.04"]["steps"] if s["name"] == "install")["returncode"] = 127
         self.assertFalse(self.judge_ok(self.write_set(recs))[0])
 
+    def test_a_forty_character_first_try_commit_is_refused(self) -> None:
+        rec = make_record("ubuntu-24.04", first_try_commit="a" * 40)
+        _system, errors = judge.validate_record(
+            rec,
+            expected_commit=COMMIT,
+            expected_archive_sha256=ARCHIVE_SHA,
+            expected_install_sha256=INSTALL_SHA,
+            expected_previous_version=PREV_VERSION,
+            expected_previous_sha256=PREV_ARCHIVE_SHA,
+            expected_source_digest=SOURCE_DIGEST,
+            max_age_days=3,
+            now=FIXED_NOW,
+        )
+        self.assertTrue(any("first_try_commit must be the 64-char digest" in error for error in errors), errors)
+
 
 class FirstTryRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -499,6 +607,48 @@ class FirstTryRunnerTests(unittest.TestCase):
             ])
         self.assertEqual(code, 1)
         self.assertIn("not empty", err.getvalue())
+
+    def test_the_tool_revision_is_the_digest_of_its_files(self) -> None:
+        digest = runner.running_tool_digest()
+        self.assertEqual(
+            digest,
+            judge.tool_digest_of({
+                judge.SCRIPT_PATH: (ROOT / "packaging" / "first_try.py").read_bytes(),
+                judge.JUDGE_PATH: (ROOT / "packaging" / "first_try_judge.py").read_bytes(),
+            }),
+        )
+        self.assertEqual(len(digest), 64)
+        other = self.base / "other-repo"
+        other.mkdir()
+        subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=other, check=True)
+        (other / "README.md").write_text("other\n", encoding="utf-8")
+        subprocess.run([*GIT, "add", "README.md"], cwd=other, check=True)
+        subprocess.run(
+            [*GIT, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "other"],
+            cwd=other,
+            check=True,
+        )
+        head = subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=other, text=True).strip()
+        self.assertNotEqual(digest, head)
+        self.assertEqual(runner.running_tool_digest(), digest)
+
+    def test_a_tool_commit_that_is_not_the_running_digest_is_refused(self) -> None:
+        archive, _ = make_fake_archive(self.base)
+        out_dir = self.base / "out-tool-commit"
+        work_dir = self.base / "work-tool-commit"
+        err = io.StringIO()
+        with mock.patch.object(runner, "check_host_tools"), redirect_stderr(err):
+            code = runner.main([
+                "--archive", str(archive),
+                "--commit", COMMIT,
+                "--tool-commit", "0" * 64,
+                "--previous-version", PREV_VERSION,
+                "--previous-sha256", PREV_ARCHIVE_SHA,
+                "--out", str(out_dir),
+                "--work-dir", str(work_dir),
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn("--tool-commit must be the digest of the running first_try.py and first_try_judge.py files", err.getvalue())
 
     def test_gpg_never_touches_user_gnupg(self) -> None:
         calls: list[tuple[tuple, dict]] = []
@@ -774,11 +924,10 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         self.c_full = git_run(self.repo, "rev-parse", "HEAD")
         git_run(self.repo, "tag", "v0.6.0")
 
-        # Advance to 0.7.0 with only version bumps + narrow ordinary change (LICENSE + curves.txt) + last-full pin.
+        # Advance to 0.7.0 with only version bumps + last-full pin. curves.txt stays, because a change of it is a program change.
         (self.repo / "Cargo.toml").write_text('[package]\nname = "sandyard"\nversion = "0.7.0"\n', encoding="utf-8")
         (self.repo / "Cargo.lock").write_text('[[package]]\nname = "sandyard"\nversion = "0.7.0"\n', encoding="utf-8")
         (self.repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.7.0\n\n- Fast release.\n", encoding="utf-8")
-        (self.repo / "src/prove/curves.txt").write_text("curve v2\n", encoding="utf-8")
         (self.repo / "packaging/last-full-release.txt").write_text(
             f"# Last full release\n0.6.0 {PREV_ARCHIVE_SHA} {self.c_full}\n",
             encoding="utf-8",
@@ -817,11 +966,15 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         folder = self.base / f"ft-{len(list(self.base.iterdir()))}"
         folder.mkdir()
         src = self.source1 if source is None else source
+        tool_digest = judge.tool_digest_of({
+            name: subprocess.check_output([*GIT, "-C", str(self.repo), "show", f"{tool_commit}:{name}"])
+            for name in judge.TOOL_FILES
+        })
         for system in judge.REQUIRED_SYSTEMS:
             rec = make_record(
                 system,
                 commit=commit,
-                first_try_commit=tool_commit,
+                first_try_commit=tool_digest,
                 source_digest=src,
                 install_sha=self.install_sha,
                 previous_version=prev_version,
@@ -1067,6 +1220,20 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
             )
         self.assertIn("refuses --table", str(ctx4.exception))
 
+        with self.assertRaises(release.ReleaseError) as ctx5:
+            release.run_release(
+                repo=self.repo,
+                auto_path=self.repo / "a.json",
+                out_dir=self.base / "out",
+                rehearsal=True,
+                expected_commit=self.c1,
+                fast=True,
+                first_try_dir=ft,
+                gate_path=gate,
+                previous_sha256=PREV_ARCHIVE_SHA,
+            )
+        self.assertIn("--fast requires --public-run NUMBER and --public-log FILE", str(ctx5.exception))
+
     def test_base_pinning_from_file_and_git_tags(self) -> None:
         ver, sha, tag_commit = release.read_last_full_release(self.repo, self.c1, "0.7.0")
         self.assertEqual((ver, sha, tag_commit), ("0.6.0", PREV_ARCHIVE_SHA, self.c_full))
@@ -1188,6 +1355,8 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
                 first_try_dir=ft,
                 gate_path=gate,
                 previous_sha256=PREV_ARCHIVE_SHA,
+                public_run="52962906082",
+                public_log=write_public_log(self.base / "public-09.log", c9),
             )
         self.assertIn("0.7.x, 0.8.x", str(ctx.exception))
 
@@ -1309,6 +1478,26 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
                 now=FIXED_NOW,
             )
         self.assertIn("offline_tools_used", str(ctx_off.exception))
+
+    def test_first_try_results_made_by_other_tool_files_are_refused(self) -> None:
+        ft = self.write_five(self.c1, self.c1)
+        for path in ft.glob("*.json"):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["first_try_commit"] = "1" * 64
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaises(release.ReleaseError) as ctx:
+            release.validate_first_try_results(
+                self.repo,
+                self.c1,
+                self.built,
+                self.install_sha,
+                ft,
+                "0.6.0",
+                PREV_ARCHIVE_SHA,
+                expected_version="0.7.0",
+                now=FIXED_NOW,
+            )
+        self.assertIn("are not the files that ran", str(ctx.exception))
 
     def test_gate_validation_checks_ci_and_independent_reader_families(self) -> None:
         g_ok = release.parse_gate_results(self.write_gate(self.c1))
@@ -1435,13 +1624,32 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
             release.validate_gate_results(self.repo, self.c1, g_failed_ci, protected_changed=False)
 
         g_stale_ci = release.parse_gate_results(self.write_gate(self.c1, ci_commit=self.c_full))
-        with self.assertRaises(release.ReleaseError):
+        with self.assertRaisesRegex(release.ReleaseError, "the complete check is for"):
             release.validate_gate_results(self.repo, self.c1, g_stale_ci, protected_changed=False)
+
+    def commit_real_ci(self) -> str:
+        (self.repo / "tests" / "ci").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github/workflows/ci.yml").write_text(
+            (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (self.repo / "tests/ci/parts.py").write_text(
+            (ROOT / "tests/ci/parts.py").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (self.repo / "packaging/evidence.py").write_text(
+            (ROOT / "packaging/evidence.py").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        git_run(self.repo, "add", ".github/workflows/ci.yml", "tests/ci/parts.py", "packaging/evidence.py")
+        git_run(self.repo, "commit", "-qm", "real ci.yml and parts.py")
+        return git_run(self.repo, "rev-parse", "HEAD")
 
     def test_run_release_fast_end_to_end_rehearsal_exits_4_and_real_exits_0(self) -> None:
         now_utc = datetime.now(timezone.utc)
+        released = self.commit_real_ci()
+        self.c1 = released
+        self.source1 = release.evidence.source_digest(self.repo, self.c1)
+        self.built = release.replace(self.built, commit=self.c1, source=self.source1)
         ft = self.write_five(self.c1, self.c1, now=now_utc)
-        gate = self.write_gate(self.c1)
+        gate = self.write_gate(self.c1, ci_24_steps=real_whole_steps(), ci_26_steps=real_whole_steps())
         a24 = self.write_auto_json(
             "auto-24.json", "ubuntu", "24.04", "Ubuntu 24.04 LTS", "6.8.0-155-generic",
             commit=self.c1, source=self.source1, now_utc=now_utc,
@@ -1464,6 +1672,8 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
                     "--first-try", str(ft),
                     "--previous-sha256", PREV_ARCHIVE_SHA,
                     "--gate", str(gate),
+                    "--public-run", "52962906082",
+                    "--public-log", str(write_public_log(self.base / "public-24.log", self.c1)),
                     "--rehearsal",
                     "--out", str(out_reh),
                 ]
@@ -1494,11 +1704,17 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
                 first_try_dir=ft,
                 previous_sha256=PREV_ARCHIVE_SHA,
                 gate_path=gate,
+                public_run="52962906082",
+                public_log=write_public_log(self.base / "public-24-real.log", self.c1),
             )
         self.assertEqual(code_real, release.EXIT_OK)
         real_page = (out_real / "release-v0.7.0.md").read_text(encoding="utf-8")
         self.assertTrue(real_page.startswith("# Sandyard 0.7.0\n"))
         self.assertNotIn("Rehearsal only", real_page)
+        self.assertIn(
+            "not run for this fast release (last full round: Sandyard `0.6.0`)",
+            real_page,
+        )
 
         # check_page_version refuses a rehearsal page missing the rehearsal banner.
         with self.assertRaises(release.ReleaseError):
@@ -1644,13 +1860,22 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
             if "uses" not in step and not step.get("if")
         ]
 
-        # 1. Whole-CI runner log format (`=== step N: success, exit code 0, ...` + `=== the job passed`).
-        whole_lines = []
+        def identity(commit: str, system: str) -> list[str]:
+            ident, _, version = system.partition("-")
+            return [f"=== commit {commit}", f"=== system {ident} {version}"]
+
+        # 1. Whole-CI runner log format of a test machine here (`=== step N: ...` + `=== the job passed`).
+        # The identity lines come from the first run step, before the first test, as ci.yml writes them.
+        whole_lines = [
+            "ubuntu-run: the machine is ready after 8 s",
+        ]
         for idx, step in enumerate(yaml_steps, 1):
             if step.get("if"):
                 whole_lines.append(f"=== step {idx}: skipped, exit code 0, 0.0 s: {step['name']}")
             else:
                 whole_lines.append(f"=== step {idx}: {step['name']}")
+                if step["name"] == "Are the tests needed?":
+                    whole_lines.extend(identity(c_real, "ubuntu-24.04"))
                 whole_lines.append(f"=== step {idx}: success, exit code 0, 1.2 s: {step['name']}")
         whole_lines.append("=== the job passed")
         whole_log = self.base / "ci-24.log"
@@ -1687,7 +1912,7 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         # 2. Six split-part logs (raw `parts.py run PART` output in 6 files).
         part_logs: list[Path] = []
         for p in parts_mod.PARTS:
-            plines = [f"Part {p} of ci.yml begins."]
+            plines = [f"Part {p} of ci.yml begins.", *identity(c_real, "ubuntu-26.04")]
             for step in planned_parts[p]:
                 if "uses" in step or step.get("if"):
                     continue
@@ -1766,8 +1991,17 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         with self.assertRaisesRegex(gate_ci.GateCiError, "part memory .*twice"):
             gate_ci.parse_ci_logs([both], system="ubuntu-26.04", commit=c_real)
         # A log that does not say which part it is, or says it only after the first step.
-        first, rest = part_logs[4].read_text(encoding="utf-8").split("\n", 1)
-        for text in (rest, rest + first + "\n"):
+        named = part_logs[4].read_text(encoding="utf-8")
+        begin = next(line for line in named.splitlines(keepends=True) if line.startswith("Part "))
+        rest = named.replace(begin, "", 1)
+        rebuilt, inserted = [], False
+        for line in rest.splitlines(keepends=True):
+            rebuilt.append(line)
+            if not inserted and line.startswith("ok, exit code"):
+                rebuilt.append(begin)
+                inserted = True
+        self.assertTrue(inserted)
+        for text in (rest, "".join(rebuilt)):
             unnamed = self.base / "part-unnamed.log"
             unnamed.write_text(text, encoding="utf-8")
             with self.assertRaisesRegex(gate_ci.GateCiError, "does not say which part"):
@@ -1799,12 +2033,20 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
             )
 
         # 4. Combined GitHub Actions `parts.yml` log (`<job>\t<step>\t<ts> ok, exit code 0, ...`).
-        gh_lines = []
+        # Prefixes follow a real GitHub log: job name, step, timestamp, then the line.
+        gh_lines = [
+            'check (ubuntu-26.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z echo "All parts together: $RESULT. No tests needed: $UNNEEDED"',
+            "check (ubuntu-26.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z All parts together: success. No tests needed: false",
+        ]
         for p in parts_mod.PARTS:
             gh_lines.append(
                 f"Part {p} (ubuntu-26.04)\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z "
                 f"Part {p} of ci.yml begins."
             )
+            for line in identity(c_real, "ubuntu-26.04"):
+                gh_lines.append(
+                    f"Part {p} (ubuntu-26.04)\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z {line}"
+                )
             for step in planned_parts[p]:
                 if "uses" in step or step.get("if"):
                     continue
@@ -1833,6 +2075,40 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         # Wrong system in GitHub Actions job name is refused.
         with self.assertRaises(gate_ci.GateCiError):
             gate_ci.parse_ci_logs([gh_log], system="ubuntu-24.04", commit=c_real)
+        # The echoed summary command is not the result. A failed summary still is.
+        gh_failed = self.base / "gh-parts-26-failed-summary.log"
+        gh_failed.write_text(
+            gh_text.replace("All parts together: success.", "All parts together: failure."),
+            encoding="utf-8",
+        )
+        entry_failed_summary = gate_ci.parse_ci_logs([gh_failed], system="ubuntu-26.04", commit=c_real)
+        self.assertEqual(entry_failed_summary["result"], "failed")
+        # A combined log that lacks one part is still refused later by the gate.
+        gh_missing = self.base / "gh-parts-26-missing.log"
+        gh_missing.write_text(
+            "".join(
+                line
+                for line in gh_log.read_text(encoding="utf-8").splitlines(keepends=True)
+                if not line.startswith("Part tasks ")
+            ),
+            encoding="utf-8",
+        )
+        entry_missing_part = gate_ci.parse_ci_logs([gh_missing], system="ubuntu-26.04", commit=c_real)
+        gate_missing_part = self.base / "generated-gate-missing-part.json"
+        gate_missing_part.write_text(
+            json.dumps(
+                {
+                    "writer_family": "gemini",
+                    "ci": {"ubuntu-24.04": entry24, "ubuntu-26.04": entry_missing_part},
+                    "readings": [{"family": "claude", "commit": c_real, "verdict": "READY", "report_sha256": "8" * 64}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(release.ReleaseError, "missing part"):
+            release.validate_gate_results(
+                self.repo, c_real, release.parse_gate_results(gate_missing_part), protected_changed=False
+            )
 
         # 5. Truncated whole-CI log (no `=== the job passed`) and failed parts log both report `failed`.
         trunc_log = self.base / "ci-trunc.log"
@@ -1842,7 +2118,12 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         self.assertGreaterEqual(entry_trunc["failed"], 1)
 
         red_part_log = self.base / "part-red.log"
-        red_part_log.write_text("Part checks of ci.yml begins.\nok, exit code 0, 1 s: Check formatting\nred, exit code 1, 2 s: Run clippy\n", encoding="utf-8")
+        red_part_log.write_text(
+            "Part checks of ci.yml begins.\n"
+            + "\n".join(identity(c_real, "ubuntu-24.04"))
+            + "\nok, exit code 0, 1 s: Check formatting\nred, exit code 1, 2 s: Run clippy\n",
+            encoding="utf-8",
+        )
         entry_red = gate_ci.parse_ci_logs([red_part_log], system="ubuntu-24.04", commit=c_real)
         self.assertEqual(entry_red["result"], "failed")
         self.assertEqual(entry_red["failed"], 1)
@@ -1854,6 +2135,882 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
             gate_ci.parse_ci_logs([empty_log], system="ubuntu-24.04", commit=c_real)
         with self.assertRaises(gate_ci.GateCiError):
             gate_ci.parse_ci_logs([whole_log, part_logs[0]], system="ubuntu-24.04", commit=c_real)
+
+        # A log of another commit or system, and a log that carries neither, are refused.
+        foreign_commit = self.base / "ci-foreign-commit.log"
+        foreign_commit.write_text(
+            whole_log.read_text(encoding="utf-8").replace(c_real, "a" * 40),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "log belongs to commit"):
+            gate_ci.parse_ci_logs([foreign_commit], system="ubuntu-24.04", commit=c_real)
+        foreign_system = self.base / "ci-foreign-system.log"
+        foreign_system.write_text(
+            whole_log.read_text(encoding="utf-8").replace("=== system ubuntu 24.04", "=== system ubuntu 26.04"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "log belongs to system"):
+            gate_ci.parse_ci_logs([foreign_system], system="ubuntu-24.04", commit=c_real)
+        bare = self.base / "ci-bare.log"
+        bare.write_text(
+            "\n".join(line for line in whole_lines if not line.startswith("=== commit ") and not line.startswith("=== system "))
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "does not carry its commit"):
+            gate_ci.parse_ci_logs([bare], system="ubuntu-24.04", commit=c_real)
+
+        # The parts in one raw log, as when the six files are put one after the other.
+        together = self.base / "parts-together-26.log"
+        together.write_text("".join(path.read_text(encoding="utf-8") for path in part_logs), encoding="utf-8")
+        entry_together = gate_ci.parse_ci_logs([together], system="ubuntu-26.04", commit=c_real)
+        self.assertEqual(entry_together["result"], "passed")
+        self.assertEqual(entry_together["parts"], entry26["parts"])
+
+        # A later line of a test cannot replace the real commit or system of the part.
+        two_commits = self.base / "part-two-commits.log"
+        two_commits.write_text(
+            part_logs[0].read_text(encoding="utf-8") + f"=== commit {'b' * 40}\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "more than one commit"):
+            gate_ci.parse_ci_logs([two_commits], system="ubuntu-26.04", commit=c_real)
+        two_systems = self.base / "part-two-systems.log"
+        two_systems.write_text(
+            part_logs[0].read_text(encoding="utf-8") + "=== system ubuntu 24.04\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "more than one system"):
+            gate_ci.parse_ci_logs([two_systems], system="ubuntu-26.04", commit=c_real)
+        dirty = self.base / "ci-dirty.log"
+        dirty.write_text(
+            "=== the checked-out files are changed against the commit\n" + whole_log.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "changed against the commit"):
+            gate_ci.parse_ci_logs([dirty], system="ubuntu-24.04", commit=c_real)
+
+    def test_gate_ci_reads_the_bom_on_the_first_line_of_each_github_step(self) -> None:
+        commit = "c" * 40
+        bom = "\ufeff"
+        ts = "2026-12-30T08:00:00.0000000Z"
+        honest = self.base / "gh-bom-honest.log"
+        honest.write_text(
+            "\n".join(
+                [
+                    f"Part checks (ubuntu-24.04)\tRun the steps of this part\t{bom}{ts} Part checks of ci.yml begins.",
+                    f"Part checks (ubuntu-24.04)\tRun the steps of this part\t{ts} === commit {commit}",
+                    f"Part checks (ubuntu-24.04)\tRun the steps of this part\t{ts} === system ubuntu 24.04",
+                    f"Part checks (ubuntu-24.04)\tRun the steps of this part\t{ts} ok, exit code 0, 1 s: Check formatting",
+                    f"Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t{bom}{ts} All parts together: success. No tests needed: false",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        entry = gate_ci.parse_ci_logs([honest], system="ubuntu-24.04", commit=commit)
+        self.assertEqual(entry["result"], "passed")
+        self.assertEqual(entry["passed"], 1)
+
+        wrong_system = self.base / "gh-bom-wrong-system.log"
+        wrong_system.write_text(
+            honest.read_text(encoding="utf-8").replace(
+                f"Part checks (ubuntu-24.04)\tRun the steps of this part\t{bom}{ts}",
+                f"Part checks (ubuntu-26.04)\tRun the steps of this part\t{bom}{ts}",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "log belongs to system"):
+            gate_ci.parse_ci_logs([wrong_system], system="ubuntu-24.04", commit=commit)
+
+        failed_summary = self.base / "gh-bom-failed-summary.log"
+        failed_summary.write_text(
+            honest.read_text(encoding="utf-8").replace(
+                f"{bom}{ts} All parts together: success.",
+                f"{bom}{ts} All parts together: failure.",
+            ),
+            encoding="utf-8",
+        )
+        entry_failed = gate_ci.parse_ci_logs([failed_summary], system="ubuntu-24.04", commit=commit)
+        self.assertEqual(entry_failed["result"], "failed")
+
+    def test_gate_ci_takes_identity_only_at_its_own_place(self) -> None:
+        commit = "c" * 40
+        ident = [f"=== commit {commit}", "=== system ubuntu 24.04"]
+        unknown = [
+            "=== the commit is not known: Git in this folder cannot say it, and GITHUB_SHA is missing",
+            "=== the system is not known: /etc/os-release has no ID and VERSION_ID",
+        ]
+
+        def write(name: str, lines: list[str]) -> Path:
+            path = self.base / name
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return path
+
+        # A test that prints the identity after the printer said it was not known.
+        after_unknown = write(
+            "whole-unknown-then-test.log",
+            [
+                "=== step 1: success, exit code 0, 1.0 s: Checkout repository",
+                "=== step 2: success, exit code 0, 1.0 s: Are the tests needed?",
+                *unknown,
+                "=== step 3: success, exit code 0, 1.0 s: Run tests",
+                *ident,
+                "=== the job passed",
+            ],
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "not known"):
+            gate_ci.parse_ci_logs([after_unknown], system="ubuntu-24.04", commit=commit)
+
+        # Identity only in one part, while the other parts are bare.
+        mixed = []
+        for part in ("checks", "walls", "prove", "memory", "tasks", "yards"):
+            mixed.append(f"Part {part} of ci.yml begins.")
+            if part == "checks":
+                mixed.extend(ident)
+            mixed.append(f"ok, exit code 0, 1 s: step of {part}")
+        with self.assertRaisesRegex(gate_ci.GateCiError, "does not carry its commit"):
+            gate_ci.parse_ci_logs([write("parts-only-checks.log", mixed)], system="ubuntu-24.04", commit=commit)
+
+        # Identity only in the summary job of a combined GitHub log.
+        summary_only = [
+            "Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z === commit "
+            + commit,
+            "Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z === system ubuntu 24.04",
+            "Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z All parts together: success. No tests needed: false",
+        ]
+        for part in ("checks", "walls", "prove", "memory", "tasks", "yards"):
+            summary_only.append(
+                f"Part {part} (ubuntu-24.04)\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z Part {part} of ci.yml begins."
+            )
+            summary_only.append(
+                f"Part {part} (ubuntu-24.04)\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z ok, exit code 0, 1 s: step of {part}"
+            )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "does not carry its commit"):
+            gate_ci.parse_ci_logs([write("gh-summary-only.log", summary_only)], system="ubuntu-24.04", commit=commit)
+
+        # Identity after the whole job has already passed.
+        after_job = write(
+            "whole-after-passed.log",
+            [
+                "=== step 1: success, exit code 0, 1.0 s: Checkout repository",
+                "=== step 2: success, exit code 0, 1.0 s: Are the tests needed?",
+                "=== step 3: success, exit code 0, 1.0 s: Run tests",
+                "=== the job passed",
+                *ident,
+            ],
+        )
+        with self.assertRaisesRegex(gate_ci.GateCiError, "does not carry its commit"):
+            gate_ci.parse_ci_logs([after_job], system="ubuntu-24.04", commit=commit)
+
+        # Identity after the combined GitHub summary.
+        after_summary = [
+            "Part checks (ubuntu-24.04)\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z Part checks of ci.yml begins.",
+            "Part checks (ubuntu-24.04)\tRun the steps of this part\t2026-12-30T08:00:00.0000000Z ok, exit code 0, 1 s: Check formatting",
+            "Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z All parts together: success. No tests needed: false",
+            "Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z === commit " + commit,
+            "Format, clippy, test, and deny (ubuntu-24.04)\tEvery part has passed\t2026-12-30T08:00:00.0000000Z === system ubuntu 24.04",
+        ]
+        with self.assertRaisesRegex(gate_ci.GateCiError, "does not carry its commit"):
+            gate_ci.parse_ci_logs([write("gh-after-summary.log", after_summary)], system="ubuntu-24.04", commit=commit)
+
+        # The honest places still pass: first step of the whole job, and first lines after the part header.
+        honest_whole = write(
+            "whole-honest-place.log",
+            [
+                "=== step 1: success, exit code 0, 1.0 s: Checkout repository",
+                *ident,
+                "=== step 2: success, exit code 0, 1.0 s: Are the tests needed?",
+                "=== step 3: success, exit code 0, 1.0 s: Run tests",
+                "=== the job passed",
+            ],
+        )
+        self.assertEqual(gate_ci.parse_ci_logs([honest_whole], system="ubuntu-24.04", commit=commit)["result"], "passed")
+        honest_part = write(
+            "part-honest-place.log",
+            ["Part checks of ci.yml begins.", *ident, "ok, exit code 0, 1 s: Check formatting"],
+        )
+        self.assertEqual(gate_ci.parse_ci_logs([honest_part], system="ubuntu-24.04", commit=commit)["result"], "passed")
+
+    def test_first_try_counts_when_only_a_cargo_test_changed(self) -> None:
+        ft = self.write_five(self.c1, self.c1)
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/foo.rs").write_text("fn foo() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/foo.rs")
+        git_run(self.repo, "commit", "-qm", "cargo test only")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        recs = release.validate_first_try_results(
+            self.repo, later, self.built, self.install_sha, ft, "0.6.0", PREV_ARCHIVE_SHA,
+            expected_version="0.7.0", now=FIXED_NOW,
+        )
+        self.assertEqual(set(recs), set(judge.REQUIRED_SYSTEMS))
+
+    def test_first_try_from_an_unrelated_commit_is_refused(self) -> None:
+        (self.repo / "README.md").write_text("# child\n", encoding="utf-8")
+        git_run(self.repo, "add", "README.md")
+        git_run(self.repo, "commit", "-qm", "child")
+        child = git_run(self.repo, "rev-parse", "HEAD")
+        (self.repo / "README.md").write_text("# grandchild\n", encoding="utf-8")
+        git_run(self.repo, "add", "README.md")
+        git_run(self.repo, "commit", "-qm", "grandchild")
+        grandchild = git_run(self.repo, "rev-parse", "HEAD")
+        ft_later = self.write_five(grandchild, grandchild)
+        git_run(self.repo, "branch", "later")
+        git_run(self.repo, "reset", "-q", "--hard", child)
+        with self.assertRaisesRegex(release.ReleaseError, "is not an ancestor"):
+            release.validate_first_try_results(
+                self.repo, child, self.built, self.install_sha, ft_later, "0.6.0", PREV_ARCHIVE_SHA,
+                expected_version="0.7.0", now=FIXED_NOW,
+            )
+
+    def test_a_measurement_counts_when_only_a_cargo_test_changed_and_refuses_a_changed_measure_file(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/start_time.rs").write_text("// start\n", encoding="utf-8")
+        (self.repo / "tests/memory.rs").write_text("// memory\n", encoding="utf-8")
+        (self.repo / "tests/release/measure.py").write_text("# measure\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests")
+        git_run(self.repo, "commit", "-qm", "measure files")
+        made = git_run(self.repo, "rev-parse", "HEAD")
+        tree = git_run(self.repo, "rev-parse", "HEAD^{tree}")
+        digest = release.evidence.source_digest(self.repo, made)
+        built = release.replace(self.built, commit=made, source=digest)
+        measure = release.replace(
+            _make_measure("ubuntu-24.04", source_tree=tree, commit=digest),
+            archive_sha256=built.archive_sha256,
+            sandyard_sha256=built.sandyard_sha256,
+            wall_sha256=built.sandyard_wall_sha256,
+        )
+        (self.repo / "tests/foo.rs").write_text("fn foo() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/foo.rs")
+        git_run(self.repo, "commit", "-qm", "other test")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        release.validate_measure_results(self.repo, later, release.replace(built, commit=later), [measure])
+        (self.repo / "tests/start_time.rs").write_text("// start changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/start_time.rs")
+        git_run(self.repo, "commit", "-qm", "measure test changed")
+        changed = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: tests/start_time.rs"):
+            release.validate_measure_results(self.repo, changed, release.replace(built, commit=changed), [measure])
+
+    def test_a_measurement_refuses_a_changed_runner_or_login_file(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/start_time.rs").write_text("// start\n", encoding="utf-8")
+        (self.repo / "tests/memory.rs").write_text("// memory\n", encoding="utf-8")
+        (self.repo / "tests/release/measure.py").write_text("# measure\n", encoding="utf-8")
+        (self.repo / "tests/release/run.py").write_text("# run\n", encoding="utf-8")
+        (self.repo / "tests/release/user_login.py").write_text("# login\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests")
+        git_run(self.repo, "commit", "-qm", "measure files")
+        made = git_run(self.repo, "rev-parse", "HEAD")
+        tree = git_run(self.repo, "rev-parse", "HEAD^{tree}")
+        digest = release.evidence.source_digest(self.repo, made)
+        built = release.replace(self.built, commit=made, source=digest)
+        measure = release.replace(
+            _make_measure("ubuntu-24.04", source_tree=tree, commit=digest),
+            archive_sha256=built.archive_sha256,
+            sandyard_sha256=built.sandyard_sha256,
+            wall_sha256=built.sandyard_wall_sha256,
+        )
+        (self.repo / "tests/release/run.py").write_text("# run changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/release/run.py")
+        git_run(self.repo, "commit", "-qm", "run changed")
+        run_changed = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: tests/release/run.py"):
+            release.validate_measure_results(
+                self.repo, run_changed, release.replace(built, commit=run_changed), [measure]
+            )
+        git_run(self.repo, "reset", "-q", "--hard", made)
+        (self.repo / "tests/release/user_login.py").write_text("# login changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/release/user_login.py")
+        git_run(self.repo, "commit", "-qm", "login changed")
+        login_changed = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: tests/release/user_login.py"):
+            release.validate_measure_results(
+                self.repo, login_changed, release.replace(built, commit=login_changed), [measure]
+            )
+
+    def test_a_first_try_refuses_a_changed_evidence_or_going_back_page(self) -> None:
+        (self.repo / "packaging/evidence.py").write_text("# evidence\n", encoding="utf-8")
+        (self.repo / "docs/going-back.md").write_text("# Going back\n", encoding="utf-8")
+        git_run(self.repo, "add", "packaging/evidence.py", "docs/going-back.md")
+        git_run(self.repo, "commit", "-qm", "first try files")
+        made = git_run(self.repo, "rev-parse", "HEAD")
+        digest = release.evidence.source_digest(self.repo, made)
+        built = release.replace(self.built, commit=made, source=digest)
+        ft = self.write_five(made, made, source=digest)
+        (self.repo / "packaging/evidence.py").write_text("# evidence changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "packaging/evidence.py")
+        git_run(self.repo, "commit", "-qm", "evidence changed")
+        evidence_changed = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: packaging/evidence.py"):
+            release.validate_first_try_results(
+                self.repo, evidence_changed, release.replace(built, commit=evidence_changed),
+                self.install_sha, ft, "0.6.0", PREV_ARCHIVE_SHA,
+                expected_version="0.7.0", now=FIXED_NOW,
+            )
+        git_run(self.repo, "reset", "-q", "--hard", made)
+        (self.repo / "docs/going-back.md").write_text("# Going back changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "docs/going-back.md")
+        git_run(self.repo, "commit", "-qm", "going back changed")
+        page_changed = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: docs/going-back.md"):
+            release.validate_first_try_results(
+                self.repo, page_changed, release.replace(built, commit=page_changed),
+                self.install_sha, ft, "0.6.0", PREV_ARCHIVE_SHA,
+                expected_version="0.7.0", now=FIXED_NOW,
+            )
+        git_run(self.repo, "reset", "-q", "--hard", made)
+        (self.repo / "docs/install.md").write_text("# Install changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "docs/install.md")
+        git_run(self.repo, "commit", "-qm", "install page changed")
+        install_changed = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the test files differ: docs/install.md"):
+            release.validate_first_try_results(
+                self.repo, install_changed, release.replace(built, commit=install_changed),
+                self.install_sha, ft, "0.6.0", PREV_ARCHIVE_SHA,
+                expected_version="0.7.0", now=FIXED_NOW,
+            )
+
+    def test_the_test_file_lists_hold_what_the_tools_load_or_open(self) -> None:
+        loaded = {
+            "suite": files_a_tool_loads(ROOT / "tests/release/run.py"),
+            "first try": files_a_tool_loads(ROOT / "packaging/first_try.py"),
+            "measurement": files_a_tool_loads(ROOT / "tests/release/measure.py"),
+        }
+        lists = {
+            "suite": set(release.SUITE_RUNNER_FILES),
+            "first try": set(release.FIRST_TRY_TEST_FILES),
+            "measurement": set(release.MEASURE_TEST_FILES),
+        }
+        for kind, names in loaded.items():
+            missing = sorted(names - lists[kind])
+            self.assertEqual(missing, [], f"{kind} loads files that are not on its list: {missing}")
+        self.assertIn("tests/release/measure.py", loaded["suite"])
+        self.assertIn("tests/next_start_loads/agents.json", loaded["suite"])
+        self.assertIn("packaging/evidence.py", loaded["first try"])
+        self.assertIn("docs/going-back.md", loaded["first try"])
+        self.assertIn("tests/release/run.py", loaded["measurement"])
+        self.assertIn("tests/release/user_login.py", loaded["measurement"])
+
+    def test_public_six_part_log_is_the_ubuntu_2404_check_and_refusals_name_the_fault(self) -> None:
+        released = self.commit_real_ci()
+        log = write_public_log(self.base / "public.log", released)
+        entry = gate_ci.parse_ci_logs([log], system="ubuntu-24.04", commit=released)
+        self.assertEqual(entry["result"], "passed")
+        self.assertEqual(set(entry["parts"]), {"checks", "walls", "prove", "memory", "tasks", "yards"})
+        self.assertEqual(release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", log), "")
+        self.assertIn("not a run number", release.public_run_refusal(self.repo, released, "0.7.0", "no", log))
+        red = write_public_log(self.base / "public-red.log", released, green=False)
+        self.assertIn("not green", release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", red))
+        other = write_public_log(self.base / "public-other.log", self.c_full)
+        self.assertIn("belongs to commit", release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", other))
+        five = write_public_log(
+            self.base / "public-five.log",
+            released,
+            parts=("checks", "walls", "prove", "memory", "tasks"),
+        )
+        self.assertIn("not the six-part run", release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", five))
+        missing_name = real_part_run_steps()["checks"][0]
+        short = write_public_log(self.base / "public-short.log", released, drop_step=("checks", missing_name))
+        short_why = release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", short)
+        self.assertIn("does not match", short_why)
+        self.assertIn(missing_name, short_why)
+        unread = self.base / "public-unread.log"
+        unread.write_text("this is not a log\n", encoding="utf-8")
+        self.assertIn("public run 52962906082:", release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", unread))
+        git_run(self.repo, "tag", "v0.7.0")
+        self.assertIn("before the tag", release.public_run_refusal(self.repo, released, "0.7.0", "52962906082", log))
+
+    def test_complete_check_of_an_earlier_commit_needs_the_exception(self) -> None:
+        gate = release.parse_gate_results(self.write_gate(self.c1, ci_commit=self.c_full))
+        with self.assertRaisesRegex(release.ReleaseError, "the complete check is for"):
+            release.validate_gate_results(self.repo, self.c1, gate, protected_changed=False)
+        (self.repo / "src/lib.rs").write_text("pub fn y() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", "src/lib.rs")
+        git_run(self.repo, "commit", "-qm", "program change")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        why = release.gate_exception_refusal(self.repo, later, self.c1, {"checks": ("step",)})
+        self.assertIn("program digest differs", why)
+        git_run(self.repo, "reset", "-q", "--hard", self.c1)
+        (self.repo / "packaging/release.py").write_text("# tool only\n", encoding="utf-8")
+        git_run(self.repo, "add", "packaging/release.py")
+        git_run(self.repo, "commit", "-qm", "tool only")
+        tool = git_run(self.repo, "rev-parse", "HEAD")
+        self.assertIn(
+            "more than tests or pages differ: packaging/release.py",
+            release.gate_exception_refusal(self.repo, tool, self.c1, {"checks": ("step",)}),
+        )
+
+    def test_a_tests_only_change_can_use_the_earlier_whole_check_and_the_parts_of_this_commit(self) -> None:
+        real_ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        real_parts = (ROOT / "tests/ci/parts.py").read_text(encoding="utf-8")
+        (self.repo / "tests" / "ci").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github/workflows/ci.yml").write_text(real_ci, encoding="utf-8")
+        (self.repo / "tests/ci/parts.py").write_text(real_parts, encoding="utf-8")
+        (self.repo / "packaging/evidence.py").write_text(
+            (ROOT / "packaging/evidence.py").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (self.repo / "tests/prove.rs").write_text("fn prove() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", ".github/workflows/ci.yml", "tests/ci/parts.py", "packaging/evidence.py", "tests/prove.rs")
+        git_run(self.repo, "commit", "-qm", "ci parts")
+        earlier = git_run(self.repo, "rev-parse", "HEAD")
+        (self.repo / "tests/prove.rs").write_text("fn prove() { }\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/prove.rs")
+        git_run(self.repo, "commit", "-qm", "prove test")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(release.gate_exception_refusal(self.repo, later, earlier, {"checks": ("a",), "prove": ("b",)}), "")
+        self.assertIn("missing green part", release.gate_exception_refusal(self.repo, later, earlier, {"checks": ("a",)}))
+        self.assertIn("missing green part", release.gate_exception_refusal(
+            self.repo, later, earlier, {"prove": ("b",)}
+        ))
+
+    def test_a_first_try_from_an_earlier_commit_refuses_a_changed_digest_or_archive(self) -> None:
+        ft = self.write_five(self.c1, self.c1)
+        (self.repo / "LICENSE").write_text("other licence\n", encoding="utf-8")
+        git_run(self.repo, "add", "LICENSE")
+        git_run(self.repo, "commit", "-qm", "licence")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the program digest differs"):
+            release.validate_first_try_results(
+                self.repo, later, self.built, self.install_sha, ft, "0.6.0", PREV_ARCHIVE_SHA,
+                expected_version="0.7.0", now=FIXED_NOW,
+            )
+        git_run(self.repo, "reset", "-q", "--hard", self.c1)
+        (self.repo / "README.md").write_text("# later readme\n", encoding="utf-8")
+        git_run(self.repo, "add", "README.md")
+        git_run(self.repo, "commit", "-qm", "readme")
+        readme = git_run(self.repo, "rev-parse", "HEAD")
+        other_archive = release.replace(self.built, archive_sha256="ab" * 32)
+        with self.assertRaisesRegex(release.ReleaseError, "the archive bytes differ"):
+            release.validate_first_try_results(
+                self.repo, readme, other_archive, self.install_sha, ft, "0.6.0", PREV_ARCHIVE_SHA,
+                expected_version="0.7.0", now=FIXED_NOW,
+            )
+
+    def test_a_measurement_refuses_a_changed_program_digest(self) -> None:
+        (self.repo / "tests").mkdir(exist_ok=True)
+        (self.repo / "tests/start_time.rs").write_text("// start\n", encoding="utf-8")
+        (self.repo / "tests/memory.rs").write_text("// memory\n", encoding="utf-8")
+        (self.repo / "tests/release/measure.py").write_text("# measure\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests")
+        git_run(self.repo, "commit", "-qm", "measure files")
+        made = git_run(self.repo, "rev-parse", "HEAD")
+        tree = git_run(self.repo, "rev-parse", "HEAD^{tree}")
+        digest = release.evidence.source_digest(self.repo, made)
+        built = release.replace(self.built, commit=made, source=digest)
+        measure = release.replace(
+            _make_measure("ubuntu-24.04", source_tree=tree, commit=digest),
+            archive_sha256=built.archive_sha256,
+            sandyard_sha256=built.sandyard_sha256,
+            wall_sha256=built.sandyard_wall_sha256,
+        )
+        (self.repo / "LICENSE").write_text("other licence\n", encoding="utf-8")
+        git_run(self.repo, "add", "LICENSE")
+        git_run(self.repo, "commit", "-qm", "licence")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(release.ReleaseError, "the program digest differs"):
+            release.validate_measure_results(self.repo, later, release.replace(built, commit=later), [measure])
+
+    def test_a_changed_helper_or_page_needs_every_part_of_this_commit(self) -> None:
+        real_ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        real_parts = (ROOT / "tests/ci/parts.py").read_text(encoding="utf-8")
+        (self.repo / "tests" / "ci").mkdir(parents=True, exist_ok=True)
+        (self.repo / "tests" / "helpers").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github/workflows/ci.yml").write_text(real_ci, encoding="utf-8")
+        (self.repo / "tests/ci/parts.py").write_text(real_parts, encoding="utf-8")
+        (self.repo / "packaging/evidence.py").write_text(
+            (ROOT / "packaging/evidence.py").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (self.repo / "tests/helpers/locks.rs").write_text("// helper\n", encoding="utf-8")
+        git_run(self.repo, "add", ".github/workflows/ci.yml", "tests/ci/parts.py", "packaging/evidence.py", "tests/helpers/locks.rs")
+        git_run(self.repo, "commit", "-qm", "ci parts")
+        earlier = git_run(self.repo, "rev-parse", "HEAD")
+        (self.repo / "tests/helpers/locks.rs").write_text("// helper changed\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/helpers/locks.rs")
+        git_run(self.repo, "commit", "-qm", "helper")
+        helper = git_run(self.repo, "rev-parse", "HEAD")
+        six = {part: ("step",) for part in ("checks", "walls", "prove", "memory", "tasks", "yards")}
+        self.assertIn("missing green part", release.gate_exception_refusal(
+            self.repo, helper, earlier, {"checks": ("a",), "prove": ("b",)}
+        ))
+        self.assertEqual(release.gate_exception_refusal(self.repo, helper, earlier, six), "")
+        (self.repo / "docs").mkdir(exist_ok=True)
+        (self.repo / "docs/new.md").write_text("# New\n", encoding="utf-8")
+        git_run(self.repo, "add", "docs/new.md")
+        git_run(self.repo, "commit", "-qm", "page")
+        page = git_run(self.repo, "rev-parse", "HEAD")
+        self.assertIn("missing green part", release.gate_exception_refusal(
+            self.repo, page, helper, {"checks": ("a",)}
+        ))
+        self.assertEqual(release.gate_exception_refusal(self.repo, page, helper, six), "")
+
+    def test_a_changed_test_needs_every_part_that_runs_it_in_ci_yml(self) -> None:
+        real_ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        real_parts = (ROOT / "tests/ci/parts.py").read_text(encoding="utf-8")
+        (self.repo / "tests" / "ci").mkdir(parents=True, exist_ok=True)
+        (self.repo / ".github/workflows/ci.yml").write_text(real_ci, encoding="utf-8")
+        (self.repo / "tests/ci/parts.py").write_text(real_parts, encoding="utf-8")
+        (self.repo / "packaging/evidence.py").write_text(
+            (ROOT / "packaging/evidence.py").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        for name in ("conda", "model_run", "read_only", "run", "unattended"):
+            (self.repo / f"tests/{name}.rs").write_text(f"fn {name}() {{}}\n", encoding="utf-8")
+        git_run(self.repo, "add", ".github/workflows/ci.yml", "tests/ci/parts.py", "packaging/evidence.py", "tests")
+        git_run(self.repo, "commit", "-qm", "ci parts")
+        earlier = git_run(self.repo, "rev-parse", "HEAD")
+        wanted = {
+            "conda": ("checks", "walls", "yards"),
+            "model_run": ("checks", "tasks", "yards"),
+            "read_only": ("checks", "walls", "yards"),
+            "run": ("checks", "tasks", "yards"),
+            "unattended": ("checks", "prove", "memory"),
+        }
+        six = {part: ("step",) for part in ("checks", "walls", "prove", "memory", "tasks", "yards")}
+        for name, parts in wanted.items():
+            (self.repo / f"tests/{name}.rs").write_text(f"fn {name}() {{ }}\n", encoding="utf-8")
+            git_run(self.repo, "add", f"tests/{name}.rs")
+            git_run(self.repo, "commit", "-qm", f"{name} changed")
+            later = git_run(self.repo, "rev-parse", "HEAD")
+            self.assertEqual(release._parts_for_changed_files(self.repo, later, (f"tests/{name}.rs",)), parts)
+            held = {part: ("step",) for part in parts}
+            self.assertEqual(release.gate_exception_refusal(self.repo, later, earlier, held), "")
+            missing = {part: ("step",) for part in parts if part != parts[-1]}
+            self.assertIn("missing green part", release.gate_exception_refusal(self.repo, later, earlier, missing))
+            git_run(self.repo, "reset", "-q", "--hard", earlier)
+        (self.repo / "tests/unknown_place.rs").write_text("fn unknown_place() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/unknown_place.rs")
+        git_run(self.repo, "commit", "-qm", "unplaced test")
+        unplaced = git_run(self.repo, "rev-parse", "HEAD")
+        self.assertIsNone(release._parts_for_changed_files(self.repo, unplaced, ("tests/unknown_place.rs",)))
+        self.assertIn("missing green part", release.gate_exception_refusal(
+            self.repo, unplaced, earlier, {"checks": ("a",), "yards": ("b",)}
+        ))
+        self.assertEqual(release.gate_exception_refusal(self.repo, unplaced, earlier, six), "")
+
+    def test_the_page_names_the_earlier_commit_of_the_complete_check_and_of_arm64(self) -> None:
+        earlier = self.c1
+        tree = git_run(self.repo, "rev-parse", f"{earlier}^{{tree}}")
+        (self.repo / "README.md").write_text("# later page\n", encoding="utf-8")
+        git_run(self.repo, "add", "README.md")
+        git_run(self.repo, "commit", "-qm", "later")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+        run24 = release.GateCiRun(
+            system="ubuntu-24.04",
+            commit=later,
+            result="passed",
+            passed=2,
+            failed=0,
+            output_sha256="1" * 64,
+            steps=("Run tests", "Keep only the dependencies for the cache"),
+            from_commit=earlier,
+        )
+        run26 = release.replace(run24, system="ubuntu-26.04", output_sha256="2" * 64)
+        gate = release.GateResults(
+            ci={"ubuntu-24.04": run24, "ubuntu-26.04": run26},
+            writer_family="gemini",
+            readings=(),
+        )
+        auto = release.replace(
+            _make_auto("ubuntu", "24.04", "Ubuntu 24.04.2 LTS", "kernel", arch="aarch64"),
+            tests_tree=tree,
+        )
+        day = release.Arm64Day(auto=auto, install_sha256="7" * 64, numbers="", repeated=(), made_up="")
+        arm64 = release.Arm64Release(self.built, day, release.PersonResults("", {}), ())
+        notes = release.evidence_made_for(
+            self.repo, later, [], [], [], None, gate=gate, arm64=arm64
+        )
+        self.assertIn(f"complete check on ubuntu-24.04 was made for commit `{earlier}`", notes)
+        self.assertIn(f"complete check on ubuntu-26.04 was made for commit `{earlier}`", notes)
+        self.assertIn(f"Arm64 installed suite on Ubuntu 24.04.2 LTS was made for commit `{earlier}`", notes)
+
+    def test_from_commit_joins_the_earlier_whole_check_and_the_parts_of_this_commit(self) -> None:
+        parts_mod = _load("sandyard_ci_parts_from_commit", ROOT / "tests" / "ci" / "parts.py")
+        real_ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        _env, yaml_steps = parts_mod.the_job(real_ci)
+        planned = parts_mod.plan(yaml_steps)
+        released = self.commit_real_ci()
+        (self.repo / "tests/prove.rs").write_text("fn prove() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/prove.rs")
+        git_run(self.repo, "commit", "-qm", "prove test")
+        earlier = git_run(self.repo, "rev-parse", "HEAD")
+        (self.repo / "tests/prove.rs").write_text("fn prove() { }\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/prove.rs")
+        git_run(self.repo, "commit", "-qm", "prove changed")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+
+        def identity(commit: str, system: str) -> list[str]:
+            ident, _, version = system.partition("-")
+            return [f"=== commit {commit}", f"=== system {ident} {version}"]
+
+        def write_whole(path: Path, commit: str, system: str) -> Path:
+            lines = []
+            for idx, step in enumerate(yaml_steps, 1):
+                if step.get("if"):
+                    lines.append(f"=== step {idx}: skipped, exit code 0, 0.0 s: {step['name']}")
+                else:
+                    lines.append(f"=== step {idx}: {step['name']}")
+                    if step["name"] == "Are the tests needed?":
+                        lines.extend(identity(commit, system))
+                    lines.append(f"=== step {idx}: success, exit code 0, 1.2 s: {step['name']}")
+            lines.append("=== the job passed")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return path
+
+        def write_parts(folder: Path, commit: str, system: str, wanted: tuple[str, ...]) -> list[Path]:
+            folder.mkdir()
+            paths = []
+            for part in wanted:
+                lines = [f"Part {part} of ci.yml begins.", *identity(commit, system)]
+                for step in planned[part]:
+                    if "uses" in step or step.get("if"):
+                        continue
+                    lines.append(f"ok, exit code 0, 3 s: {step['name']}")
+                path = folder / f"{part}.log"
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                paths.append(path)
+            return paths
+
+        whole = write_whole(self.base / "earlier-whole.log", earlier, "ubuntu-24.04")
+        parts = write_parts(self.base / "later-parts", later, "ubuntu-24.04", ("checks", "prove"))
+        out = self.base / "from-commit.json"
+        rc = gate_ci.main([
+            "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out), str(whole), *(str(path) for path in parts),
+        ])
+        self.assertEqual(rc, 0)
+        entry = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(entry["from_commit"], earlier)
+        self.assertEqual(entry["commit"], later)
+        self.assertEqual(entry["result"], "passed")
+        hashed = hashlib.sha256()
+        for path in (whole, *parts):
+            hashed.update(path.read_bytes())
+        self.assertEqual(entry["output_sha256"], hashed.hexdigest())
+        self.assertNotEqual(entry["output_sha256"], hashlib.sha256(b"".join(path.read_bytes() for path in parts)).hexdigest())
+
+        six = write_public_log(self.base / "earlier-six.log", earlier)
+        out_six = self.base / "from-commit-six.json"
+        rc_six = gate_ci.main([
+            "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out_six), str(six), *(str(path) for path in parts),
+        ])
+        self.assertEqual(rc_six, 0)
+        entry_six = json.loads(out_six.read_text(encoding="utf-8"))
+        self.assertEqual(entry_six["from_commit"], earlier)
+        hashed_six = hashlib.sha256()
+        for path in (six, *parts):
+            hashed_six.update(path.read_bytes())
+        self.assertEqual(entry_six["output_sha256"], hashed_six.hexdigest())
+
+        one_part = write_parts(self.base / "earlier-one", earlier, "ubuntu-24.04", ("checks",))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            refused = gate_ci.main([
+                "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+                str(one_part[0]), *(str(path) for path in parts),
+            ])
+        self.assertEqual(refused, 1)
+        self.assertIn("not one whole green check", err.getvalue())
+
+        whole26 = write_whole(self.base / "earlier-whole-26.log", earlier, "ubuntu-26.04")
+        parts26 = write_parts(
+            self.base / "later-parts-26", later, "ubuntu-26.04",
+            ("checks", "walls", "prove", "memory", "tasks", "yards"),
+        )
+        out26 = self.base / "from-commit-26.json"
+        self.assertEqual(gate_ci.main([
+            "--system", "ubuntu-26.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out26), str(whole26), *(str(path) for path in parts26),
+        ]), 0)
+        entry26 = json.loads(out26.read_text(encoding="utf-8"))
+        gate_path = self.base / "gate-from-commit.json"
+        gate_path.write_text(
+            json.dumps(
+                {
+                    "writer_family": "gemini",
+                    "ci": {"ubuntu-24.04": entry, "ubuntu-26.04": entry26},
+                    "readings": [
+                        {"family": "claude", "commit": later, "verdict": "READY", "report_sha256": "3" * 64},
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        release.validate_gate_results(
+            self.repo, later, release.parse_gate_results(gate_path), protected_changed=False
+        )
+        missing = dict(entry)
+        missing["parts"] = {"checks": entry["parts"]["checks"]}
+        bad = self.base / "gate-from-commit-missing.json"
+        bad.write_text(
+            json.dumps(
+                {
+                    "writer_family": "gemini",
+                    "ci": {"ubuntu-24.04": missing, "ubuntu-26.04": entry26},
+                    "readings": [
+                        {"family": "claude", "commit": later, "verdict": "READY", "report_sha256": "4" * 64},
+                    ],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(release.ReleaseError, "missing green part"):
+            release.validate_gate_results(
+                self.repo, later, release.parse_gate_results(bad), protected_changed=False
+            )
+
+    def test_validate_gate_results_reads_the_from_commit_file_gate_ci_wrote(self) -> None:
+        parts_mod = _load("sandyard_ci_parts_from_commit_file", ROOT / "tests" / "ci" / "parts.py")
+        real_ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        _env, yaml_steps = parts_mod.the_job(real_ci)
+        planned = parts_mod.plan(yaml_steps)
+        self.commit_real_ci()
+        (self.repo / "tests/prove.rs").write_text("fn prove() {}\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/prove.rs")
+        git_run(self.repo, "commit", "-qm", "prove test")
+        earlier = git_run(self.repo, "rev-parse", "HEAD")
+        (self.repo / "tests/prove.rs").write_text("fn prove() { }\n", encoding="utf-8")
+        git_run(self.repo, "add", "tests/prove.rs")
+        git_run(self.repo, "commit", "-qm", "prove changed")
+        later = git_run(self.repo, "rev-parse", "HEAD")
+
+        def identity(commit: str, system: str) -> list[str]:
+            ident, _, version = system.partition("-")
+            return [f"=== commit {commit}", f"=== system {ident} {version}"]
+
+        def write_whole(path: Path, commit: str, system: str, *, drop_success: bool = False) -> Path:
+            lines = []
+            dropped = False
+            for idx, step in enumerate(yaml_steps, 1):
+                if step.get("if"):
+                    lines.append(f"=== step {idx}: skipped, exit code 0, 0.0 s: {step['name']}")
+                    continue
+                lines.append(f"=== step {idx}: {step['name']}")
+                if step["name"] == "Are the tests needed?":
+                    lines.extend(identity(commit, system))
+                if drop_success and not dropped:
+                    dropped = True
+                    continue
+                lines.append(f"=== step {idx}: success, exit code 0, 1.2 s: {step['name']}")
+            lines.append("=== the job passed")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return path
+
+        def write_parts(folder: Path, commit: str, system: str, wanted: tuple[str, ...]) -> list[Path]:
+            folder.mkdir()
+            paths = []
+            for part in wanted:
+                lines = [f"Part {part} of ci.yml begins.", *identity(commit, system)]
+                for step in planned[part]:
+                    if "uses" in step or step.get("if"):
+                        continue
+                    lines.append(f"ok, exit code 0, 3 s: {step['name']}")
+                path = folder / f"{part}.log"
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                paths.append(path)
+            return paths
+
+        def write_gate_from_ci(path: Path, entry24: dict, entry26: dict) -> Path:
+            path.write_text(
+                json.dumps(
+                    {
+                        "writer_family": "gemini",
+                        "ci": {"ubuntu-24.04": entry24, "ubuntu-26.04": entry26},
+                        "readings": [
+                            {"family": "claude", "commit": later, "verdict": "READY", "report_sha256": "3" * 64},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            return path
+
+        parts24 = write_parts(self.base / "later-parts-24", later, "ubuntu-24.04", ("checks", "prove"))
+        parts26 = write_parts(
+            self.base / "later-parts-26", later, "ubuntu-26.04",
+            ("checks", "walls", "prove", "memory", "tasks", "yards"),
+        )
+        whole26 = write_whole(self.base / "earlier-whole-26.log", earlier, "ubuntu-26.04")
+        out26 = self.base / "from-commit-26.json"
+        self.assertEqual(gate_ci.main([
+            "--system", "ubuntu-26.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out26), str(whole26), *(str(path) for path in parts26),
+        ]), 0)
+        entry26 = json.loads(out26.read_text(encoding="utf-8"))
+
+        whole = write_whole(self.base / "earlier-whole.log", earlier, "ubuntu-24.04")
+        out_whole = self.base / "from-commit-whole.json"
+        self.assertEqual(gate_ci.main([
+            "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out_whole), str(whole), *(str(path) for path in parts24),
+        ]), 0)
+        entry_whole = json.loads(out_whole.read_text(encoding="utf-8"))
+        self.assertNotIn("from_parts", entry_whole)
+        gate_whole = write_gate_from_ci(self.base / "gate-whole.json", entry_whole, entry26)
+        release.validate_gate_results(
+            self.repo, later, release.parse_gate_results(gate_whole), protected_changed=False
+        )
+
+        whole_short = write_whole(self.base / "earlier-whole-short.log", earlier, "ubuntu-24.04", drop_success=True)
+        out_whole_short = self.base / "from-commit-whole-short.json"
+        self.assertEqual(gate_ci.main([
+            "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out_whole_short), str(whole_short), *(str(path) for path in parts24),
+        ]), 0)
+        entry_whole_short = json.loads(out_whole_short.read_text(encoding="utf-8"))
+        gate_whole_short = write_gate_from_ci(self.base / "gate-whole-short.json", entry_whole_short, entry26)
+        with self.assertRaisesRegex(release.ReleaseError, "does not match ci.yml"):
+            release.validate_gate_results(
+                self.repo, later, release.parse_gate_results(gate_whole_short), protected_changed=False
+            )
+
+        six = write_public_log(self.base / "earlier-six.log", earlier)
+        out_six = self.base / "from-commit-six.json"
+        self.assertEqual(gate_ci.main([
+            "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out_six), str(six), *(str(path) for path in parts24),
+        ]), 0)
+        entry_six = json.loads(out_six.read_text(encoding="utf-8"))
+        self.assertEqual(set(entry_six["from_parts"]), {"checks", "walls", "prove", "memory", "tasks", "yards"})
+        gate_six = write_gate_from_ci(self.base / "gate-six.json", entry_six, entry26)
+        release.validate_gate_results(
+            self.repo, later, release.parse_gate_results(gate_six), protected_changed=False
+        )
+
+        missing_name = real_part_run_steps()["checks"][0]
+        six_short = write_public_log(self.base / "earlier-six-short.log", earlier, drop_step=("checks", missing_name))
+        out_six_short = self.base / "from-commit-six-short.json"
+        self.assertEqual(gate_ci.main([
+            "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+            "--out", str(out_six_short), str(six_short), *(str(path) for path in parts24),
+        ]), 0)
+        entry_six_short = json.loads(out_six_short.read_text(encoding="utf-8"))
+        gate_six_short = write_gate_from_ci(self.base / "gate-six-short.json", entry_six_short, entry26)
+        with self.assertRaisesRegex(release.ReleaseError, "does not match"):
+            release.validate_gate_results(
+                self.repo, later, release.parse_gate_results(gate_six_short), protected_changed=False
+            )
+
+        five = write_public_log(
+            self.base / "earlier-five.log",
+            earlier,
+            parts=("checks", "walls", "prove", "memory", "tasks"),
+        )
+        err = io.StringIO()
+        with redirect_stderr(err):
+            refused = gate_ci.main([
+                "--system", "ubuntu-24.04", "--commit", later, "--from-commit", earlier,
+                str(five), *(str(path) for path in parts24),
+            ])
+        self.assertEqual(refused, 1)
+        self.assertIn("not one whole green check", err.getvalue())
 
 
 def _make_auto(
@@ -2025,7 +3182,7 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             system: make_record(
                 system,
                 commit="1" * 40,
-                first_try_commit="1" * 40,
+                first_try_commit="1" * 64,
                 source_digest="2" * 40,
                 install_sha="f" * 64,
             )
@@ -2092,6 +3249,39 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         self.assertIn("Sandyard `0.6.0` was the last release with the full round of checks.", page)
         self.assertIn("Complete CI runs (`ci.yml`)", page)
         self.assertIn("5818 passed, 0 failed", page)
+
+    def test_fast_page_names_the_earlier_commit_of_the_complete_check(self) -> None:
+        earlier = "a" * 40
+        gate = release.replace(
+            self.gate,
+            ci={
+                name: release.replace(run, from_commit=earlier)
+                for name, run in self.gate.ci.items()
+            },
+        )
+        notes = [
+            f"complete check on ubuntu-24.04 was made for commit `{earlier}`",
+            f"Arm64 installed suite on Ubuntu 24.04.2 LTS was made for commit `{earlier}`",
+        ]
+        page = release.render_page(
+            version="0.7.0",
+            rehearsal=False,
+            build_os=self.os_info,
+            built=self.built,
+            requirements=self.reqs,
+            auto=[self.u24, self.u26],
+            person=None,
+            not_tested=[],
+            install_sha256="f" * 64,
+            fast=True,
+            first_try=self.five_ft,
+            last_full_release="0.6.0",
+            gate=gate,
+            made_for=notes,
+        )
+        self.assertIn(f"from commit `{earlier[:12]}`", page)
+        self.assertIn(f"complete check on ubuntu-24.04 was made for commit `{earlier}`", page)
+        self.assertIn(f"Arm64 installed suite on Ubuntu 24.04.2 LTS was made for commit `{earlier}`", page)
         self.assertIn("Reader family `claude`", page)
         self.assertIn("Omarchy itself was not tried for this release", page)
         self.assertIn("debian-13-generic-amd64.qcow2", page)
@@ -2215,7 +3405,7 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         repo.mkdir()
         git_run(repo, "init", "-q", "-b", "main", "--template=")
         (repo / "src" / "prove").mkdir(parents=True)
-        (repo / "packaging").mkdir()
+        (repo / "packaging" / "apparmor").mkdir(parents=True)
         (repo / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
         (repo / "Cargo.toml").write_text(
             '[package]\nname = "sandyard"\nversion = "0.6.0"\n\n[dependencies]\nlibc = "0.2"\n',
@@ -2225,8 +3415,12 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             '[[package]]\nname = "sandyard"\nversion = "0.6.0"\n\n[[package]]\nname = "libc"\nversion = "0.2.0"\n',
             encoding="utf-8",
         )
+        (repo / "build.rs").write_text("// v1\n", encoding="utf-8")
+        (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.85.0"\n', encoding="utf-8")
+        (repo / "packaging/apparmor/sandyard").write_text("# v1\n", encoding="utf-8")
         (repo / "packaging/program-files.txt").write_text(
-            "Cargo.lock\nCargo.toml\nLICENSE\npackaging/program-files.txt\nsrc\n",
+            "Cargo.lock\nCargo.toml\nLICENSE\nbuild.rs\npackaging/apparmor/sandyard\n"
+            "packaging/program-files.txt\nrust-toolchain.toml\nsrc\n",
             encoding="utf-8",
         )
         (repo / "src/prove/curves.txt").write_text("curve v1\n", encoding="utf-8")
@@ -2245,6 +3439,16 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             "src/supervisor.rs",
             "src/types.rs",
             "src/test.rs",
+            "src/timeout.rs",
+            "src/reserve.rs",
+            "src/budget.rs",
+            "src/starter.rs",
+            "src/nono.rs",
+            "src/check.rs",
+            "src/yards.rs",
+            "src/folders.rs",
+            "src/main.rs",
+            "src/setup.rs",
         ):
             (repo / f).write_text("// v1\n", encoding="utf-8")
         git_run(repo, "add", ".")
@@ -2255,7 +3459,7 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         all_five = [self.u24, self.u26, self.arch, self.deb_srv, self.deb_desk]
         both_sessions = [self.sess_srv, self.sess_desk]
 
-        # 1. Narrow ordinary files (LICENSE, src/prove/curves.txt) + Cargo version-only bump -> ordinary.
+        # 1. Narrow ordinary file (LICENSE) + Cargo version-only bump -> ordinary. curves.txt is a program change.
         (repo / "Cargo.toml").write_text(
             '[package]\nname = "sandyard"\nversion = "0.7.0"\n\n[dependencies]\nlibc = "0.2"\n',
             encoding="utf-8",
@@ -2265,12 +3469,21 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             encoding="utf-8",
         )
         (repo / "LICENSE").write_text("Apache-2.0 (updated notice)\n", encoding="utf-8")
-        (repo / "src/prove/curves.txt").write_text("curve v2\n", encoding="utf-8")
         git_run(repo, "add", ".")
         git_run(repo, "commit", "-qm", "narrow ordinary change + version bump")
         c_ord = git_run(repo, "rev-parse", "HEAD")
         self.assertEqual(release.classify_fast_changes(repo, c_full, c_ord), ([], []))
         release.check_fast_protected_changes(repo, c_full, c_ord, ubuntu_only, (), ())
+
+        git_run(repo, "reset", "-q", "--hard", c_ord)
+        (repo / "src/prove/curves.txt").write_text("curve v2\n", encoding="utf-8")
+        git_run(repo, "add", "src/prove/curves.txt")
+        git_run(repo, "commit", "-qm", "change curves.txt")
+        c_curves = git_run(repo, "rev-parse", "HEAD")
+        prot_curves, meas_curves = release.classify_fast_changes(repo, c_full, c_curves)
+        self.assertIn("src/prove/curves.txt", prot_curves)
+        self.assertEqual(meas_curves, [])
+        git_run(repo, "reset", "-q", "--hard", c_ord)
 
         # 1b. Every Rust module formerly exempted (cli, hints, ls, printed, siblings, prove/place) is now PROTECTED.
         for prot_path in ("src/cli.rs", "src/hints.rs", "src/ls.rs", "src/printed.rs", "src/siblings.rs", "src/prove/place.rs"):
@@ -2283,7 +3496,7 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             self.assertIn(prot_path, p_list, prot_path)
         git_run(repo, "reset", "-q", "--hard", c_ord)
 
-        # 2. Dependency change in Cargo.toml is protected.
+        # 2. Dependency change in Cargo.toml is protected and needs a new measurement.
         (repo / "Cargo.toml").write_text(
             '[package]\nname = "sandyard"\nversion = "0.7.0"\n\n[dependencies]\nlibc = "0.3"\n',
             encoding="utf-8",
@@ -2293,7 +3506,19 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         c_dep = git_run(repo, "rev-parse", "HEAD")
         prot, meas = release.classify_fast_changes(repo, c_full, c_dep)
         self.assertEqual(prot, ["Cargo.toml"])
-        self.assertEqual(meas, [])
+        self.assertEqual(meas, ["Cargo.toml"])
+
+        git_run(repo, "reset", "-q", "--hard", c_ord)
+        (repo / "Cargo.lock").write_text(
+            '[[package]]\nname = "sandyard"\nversion = "0.7.0"\n\n[[package]]\nname = "libc"\nversion = "0.2.1"\n',
+            encoding="utf-8",
+        )
+        git_run(repo, "add", "Cargo.lock")
+        git_run(repo, "commit", "-qm", "lock dep change")
+        c_lock = git_run(repo, "rev-parse", "HEAD")
+        prot_lock, meas_lock = release.classify_fast_changes(repo, c_full, c_lock)
+        self.assertEqual(prot_lock, ["Cargo.lock"])
+        self.assertEqual(meas_lock, ["Cargo.lock"])
 
         # 3. Brand-new unlisted file under src/ is protected by default.
         git_run(repo, "reset", "-q", "--hard", c_ord)
@@ -2321,15 +3546,27 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         # Providing all five judged measurements satisfies the check!
         release.check_fast_protected_changes(repo, c_full, c_mv, all_five, both_sessions, self.five_measures)
 
-        # 5. src/rules.rs, src/run.rs, src/supervisor.rs, src/types.rs, src/service.rs, and src/test.rs each require --measure.
-        for path in ("src/rules.rs", "src/run.rs", "src/supervisor.rs", "src/types.rs", "src/service.rs", "src/test.rs"):
+        # 5. Each measure path requires --measure. src/test.rs and src/timeout.rs do not.
+        # src/cli.rs, src/main.rs and src/setup.rs stay protected without a measurement.
+        for path in release.FAST_MEASURE_PATHS:
+            if path in ("Cargo.toml", "Cargo.lock"):
+                continue
             git_run(repo, "reset", "-q", "--hard", c_ord)
-            (repo / path).write_text("// changed\n", encoding="utf-8")
+            (repo / path).write_text("changed\n", encoding="utf-8")
             git_run(repo, "add", path)
             git_run(repo, "commit", "-qm", f"change {path}")
             c_m = git_run(repo, "rev-parse", "HEAD")
             _p, m = release.classify_fast_changes(repo, c_full, c_m)
             self.assertIn(path, m, path)
+        for path in ("src/test.rs", "src/timeout.rs", "src/cli.rs", "src/main.rs", "src/setup.rs"):
+            git_run(repo, "reset", "-q", "--hard", c_ord)
+            (repo / path).write_text("// changed\n", encoding="utf-8")
+            git_run(repo, "add", path)
+            git_run(repo, "commit", "-qm", f"change {path}")
+            c_plain = git_run(repo, "rev-parse", "HEAD")
+            p_plain, m_plain = release.classify_fast_changes(repo, c_full, c_plain)
+            self.assertIn(path, p_plain, path)
+            self.assertEqual(m_plain, [], path)
 
         # 6. validate_measure_results rejects failed verdict, wrong archive, and Arm64.
         c_tree = git_run(repo, "rev-parse", f"{c_ord}^{{tree}}")
@@ -2362,7 +3599,34 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         c_07 = git_run(repo2, "rev-parse", "HEAD")
         prot_pre, meas_pre = release.classify_fast_changes(repo2, c_pre07, c_07)
         self.assertIn("src/wall.rs", prot_pre)
-        self.assertEqual(meas_pre, [])
+        self.assertIn("src/wall.rs", meas_pre)
+
+    def test_every_fast_list_path_exists_in_the_commit(self) -> None:
+        commit = git_run(ROOT, "rev-parse", "HEAD")
+        names = set(
+            release.evidence.git(ROOT, "ls-tree", "-r", "--name-only", commit).decode("utf-8").splitlines()
+        )
+        self.assertNotIn("src/prove/curves.txt", release.FAST_ORDINARY_PROGRAM_FILES)
+        self.assertEqual(set(release.FAST_ORDINARY_PROGRAM_FILES), {"LICENSE"})
+        for gone in ("src/test.rs", "src/timeout.rs", "src/cli.rs", "src/main.rs", "src/setup.rs"):
+            self.assertNotIn(gone, release.FAST_MEASURE_PATHS, gone)
+        for kept in (
+            "src/reserve.rs",
+            "src/starter.rs",
+            "src/wall.rs",
+            "src/nono.rs",
+            "src/check.rs",
+            "src/yards.rs",
+            "src/folders.rs",
+            "build.rs",
+            "rust-toolchain.toml",
+            "packaging/apparmor/sandyard",
+            "Cargo.toml",
+            "Cargo.lock",
+        ):
+            self.assertIn(kept, release.FAST_MEASURE_PATHS, kept)
+        for path in (*release.FAST_ORDINARY_PROGRAM_FILES, *release.FAST_MEASURE_PATHS):
+            self.assertIn(path, names, path)
 
 
 class TestFirstTryWorkflow(unittest.TestCase):

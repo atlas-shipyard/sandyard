@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Measure the start time and the idle memory of an installed Sandyard, and judge the result.
 
-  measure.py measure --commit C --archive A [--old-commit C --old-archive A] [--part start:3] [--trial]
+  measure.py measure --commit C --archive A [--release R] [--old-commit C --old-archive A] [--part start:3] [--trial]
       On a disposable machine only: installs the archive, measures in blocks and prints one line of
       raw values for each block. With an old version, both are measured in turns. Without one, the
       new version is measured alone.
   measure.py watch --machine 'NAME-*.scope' --out FILE
       On the computer around a virtual machine: writes how busy everything else there was.
-  measure.py judge --system NAME --commit C --archive A [--old-commit C --old-archive A]
+  measure.py judge --system NAME --commit C --archive A [--release R] [--old-commit C --old-archive A]
                    [--watch FILE] [--cut-off RUN=REASON] LOG...
       Anywhere in the repository: reads the lines from the logs and judges them.
       Exit code 0: every limit holds. 1: a limit is exceeded. 3: no result, also for broken input.
       4: every limit holds, but a run was cut off, and a person must look at the reason.
       Without an old version only the fixed limits count, and the result says that nothing was
       compared. Give the old version here exactly when it was measured, else there is no result.
+
+--release R is the archive that is to be released, built or downloaded apart from the measured one. Every byte of the
+two must be the same. Without it only the name in `sandyard` is looked at, and each verdict says so: `sandyard-wall`
+names nothing. packaging/release.py compares the checksums with its own build in any case.
 
 The measuring itself is in tests/start_time.rs and tests/memory.rs. A full measurement of one version
 has 5 blocks of 20 pairs and 5 blocks of 4 idle yards. A disturbance costs only its own block: a later
@@ -42,10 +46,12 @@ import os
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -122,11 +128,49 @@ SYSTEMS: dict[str, tuple[tuple[str, ...], str | None, bool | None]] = {
     "arch": (("arch", "omarchy"), None, None),
 }
 
+# What a verdict says about --release, in the JSON and in words.
+RELEASE = {
+    "not compared": "No --release was given, so nothing shows that the new archive has the bytes that are released.",
+    "the same": "The new archive was compared with the released one, and every byte is the same.",
+    "another": "The new archive was compared with the released one, and it is another one.",
+}
 NOT_COMPARED = "No version before was given, so nothing was compared. Only the fixed limits count here."
 
 
 class Unreadable(Exception):
     """A record that says nothing, so it can never be part of a pass."""
+
+
+def open_regular(file: Path) -> tuple[int, os.stat_result]:
+    """Open a regular file without waiting. A pipe or another thing that is no regular file is refused."""
+    try:
+        fd = os.open(file, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as error:
+        raise Unreadable(f"{file} cannot be read: {error}") from error
+    found = os.fstat(fd)
+    if not stat.S_ISREG(found.st_mode):
+        os.close(fd)
+        raise Unreadable(f"{file} is no regular file")
+    return fd, found
+
+
+def regular_bytes(file: Path) -> bytes:
+    """The bytes of a regular file. A pipe or another thing that is no regular file is refused without waiting."""
+    fd, _found = open_regular(file)
+    try:
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def regular_text(file: Path) -> str:
+    return regular_bytes(file).decode("utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +575,33 @@ def watch(patterns: list[str], out: Path, seconds: float) -> int:
 # What a version is
 # ---------------------------------------------------------------------------
 
+def fix_archives(args: argparse.Namespace, folder: Path) -> None:
+    """Puts private copies in the place of the archives that were given. Each is opened once, so the bytes that are
+    compared, named, judged and installed are the same ones, whatever happens to the files meanwhile."""
+    def copy(file: Path, to: Path) -> tuple[int, int]:
+        # Without waiting, because a pipe with no writer would hold the opening.
+        fd, found = open_regular(file)
+        with open(fd, "rb") as given, to.open("xb") as own:
+            shutil.copyfileobj(given, own)
+        return found.st_dev, found.st_ino
+
+    seen = {}
+    for name in ("archive", "release", "old_archive"):
+        if (given := getattr(args, name)) is None:
+            continue
+        given = given.resolve()
+        place = folder / name
+        place.mkdir()
+        seen[name] = copy(given, place / given.name)
+        # The installer for Arm64 lies beside its archive, and run.py checks both.
+        for beside in (f"{given.name}.build-info", "install.sh"):
+            if given.with_name(beside).is_file():
+                copy(given.with_name(beside), place / beside)
+        setattr(args, name, place / given.name)
+    if seen["archive"] == seen.get("release"):
+        raise Unreadable("--release is the measured file itself, which shows nothing")
+
+
 def archive_identity(archive: Path) -> dict[str, str]:
     """The checksums of an archive and of the two programs in it."""
     result = {"archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
@@ -626,6 +697,19 @@ def archive_problems(archive: Path, commit: str, arch: str | None = None) -> lis
                 if machine is not None and machine != expected_machine:
                     problems.append(f"the archive binary {name} is not built for {arch}")
     return problems
+
+
+def release_problems(archive: Path, release: Path) -> list[str]:
+    """Every byte of the measured archive must be the one that is released. If not, the files that differ."""
+    if archive.read_bytes() == release.read_bytes():
+        return []
+    files = []
+    for one in (archive, release):
+        with tarfile.open(one, "r:gz") as tar:
+            files.append({member.name: tar.extractfile(member).read() for member in tar.getmembers() if member.isreg()})
+    ours, theirs = files
+    others = sorted(name for name in ours.keys() | theirs.keys() if ours.get(name) != theirs.get(name))
+    return [f"the measured archive is not the one of the release, other in: {', '.join(others) or 'the way it was packed'}"]
 
 
 def judge_problems(commit: str) -> list[str]:
@@ -991,11 +1075,13 @@ def describe_quiet(record: dict, watches: list[list[dict]]) -> list[str]:
 
 
 def run_judge(args: argparse.Namespace) -> int:
-    versions = {"new": (args.commit, args.archive)}
-    if args.old_commit is not None:
-        versions["old"] = (args.old_commit, args.old_archive)
     try:
-        return judge_files(args, versions)
+        with tempfile.TemporaryDirectory(prefix="judge-") as folder:
+            fix_archives(args, Path(folder))
+            versions = {"new": (args.commit, args.archive)}
+            if args.old_commit is not None:
+                versions["old"] = (args.old_commit, args.old_archive)
+            return judge_files(args, versions)
     except Exception as error:  # whatever it is: 1 says that a limit is exceeded, and nothing else
         print(f"NO RESULT: the input cannot be read: {error!r}", file=sys.stderr)
         return 3
@@ -1005,24 +1091,27 @@ def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]])
     trees = {name: git("rev-parse", f"{c}^{{tree}}").decode().strip() for name, (c, _) in versions.items()}
     identities = identities_of(versions)
     arch = getattr(args, "arch", ARCH)
+    bytes_differ = release_problems(args.archive, args.release) if args.release else []
+    release = "another" if bytes_differ else "the same" if args.release else "not compared"
     wanted = {
         "system": args.system,
         "arch": arch,
         "source_tree": trees["new"],
         "versions": identities,
         "problems": [p for c, a in versions.values() for p in archive_problems(a, c, arch)] + judge_problems(args.commit)
-        + compared_with_itself(archive=[one["archive_sha256"] for one in identities.values()], tree=list(trees.values())),
+        + compared_with_itself(archive=[one["archive_sha256"] for one in identities.values()], tree=list(trees.values()))
+        + bytes_differ,
     }
     records, damaged, watches = [], [], []
     for log in args.logs:
-        found, bad = from_log(log.read_text(encoding="utf-8", errors="replace"))
+        found, bad = from_log(regular_text(log))
         records += found
         damaged += [f"{log.name}: {problem}" for problem in bad]
     # The programs that measured can be those of another commit, as long as they are the same ones.
     others = {record.get("source_tree") for record in records} - {trees["new"], None}
     wanted["same_programs"] = sorted(tree for tree in others if not other_programs_since(tree, args.commit))
     for file in args.watch:
-        looks, bad = read_watch(file.read_text(encoding="utf-8", errors="replace"))
+        looks, bad = read_watch(regular_text(file))
         watches.append(looks)
         damaged += [f"{file.name}: {problem}" for problem in bad]
     results, notes = judge(records, damaged, wanted, watches, dict(args.cut_off))
@@ -1040,15 +1129,17 @@ def judge_files(args: argparse.Namespace, versions: dict[str, tuple[str, Path]])
         except Unreadable as error:
             print(f"(its looks cannot be read: {error})")
     for kind, result in results.items():
+        result["release"] = release
         print(f"\n{kind}: {result['verdict'].upper()}")
         for part in ("numbers", "exceeded", "problems", "blocks"):
             for line in result[part]:
                 print(f"  {'OVER THE LIMIT: ' if part == 'exceeded' else ''}{line}")
-        for note in notes:
+        for note in (RELEASE[release], *notes):
             print(f"  Note: {note}")
     if args.out:
-        whole = {"wanted": wanted, "results": results, "notes": notes, "records": records, "watches": watches}
-        args.out.write_text(json.dumps(whole, indent=1) + "\n", encoding="utf-8")
+        whole = {"wanted": wanted, "release": release, "results": results, "notes": notes, "records": records, "watches": watches}
+        with args.out.open("x", encoding="utf-8") as file:  # main has taken away what was there
+            file.write(json.dumps(whole, indent=1) + "\n")
     verdicts = {result["verdict"] for result in results.values()}
     return 1 if "failed" in verdicts else 3 if "no result" in verdicts else 0 if verdicts == {PASSED} else 4
 
@@ -1246,6 +1337,20 @@ def run_measure(args: argparse.Namespace) -> int:
         print("Refusing to run on this computer: it installs Sandyard and changes the system. On a disposable "
               "machine, set GITHUB_ACTIONS=true or pass --this-computer-may-be-changed.", file=sys.stderr)
         return 2
+    with tempfile.TemporaryDirectory(prefix="measure-") as folder:
+        try:
+            fix_archives(args, Path(folder))
+        except Unreadable as error:
+            print(f"Refusing to measure: {error}", file=sys.stderr)
+            return 2
+        return measure_fixed(args)
+
+
+def measure_fixed(args: argparse.Namespace) -> int:
+    """Measures the private copies of the archives."""
+    if args.release and (others := release_problems(args.archive, args.release)):
+        print("Refusing to measure: " + "; ".join(others), file=sys.stderr)
+        return 2
     both = args.old_commit is not None
     if both:
         sums = [hashlib.sha256(archive.read_bytes()).hexdigest() for archive in (args.archive, args.old_archive)]
@@ -1261,9 +1366,9 @@ def run_measure(args: argparse.Namespace) -> int:
         print("The files here are not exactly those of a commit.", file=sys.stderr)
         return 2
     plan = args.part or ([f"{kind}:1" for kind in SAMPLES] if args.trial else EVERY_BLOCK)
-    versions = {"new": (args.commit, args.archive.resolve())}
+    versions = {"new": (args.commit, args.archive)}
     if both:
-        versions["old"] = (args.old_commit, args.old_archive.resolve())
+        versions["old"] = (args.old_commit, args.old_archive)
     virtual = subprocess.run(["systemd-detect-virt"], stdout=subprocess.PIPE, text=True).stdout.strip()
     common = {
         "system": system, "pretty": pretty, "kernel": kernel, "arch": arch, "virtual": virtual, "kvm": Path("/dev/kvm").exists(),
@@ -1320,6 +1425,14 @@ def reason(words: str) -> tuple[str, str]:
     return name, why.strip()
 
 
+def bad_out(out: Path, inputs: list[Path]) -> str:
+    """Why the verdict may not be written there, or nothing."""
+    for file in inputs:
+        if out.resolve() == file.resolve() or out.exists() and file.exists() and out.samefile(file):
+            return f"{out} is {file}, which the judge reads"
+    return f"{out} is no regular file" if out.exists() and not out.is_file() else ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Measure an installed Sandyard and judge the result.")
     commands = ap.add_subparsers(dest="command", required=True)
@@ -1329,6 +1442,7 @@ def main(argv: list[str] | None = None) -> int:
     for command in (measuring, judging):
         command.add_argument("--commit", type=full_commit, required=True)
         command.add_argument("--archive", type=Path, required=True)
+        command.add_argument("--release", type=Path, help="the archive that is to be released, which must have the same bytes")
         command.add_argument("--old-commit", type=full_commit)
         command.add_argument("--old-archive", type=Path)
     measuring.add_argument("--part", type=part, action="append", help="only this block, which a full run left disturbed or did not reach; can be given more than once")
@@ -1355,6 +1469,11 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.command == "watch":
         return watch(args.machine, args.out, args.seconds)
+    if args.command == "judge" and args.out:
+        inputs = [args.archive, args.release, args.old_archive, *args.watch, *args.logs]
+        if why := bad_out(args.out, [file for file in inputs if file]):
+            ap.error(f"--out: {why}")
+        args.out.unlink(missing_ok=True)  # an earlier verdict is not the one of this call, however it ends
     if (args.old_commit is None) != (args.old_archive is None):
         ap.error("--old-commit and --old-archive belong together")
     if args.command == "measure" and args.plant and not args.trial:

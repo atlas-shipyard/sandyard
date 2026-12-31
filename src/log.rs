@@ -257,16 +257,17 @@ pub fn finish_run_log(
     reason: EndReason,
     exit_code: Option<i32>,
 ) -> SandyardResult<bool> {
-    finish_run_log_with_cause(paths, run_id, reason, None, exit_code)
+    finish_run_log_with_cause(paths, run_id, reason, None, None, exit_code)
 }
 
 /// Same as [`finish_run_log`], carrying `memory_cause` when `reason` is
-/// [`EndReason::MemoryLimitExceeded`].
+/// [`EndReason::MemoryLimitExceeded`], and `memory_unwritten` when that cause is the yard's own limit.
 pub(crate) fn finish_run_log_with_cause(
     paths: &SandyardPaths,
     run_id: &RunId,
     reason: EndReason,
     memory_cause: Option<MemoryCause>,
+    memory_unwritten: Option<u64>,
     exit_code: Option<i32>,
 ) -> SandyardResult<bool> {
     let (mut writer, mut bytes) = open_again(paths, run_id)?;
@@ -286,10 +287,13 @@ pub(crate) fn finish_run_log_with_cause(
         let memory_cause = (reason == EndReason::MemoryLimitExceeded)
             .then_some(memory_cause)
             .flatten();
+        let memory_unwritten =
+            memory_unwritten.filter(|_| memory_cause == Some(MemoryCause::OwnLimit));
         missing += &json_line(&LogEvent::End {
             time: Timestamp::now(),
             reason,
             memory_cause,
+            memory_unwritten,
             exit_code,
             nono_audit: NonoAuditStatus::Unavailable { detail },
         })?;
@@ -380,6 +384,22 @@ pub(crate) fn end_with_cause_of(events: &[LogEvent]) -> Option<(EndReason, Optio
         } => Some((*reason, *memory_cause)),
         _ => None,
     })
+}
+
+/// How much file data of the yard was not on the disk yet at its end, if the last line of this log
+/// says so. See [`LogEvent::End`].
+pub(crate) fn unwritten_in(log: &Path) -> Option<u64> {
+    let log = read_run_log(log).ok()?;
+    log.events
+        .iter()
+        .rev()
+        .take(2)
+        .find_map(|event| match event {
+            LogEvent::End {
+                memory_unwritten, ..
+            } => *memory_unwritten,
+            _ => None,
+        })
 }
 
 fn json_line(event: &impl serde::Serialize) -> SandyardResult<String> {
@@ -694,6 +714,13 @@ fn believed(line: &[u8]) -> Option<LogEvent> {
             memory_cause: Some(_),
             ..
         } if reason != EndReason::MemoryLimitExceeded
+    ) || matches!(
+        event,
+        LogEvent::End {
+            memory_cause,
+            memory_unwritten: Some(_),
+            ..
+        } if memory_cause != Some(MemoryCause::OwnLimit)
     ) {
         return None;
     }
@@ -1686,10 +1713,18 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>, moment: Moment) ->
             time,
             reason,
             memory_cause,
+            memory_unwritten,
             exit_code,
             nono_audit,
         } => {
-            let reason = end_reason_with_cause(reason, *memory_cause);
+            let mut reason = end_reason_with_cause(reason, *memory_cause);
+            if let Some(bytes) = memory_unwritten {
+                reason += &format!(
+                    " (shortly before, {} of its memory was file data that was not yet written to \
+                     the disk)",
+                    crate::ls::format_bytes(*bytes)
+                );
+            }
             let code = exit_code.map_or(String::new(), |c| format!(", exit code {c}"));
             let (record, detail) = match nono_audit {
                 NonoAuditStatus::Intact => ("intact", ""),
@@ -2449,6 +2484,22 @@ mod tests {
         }
         // The command is on a line of its own below the sentence, so check the whole text.
         assert!(!shown.contains("sandyard allow"), "{shown}");
+        assert!(!shown.contains("npm 9.2"), "{shown}");
+
+        let npm = "The request came without a valid sign-in for the yard's proxy. Most programs ask again \
+             with it. npm 9.2 from apt on Ubuntu 24.04 and Debian 13 may never send that sign-in. The \
+             owner of this computer can repair it outside the yard with: sudo npm install -g npm@10";
+        let shown = shown_for(
+            "run-npm-sign-in",
+            &[(1_100, "registry.npmjs.org", 443, "no-sign-in")],
+        );
+        assert!(
+            shown.contains(&format!(
+                "  blocked  registry.npmjs.org, port 443, by nono. {npm}\n"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("sandyard allow"), "{shown}");
 
         let shown = shown_for(
             "run-route-ended",
@@ -2774,6 +2825,7 @@ mod tests {
             time: Timestamp::from_unix_ms(2),
             reason: EndReason::CommandExited,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: Some(0),
             nono_audit: NonoAuditStatus::Intact,
         });
@@ -2875,6 +2927,7 @@ mod tests {
             time: Timestamp::from_unix_ms(3),
             reason: EndReason::StoppedByOwner,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         });
@@ -2937,6 +2990,7 @@ mod tests {
             time: Timestamp::from_unix_ms(9_000),
             reason: EndReason::MemoryLimitExceeded,
             memory_cause: Some(MemoryCause::ForOtherYards),
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: NonoAuditStatus::Intact,
         };
@@ -2966,6 +3020,7 @@ mod tests {
             time: Timestamp::from_unix_ms(9_000),
             reason: EndReason::CommandExited,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: Some(0),
             nono_audit: NonoAuditStatus::Intact,
         })
@@ -2992,6 +3047,70 @@ mod tests {
         ] {
             let line = end_reason_with_cause(&EndReason::MemoryLimitExceeded, Some(cause));
             assert!(line.contains(needle), "{cause:?}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_log_names_unwritten_file_data_and_an_older_one_is_read_as_before() {
+        let line = |cause: &str, more: &str| {
+            format!(
+                r#"{{"event":"end","time":"2026-12-15T01:02:03.000Z","reason":"memory-limit-exceeded","memory_cause":"{cause}"{more},"exit_code":null,"nono_audit":{{"state":"intact"}}}}"#
+            )
+        };
+        let shown = |event: &LogEvent| {
+            show(&RunLog {
+                events: vec![event.clone()],
+                problems: Vec::new(),
+            })
+        };
+        // 1. A line of 0.7 has no such number, and keeps its words. It is also written as before.
+        let old = line("own-limit", "");
+        let parsed = believed(old.as_bytes()).expect("the end of 0.7 must parse");
+        assert!(matches!(
+            parsed,
+            LogEvent::End {
+                memory_cause: Some(MemoryCause::OwnLimit),
+                memory_unwritten: None,
+                ..
+            }
+        ));
+        assert_eq!(json_line(&parsed).unwrap().trim_end(), old);
+        let words = "  end    The yard was ended because it reached its own memory limit";
+        assert!(shown(&parsed).contains(&format!("{words}\n")));
+        // 2. With the number it comes back as it was written, and `sandyard log` says it.
+        let new = line("own-limit", r#","memory_unwritten":503316480"#);
+        let parsed = believed(new.as_bytes()).expect("the end of 0.8 must parse");
+        assert_eq!(json_line(&parsed).unwrap().trim_end(), new);
+        let text = shown(&parsed);
+        let more = " (shortly before, 480.0 MiB of its memory was file data that was not yet written to the disk)\n";
+        assert!(text.contains(&format!("{words}{more}")), "{text}");
+        // 3. No other cause can have it, so nobody believes such a line.
+        for cause in ["shared-limit", "computer", "unknown"] {
+            assert!(believed(line(cause, "").as_bytes()).is_some(), "{cause}");
+            let wrong = line(cause, r#","memory_unwritten":503316480"#);
+            assert!(believed(wrong.as_bytes()).is_none(), "{cause}");
+        }
+    }
+
+    #[test]
+    fn the_last_line_of_a_killed_supervisor_keeps_unwritten_file_data() {
+        use MemoryCause::{OwnLimit, SharedLimit};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+        let yard = YardId::new("yard-1").unwrap();
+        for (n, cause, unwritten, kept) in [
+            (1, OwnLimit, Some(5), Some(5)),
+            (2, OwnLimit, None, None),
+            (3, SharedLimit, Some(5), None),
+        ] {
+            let run = gen_run_id(n);
+            drop(write_start_log(&paths, &run, &yard));
+            let reason = EndReason::MemoryLimitExceeded;
+            finish_run_log_with_cause(&paths, &run, reason, Some(cause), unwritten, None).unwrap();
+            let log = paths.run_log_path(&run);
+            let events = read_run_log(&log).unwrap().events;
+            assert_eq!(end_with_cause_of(&events), Some((reason, Some(cause))));
+            assert_eq!(unwritten_in(&log), kept, "{cause:?}");
         }
     }
 

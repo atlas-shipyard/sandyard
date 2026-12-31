@@ -21,8 +21,8 @@ use crate::folders::{ensure_private_dir, refuse};
 use crate::land::{already_landed, finish_locked};
 use crate::log::{finish_run_log_with_cause, read_run_log};
 use crate::presets::{
-    PresetStartCheck, StartCheckHook, apply_key_route_command, apply_model_route_command,
-    check_preset_start, find_agent_program, get_preset, has_sign_in, passed_over,
+    PresetStartCheck, StartCheckHook, agent_program, apply_key_route_command,
+    apply_model_route_command, check_preset_start, get_preset, has_sign_in,
 };
 use crate::printed;
 use crate::project_settings::{self, ApprovedSettings, SETTINGS_FILE_NAME, launch_inputs};
@@ -43,14 +43,14 @@ use crate::terminal::{
     connect_launcher_channel_detachable, end_if_asked, handoff_yard_lock, hold_interrupts,
     wait_for_outcome, yard_has_stopped,
 };
-use crate::tools::{Owner, validate_tool_dirs};
+use crate::tools::{Owner, owner_with_tools};
 use crate::types::{
     AllowedServer, CheckedDir, EffectiveRules, EndReason, LogEvent, MemoryCause, NonoAuditStatus,
     PresetKind, PresetSpec, ProjectIdentity, ProjectRules, PublishSpec, Refusal, RefusalKind,
     RunEnd, RunId, RunMode, RunOutcome, RunRequest, SandyardPaths, SandyardResult, ServiceSpec,
     SharedLimits, SupervisorStartSpec, Timestamp, YardId, YardLayout, YardLimits,
 };
-use crate::unattended::{detect_run_mode, logout_warning, logout_warning_for_detached};
+use crate::unattended::{detect_run_mode, logout_warning_beside, logout_warning_for_detached};
 use crate::wall::read_only_places;
 use crate::yards::{
     YardLock, acquire_fresh_yard, acquire_yard, cleanup_abandoned_temp_dirs, cleanup_test_folders,
@@ -606,8 +606,7 @@ fn resolve(
             is_new,
         )?,
     };
-    let owner = Owner::from_env(paths)?;
-    let tool_dirs = validate_tool_dirs(&effective_rules.rules.tool_dirs, &owner)?;
+    let (owner, tool_dirs) = owner_with_tools(paths, &effective_rules.rules, rules, Some(project))?;
     let read_only = read_only_folders(&request.read_only, &owner, project)?;
     let given = given_variables(&request.env)?;
     let mut command = Vec::new();
@@ -790,7 +789,7 @@ pub(crate) fn add_last_line(
 ) {
     if fs::symlink_metadata(paths.run_log_path(run)).is_ok() {
         let (reason, cause) = reason.unwrap_or((EndReason::SupervisorError, None));
-        if let Err(e) = finish_run_log_with_cause(paths, run, reason, cause, None) {
+        if let Err(e) = finish_run_log_with_cause(paths, run, reason, cause, None, None) {
             warn(&texts::no_last_line(run, &e.message));
         }
     }
@@ -869,10 +868,12 @@ struct Ready {
     allowed_servers: Vec<AllowedServer>,
     /// The names of everything that the command finds in its environment.
     variables: Vec<String>,
-    /// About another program of the same name, see [`passed_over`].
+    /// About another program of the same name, see [`crate::presets::passed_over`].
     other_program: Option<String>,
     /// What the owner's exclusions took off the list.
     excluded: Vec<ExcludedServer>,
+    /// What the owner has to know before the run starts, if a logout would end it.
+    logout_warning: Option<String>,
 }
 
 /// A different yard could be free by the time the owner copies the retry.
@@ -932,14 +933,9 @@ fn prepare(
     } = plan;
     let mut other_program = None;
     if let Some(preset) = &preset {
-        let search = std::env::var_os("PATH");
-        let program = find_agent_program(preset, &tool_dirs, &owner, search.as_deref())?;
-        other_program = passed_over(preset, &tool_dirs, &owner, search.as_deref(), &program);
-        let program = program.into_os_string().into_string().map_err(|_| {
-            let reason = format!("The path of {} is not valid UTF-8.", preset.display_name);
-            Refusal::new(RefusalKind::SetupFailed, reason)
-        })?;
-        command[0] = program;
+        let program = agent_program(preset, &tool_dirs, &owner)?;
+        other_program = program.other;
+        command[0] = program.path;
     }
     let read_only = read_only.into_iter().map(|(folder, _)| folder).collect();
 
@@ -969,7 +965,9 @@ fn prepare(
     })?;
 
     let preset_key = routes.preset_key().cloned();
-    require_all_protections(paths, Some(&effective_rules.rules))?;
+    let (_, logout_warning) = logout_warning_beside(mode, || {
+        require_all_protections(paths, Some(&effective_rules.rules))
+    })?;
     let run_id = new_run_id(paths)?;
     let resolve_command = resolve_in(
         request.resolve_command,
@@ -1017,6 +1015,7 @@ fn prepare(
         allowed_servers,
         variables,
         other_program,
+        logout_warning,
     })
 }
 
@@ -1834,8 +1833,8 @@ fn launch(
     };
     throwaway.iter().for_each(Throwaway::warn);
     // Nothing runs yet, so there is still time to change it.
-    if let Some(warning) = logout_warning(start.mode) {
-        warn(&warning);
+    if let Some(warning) = &ready.logout_warning {
+        warn(warning);
     }
     let service = ServiceSpec {
         run_id: start.run_id.clone(),
@@ -1886,6 +1885,7 @@ fn launch(
                 reason: EndReason::TerminalClosed,
                 memory_cause: None,
                 memory_held: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 signal: None,
                 nono_audit: NonoAuditStatus::Unavailable {
@@ -2006,6 +2006,7 @@ fn taken_over_run_outcome(start: &SupervisorStartSpec) -> RunOutcome {
         reason: EndReason::TerminalClosed,
         memory_cause: None,
         memory_held: None,
+        memory_unwritten: None,
         exit_code: Some(attach::TAKEN_OVER_EXIT_CODE),
         signal: None,
         nono_audit: NonoAuditStatus::Unavailable {
@@ -2267,6 +2268,7 @@ pub(crate) fn search_log(
             LogEvent::End {
                 reason,
                 memory_cause,
+                memory_unwritten,
                 exit_code,
                 nono_audit,
                 ..
@@ -2274,6 +2276,7 @@ pub(crate) fn search_log(
                 reason,
                 memory_cause,
                 memory_held: None,
+                memory_unwritten,
                 exit_code,
                 signal: None,
                 nono_audit,
@@ -2400,6 +2403,7 @@ pub(crate) fn settle(
             (Ok(RunOutcome::Finished(end)), Some((reason, memory_cause))) => {
                 end.reason = reason;
                 end.memory_cause = memory_cause;
+                end.memory_unwritten = crate::log::unwritten_in(&paths.run_log_path(run));
             }
             (Err(refusal), Some((reason, memory_cause))) => {
                 texts::ended_before_the_start(
@@ -3195,6 +3199,7 @@ mod tests {
             time,
             reason,
             memory_cause: written,
+            memory_unwritten: None,
             exit_code: None,
             nono_audit: nono_audit.clone(),
         };
@@ -3204,6 +3209,7 @@ mod tests {
                 reason,
                 memory_cause,
                 memory_held: None,
+                memory_unwritten: None,
                 exit_code: None,
                 signal: None,
                 nono_audit: nono_audit.clone(),
@@ -3245,6 +3251,7 @@ mod tests {
                 time,
                 reason: EndReason::CommandExited,
                 memory_cause: None,
+                memory_unwritten: None,
                 exit_code: Some(0),
                 nono_audit: NonoAuditStatus::Intact,
             };
@@ -3278,6 +3285,7 @@ mod tests {
             time,
             reason,
             memory_cause: None,
+            memory_unwritten: None,
             exit_code: Some(7),
             nono_audit: NonoAuditStatus::Intact,
         };

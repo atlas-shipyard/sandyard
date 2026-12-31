@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::folders::{anchor, child, error, owned, pinned, refuse};
 use crate::routes::{PresetKeyRoute, RoutePlan};
 use crate::rules::parse_rules_toml;
-use crate::tools::Owner;
+use crate::tools::{Owner, ProjectFolders, add};
 use crate::types::{
     AllowedServer, CheckedDir, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath,
     ProtectedRoot, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
@@ -576,11 +576,27 @@ const MANAGERS: [(&str, &str); 8] = [
 struct Problem {
     reason: String,
     help: Help,
+    weight: Weight,
+}
+
+/// What a problem means for the other places where the program could be.
+#[derive(Clone, Copy, PartialEq)]
+enum Weight {
+    /// The first one of these is the answer, if no place has a program that can start.
+    Usual,
+    /// Only if there is no usual one either, because no setting would help.
+    Last,
+    /// No other place counts, because a yard would start this program.
+    Decides,
 }
 
 enum Help {
-    /// The owner admits these folders.
-    Admit(Vec<PathBuf>),
+    /// The owner admits the folders `dirs`. `way` has also those that lie in them and hold a part of
+    /// the way to the program.
+    Admit {
+        dirs: Vec<PathBuf>,
+        way: Vec<PathBuf>,
+    },
     /// This command names the real program.
     Ask(String),
     /// The next step in whole sentences.
@@ -595,6 +611,9 @@ enum Help {
 /// [`walk`].
 /// The one exception is a release of Codex's own installer, see [`codex::open_release`]. A yard
 /// shows it without any setting, and starts it by its real path.
+/// If the first program that counts leads into the project of the start, nothing starts, because
+/// landed work could put another program there. A tool folder can hold the project, so the rule for
+/// tool folders alone does not see that.
 /// `search` is the `PATH` of the owner, which only helps to say what is missing. Nothing is started.
 pub fn find_agent_program(
     preset: &PresetSpec,
@@ -605,6 +624,7 @@ pub fn find_agent_program(
     let name = preset.command.first().map_or("", String::as_str);
     let agent = &preset.display_name;
     let shown = shown_places(tool_dirs);
+    let project = owner.project_folders()?;
     let mut places: Vec<_> = tool_dirs
         .iter()
         .map(CheckedDir::path)
@@ -616,30 +636,77 @@ pub fn find_agent_program(
         places.extend(codex::current_places(owner));
     }
 
-    let stop = |reason: String, hint| {
-        Refusal::new(RefusalKind::SetupFailed, format!("{reason}.")).with_hint(hint)
-    };
-    let mut first = None;
+    let (mut first, mut last) = (None, None);
     for program in places.iter().map(|place| place.join(name)) {
-        let problem = match look(&program, &shown, owner) {
+        let problem = match look(&program, &shown, owner, &project) {
             Ok(None) => continue,
             Ok(Some(start)) => return Ok(start),
             Err(problem) => problem,
         };
         let hint = advice(problem.help, agent, name, tool_dirs, owner);
-        let reason = format!(
-            "A yard cannot start {agent}, because {program:?} {}",
-            problem.reason
-        );
-        first.get_or_insert(stop(reason, hint));
+        let refusal = cannot_start(agent, &program, &problem.reason, hint);
+        match problem.weight {
+            Weight::Usual => _ = first.get_or_insert(refusal),
+            Weight::Last => _ = last.get_or_insert(refusal),
+            Weight::Decides => return Err(refusal),
+        }
     }
-    Err(first.unwrap_or_else(|| {
+    Err(first.or(last).unwrap_or_else(|| {
         let hint = advice(Help::Install, agent, name, tool_dirs, owner);
-        stop(
-            format!("{agent} ({name}) is not installed where a yard can start it"),
-            hint,
-        )
+        let reason = format!("{agent} ({name}) is not installed where a yard can start it.");
+        Refusal::new(RefusalKind::SetupFailed, reason).with_hint(hint)
     }))
+}
+
+fn cannot_start(agent: &str, program: &Path, reason: &str, hint: String) -> Refusal {
+    let reason = format!("A yard cannot start {agent}, because {program:?} {reason}.");
+    Refusal::new(RefusalKind::SetupFailed, reason).with_hint(hint)
+}
+
+/// What [`find_agent_program`] says about the project, once more for the program that it has found:
+/// the owner's files can have changed since. `tool_dirs` is everything that this yard shows.
+pub(crate) fn refuse_program_in_the_project(
+    preset: &PresetSpec,
+    program: &Path,
+    tool_dirs: &[CheckedDir],
+    owner: &Owner,
+) -> SandyardResult<()> {
+    let project = owner.project_folders()?;
+    match look(program, &shown_places(tool_dirs), owner, &project) {
+        Err(problem) if problem.weight != Weight::Usual => {
+            let agent = &preset.display_name;
+            let hint = advice(problem.help, agent, "", tool_dirs, owner);
+            Err(cannot_start(agent, program, &problem.reason, hint))
+        }
+        // Everything else shows when the yard starts it.
+        _ => Ok(()),
+    }
+}
+
+/// The program that a yard starts for an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentProgram {
+    /// Its path in the yard.
+    pub path: String,
+    /// About another program of the same name, see [`passed_over`].
+    pub other: Option<String>,
+}
+
+/// The answer of [`find_agent_program`] and [`passed_over`] for the `PATH` of this process. A start
+/// takes the program from here, and `sandyard check --agent` tells of it. Nothing is started.
+pub(crate) fn agent_program(
+    preset: &PresetSpec,
+    tool_dirs: &[CheckedDir],
+    owner: &Owner,
+) -> SandyardResult<AgentProgram> {
+    let search = std::env::var_os("PATH");
+    let program = find_agent_program(preset, tool_dirs, owner, search.as_deref())?;
+    let other = passed_over(preset, tool_dirs, owner, search.as_deref(), &program);
+    let path = program.into_os_string().into_string().map_err(|_| {
+        let reason = format!("The path of {} is not valid UTF-8.", preset.display_name);
+        Refusal::new(RefusalKind::SetupFailed, reason)
+    })?;
+    Ok(AgentProgram { path, other })
 }
 
 /// The release of Codex's own installer that a start would show and start now. A preview names it,
@@ -687,7 +754,8 @@ pub fn passed_over(
         let tools = tool_dirs.iter().map(CheckedDir::path);
         codex::release_to_show(preset.kind, start, tools, &owner.home).is_some()
     };
-    let problem = match look(&program, &shown_places(tool_dirs), owner) {
+    let project = owner.project_folders().ok()?;
+    let problem = match look(&program, &shown_places(tool_dirs), owner, &project) {
         // The yard could show this release of Codex too.
         Ok(Some(start)) if is_release(&start) => {
             return Some(format!(
@@ -723,9 +791,8 @@ fn advice(help: Help, agent: &str, name: &str, tool_dirs: &[CheckedDir], owner: 
         shown_path(&owner.paths.config_file)
     );
     match help {
-        Help::Admit(dirs) => {
-            admit(&dirs, tool_dirs, owner).unwrap_or_else(|e| format!("{}. {install}", e.message))
-        }
+        Help::Admit { dirs, way } => admit(&dirs, &way, tool_dirs, owner)
+            .unwrap_or_else(|e| format!("{}. {install}", e.message)),
         Help::Ask(command) => format!(
             "Run `{command}` outside the yard, and list the folder of the program that it names \
              in tool_dirs."
@@ -735,13 +802,27 @@ fn advice(help: Help, agent: &str, name: &str, tool_dirs: &[CheckedDir], owner: 
     }
 }
 
-/// The line of the settings that admits `dirs` beside the folders that are there already.
-fn admit(dirs: &[PathBuf], tool_dirs: &[CheckedDir], owner: &Owner) -> SandyardResult<String> {
+/// How the owner admits `dirs`: with a command that asks, or else with the line of the settings that
+/// has them beside the folders that are there already.
+fn admit(
+    dirs: &[PathBuf],
+    way: &[PathBuf],
+    tool_dirs: &[CheckedDir],
+    owner: &Owner,
+) -> SandyardResult<String> {
     let mut all: Vec<_> = tool_dirs.iter().map(CheckedDir::path).collect();
     for dir in dirs {
         owner.open(dir)?;
         // The new folder can hold another copy of an agent already in use.
         all.push(dir);
+    }
+    if owner.can_add
+        && let Some(command) = add::command(dirs, way, owner)
+    {
+        return Ok(format!(
+            "The command below shows what lies there and asks you. After a yes, every yard can \
+             read it from its next start.\n{command}"
+        ));
     }
     let line = toml::to_string(&BTreeMap::from([("tool_dirs", &all)])).map_err(refuse)?;
     // A message shows some letters in another way, and then the line would name another folder.
@@ -759,20 +840,34 @@ fn admit(dirs: &[PathBuf], tool_dirs: &[CheckedDir], owner: &Owner) -> SandyardR
 }
 
 /// The path that starts `program` in the yard. `None` means that there is no such program.
-fn look(program: &Path, shown: &[PathBuf], owner: &Owner) -> Result<Option<PathBuf>, Problem> {
-    let Some((file, mut hidden)) = walk(program, shown)? else {
+fn look(
+    program: &Path,
+    shown: &[PathBuf],
+    owner: &Owner,
+    project: &ProjectFolders,
+) -> Result<Option<PathBuf>, Problem> {
+    let Some(walked) = walk(program, shown)? else {
         return Ok(None);
     };
+    let interpreter = run_by(&walked.file, shown);
+    let script = interpreter.as_ref().map(|(_, found)| found.as_ref());
+    leads_into_the_project(&walked, script, project)?;
     let mut start = program.to_owned();
     if program.ends_with("codex")
-        && !hidden.is_empty()
-        && let Some(bin) = codex::npm_bin(&file)
+        && !walked.hidden.is_empty()
+        && let Some(bin) = codex::npm_bin(&walked.file)
     {
         return Err(problem(
             "is a Node launcher from npm and its package is outside the yard. The native Codex program can run directly",
-            Help::Admit(vec![codex::whole_package(bin)]),
+            Help::Admit {
+                dirs: vec![codex::whole_package(bin)],
+                way: walked.hidden,
+            },
         ));
     }
+    let Walked {
+        file, mut hidden, ..
+    } = walked;
     if program.ends_with("codex")
         && let Some(home) = codex::home_on_the_way(owner, &hidden)
     {
@@ -782,21 +877,18 @@ fn look(program: &Path, shown: &[PathBuf], owner: &Owner) -> Result<Option<PathB
         start = file.clone();
     }
     let mut script = String::new();
-    if let Some(interpreter) = interpreter(&file) {
-        let what = format!("is a script for {interpreter:?}, which ");
-        // A full path replaces the folder in front of it.
-        let places = SYSTEM_BIN_DIRS.map(|dir| Path::new(dir).join(&interpreter));
-        let found = places.iter().find_map(|path| walk(path, shown).transpose());
-        let found = found.unwrap_or_else(|| Err(problem("the yard does not have", Help::Install)));
-        let (_, more) = found.map_err(|e| problem(format!("{what}{}", e.reason), e.help))?;
-        if !more.is_empty() {
+    if let Some((name, found)) = interpreter {
+        let what = format!("is a script for {name:?}, which ");
+        let found = found.map_err(|e| problem(format!("{what}{}", e.reason), e.help))?;
+        if !found.hidden.is_empty() {
             script = what;
-            hidden.extend(more);
+            hidden.extend(found.hidden);
         }
     }
     if hidden.is_empty() {
         return Ok(Some(start));
     }
+    let way = hidden.clone();
     if program.ends_with("codex") {
         hidden = hidden.into_iter().map(codex::whole_package).collect();
     }
@@ -804,7 +896,66 @@ fn look(program: &Path, shown: &[PathBuf], owner: &Owner) -> Result<Option<PathB
     hidden.sort();
     hidden.dedup_by(|dir, outer| dir.starts_with(outer));
     let reason = format!("{script}needs folders that the yard does not show: {hidden:?}");
-    Err(problem(reason, Help::Admit(hidden)))
+    Err(problem(reason, Help::Admit { dirs: hidden, way }))
+}
+
+/// The program that runs `file`, if it is a script, and the way to it.
+fn run_by(file: &Path, shown: &[PathBuf]) -> Option<(String, Result<Walked, Problem>)> {
+    let name = interpreter(file)?;
+    // A full path replaces the folder in front of it.
+    let places = SYSTEM_BIN_DIRS.map(|dir| Path::new(dir).join(&name));
+    let found = places.iter().find_map(|path| walk(path, shown).transpose());
+    let found = found.unwrap_or_else(|| Err(problem("the yard does not have", Help::Install)));
+    Some((name, found))
+}
+
+/// The real folders on the way to a program, and to the one that runs it as a script. Who can write to
+/// one of them can change what starts.
+pub(crate) fn way_to(program: &Path) -> Vec<PathBuf> {
+    let Ok(Some(mut walked)) = walk(program, &[]) else {
+        return Vec::new();
+    };
+    if let Some((_, Ok(more))) = run_by(&walked.file, &[]) {
+        walked.way.extend(more.way);
+    }
+    walked.way
+}
+
+/// Refuses a program that landed work could replace: a folder on the way to it, or to the program that
+/// runs it as a script (`script`), is or lies in the project. What the program itself opens later
+/// is not known here.
+fn leads_into_the_project(
+    walked: &Walked,
+    script: Option<Result<&Walked, &Problem>>,
+    project: &ProjectFolders,
+) -> Result<(), Problem> {
+    let can_start =
+        walked.hidden.is_empty() && script.is_none_or(|w| w.is_ok_and(|w| w.hidden.is_empty()));
+    let script = script.and_then(Result::ok);
+    let weight = match can_start {
+        true => Weight::Decides,
+        false => Weight::Last,
+    };
+    for dir in std::iter::once(walked).chain(script).flat_map(|w| &w.way) {
+        let (reason, help) = match project.around(dir) {
+            Ok(None) => continue,
+            Ok(Some(place)) => (
+                format!("leads into {place:?}, which belongs to this project"),
+                "An agent could commit another program there, and after `sandyard land` the next \
+                 yard would start it. Install the program in a folder outside the project."
+                    .to_owned(),
+            ),
+            Err(e) => (
+                format!("cannot be compared with the project: {}", e.message),
+                e.hint.unwrap_or_default(),
+            ),
+        };
+        return Err(Problem {
+            weight,
+            ..problem(reason, Help::Say(help))
+        });
+    }
+    Ok(())
 }
 
 /// Whether `file`, to which a way through the owner's `~/.codex` leads, is the program of a release
@@ -829,22 +980,38 @@ fn check_release(owner: &Owner, home: &Path, file: &Path) -> Result<(), Problem>
 }
 
 fn problem(reason: impl Into<String>, help: Help) -> Problem {
-    let reason = reason.into();
-    Problem { reason, help }
+    Problem {
+        reason: reason.into(),
+        help,
+        weight: Weight::Usual,
+    }
+}
+
+/// The way to a program.
+struct Walked {
+    /// Where it ends.
+    file: PathBuf,
+    /// The folders on it that the yard would have to show too.
+    hidden: Vec<PathBuf>,
+    /// The real folders in which its parts lie. Who can write to one of them can change where it ends.
+    way: Vec<PathBuf>,
 }
 
 /// Walks to `program` part by part, as Linux does, also through links in the middle and `..`
-/// after them. Returns the file at the end, and the folders on the way that the yard would have
-/// to show too. `None` means that there is no such program.
-fn walk(program: &Path, shown: &[PathBuf]) -> Result<Option<(PathBuf, Vec<PathBuf>)>, Problem> {
+/// after them. `None` means that there is no such program.
+fn walk(program: &Path, shown: &[PathBuf]) -> Result<Option<Walked>, Problem> {
     if program.symlink_metadata().is_err() {
         return Ok(None);
     }
     let parts = |path: &Path| -> Vec<_> { path.iter().rev().map(OsStr::to_owned).collect() };
     let mut rest = parts(program);
     let (mut done, mut hidden, mut links) = (PathBuf::from("/"), Vec::new(), 0);
+    let mut way = Vec::new();
     while let Some(part) = rest.pop() {
         let next = done.join(&part);
+        if !way.contains(&done) {
+            way.push(done.clone());
+        }
         let is_shown = if part == ".." {
             // The folders above a tool folder are in the yard too, but nothing else in them.
             shown
@@ -886,7 +1053,11 @@ fn walk(program: &Path, shown: &[PathBuf]) -> Result<Option<(PathBuf, Vec<PathBu
         let reason = format!("leads to {done:?}, which is no program that can be started");
         return Err(problem(reason, Help::Install));
     }
-    Ok(Some((done, hidden)))
+    Ok(Some(Walked {
+        file: done,
+        hidden,
+        way,
+    }))
 }
 
 /// Refuses a version manager in the place of `program`. Some put a link to themselves there, and

@@ -1480,7 +1480,7 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 
 /// The label of the route of the key `name`: `name` in small letters, with `-` for `_` and `.`.
 /// A name that gives no DNS label has no route.
-pub(crate) fn key_label(name: &str) -> SandyardResult<String> {
+fn key_label(name: &str) -> SandyardResult<String> {
     let label: String = name
         .chars()
         .map(|c| match c {
@@ -1506,9 +1506,9 @@ pub(crate) fn key_label(name: &str) -> SandyardResult<String> {
     Ok(label)
 }
 
-/// The variable of the key `name`: `SANDYARD_KEY_` and the name in capitals, with `_` for `-` and
-/// `.`.
-pub(crate) fn key_variable(name: &str) -> String {
+/// The two variables of the key `name`: `SANDYARD_KEY_` and the name in capitals, with `_` for `-`
+/// and `.`, and the same with `_URL`. An old name without a route has them too.
+pub(crate) fn key_variables(name: &str) -> [String; 2] {
     let upper: String = name
         .chars()
         .map(|c| match c {
@@ -1516,7 +1516,50 @@ pub(crate) fn key_variable(name: &str) -> String {
             c => c.to_ascii_uppercase(),
         })
         .collect();
-    format!("{KEY_VARIABLE_PREFIX}{upper}")
+    let variable = format!("{KEY_VARIABLE_PREFIX}{upper}");
+    let url = format!("{variable}_URL");
+    [variable, url]
+}
+
+/// What a run makes of the name of a key.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KeyNames {
+    /// The first part of the route.
+    pub label: String,
+    /// Holds the placeholder.
+    pub variable: String,
+    /// Holds the address of the route.
+    pub url: String,
+}
+
+/// Why a run cannot use a key under its name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyNameFault {
+    /// The name gives no label of a route.
+    NoRoute(Refusal),
+    /// Something else gives this variable already.
+    Taken(String),
+}
+
+/// The one rule for the name of a key and its two variables. A run asks it for each key that gets
+/// a route, and `sandyard key add` before it stores one, so that no key is stored under a new name
+/// that no run takes. `is_taken` says which variables are given already.
+pub(crate) fn key_names(
+    name: &str,
+    is_taken: impl Fn(&str) -> bool,
+) -> Result<KeyNames, KeyNameFault> {
+    let label = key_label(name).map_err(KeyNameFault::NoRoute)?;
+    let [variable, url] = key_variables(name);
+    for own in [&variable, &url] {
+        if is_taken(own) {
+            return Err(KeyNameFault::Taken(own.clone()));
+        }
+    }
+    Ok(KeyNames {
+        label,
+        variable,
+        url,
+    })
 }
 
 /// Adds one stored key binding as a key route in `plan`, returning its route name and placeholder.
@@ -1529,20 +1572,26 @@ fn add_key_route(
     plan: &mut RoutePlan,
 ) -> SandyardResult<(String, Placeholder)> {
     let server = server_of(binding);
-    let name = format!("{}.{KEY_ROUTE_DOMAIN}", key_label(&binding.name)?);
+    let given = |name: &str| plan.variables.iter().any(|(other, _)| other == name);
+    let KeyNames {
+        label,
+        variable,
+        url,
+    } = key_names(&binding.name, given).map_err(|fault| match fault {
+        KeyNameFault::NoRoute(refusal) => refusal,
+        KeyNameFault::Taken(_) => {
+            let [variable, url] = key_variables(&binding.name);
+            Refusal::new(
+                RefusalKind::InvalidRules,
+                format!(
+                    "The keys of this run give the variable {variable} or {url} twice. \
+                     Store one of them again under another name."
+                ),
+            )
+        }
+    })?;
+    let name = format!("{label}.{KEY_ROUTE_DOMAIN}");
     let placeholder = Placeholder::new(&binding.host)?;
-    let variable = key_variable(&binding.name);
-    let url = format!("{variable}_URL");
-    let taken = |name: &str| plan.variables.iter().any(|(other, _)| other == name);
-    if taken(&variable) || taken(&url) {
-        return Err(Refusal::new(
-            RefusalKind::InvalidRules,
-            format!(
-                "The keys of this run give the variable {variable} or {url} twice. Store one \
-                 of them again under another name."
-            ),
-        ));
-    }
     plan.add(
         &name,
         RouteKind::Key {
@@ -1782,11 +1831,12 @@ fn attach_preset_key_route(
         }
         plan.variables.push((var_name, var_value));
     }
+    let [env_var, _] = key_variables(&binding.name);
     plan.preset_key = Some(PresetKeyRoute {
         key_name: binding.name.clone(),
         route_name,
         url: route_url,
-        env_var: key_variable(&binding.name),
+        env_var,
         host: binding.host.clone(),
         port: binding.port,
         header: binding.header.clone(),
@@ -3394,7 +3444,7 @@ mod tests {
             let key = format!("Box{}a{n}", inputs.pick(&['.', '-', '_']));
             inputs.case(&key);
             assert_eq!(key_label(&key).unwrap(), format!("box-a{n}"));
-            assert_eq!(key_variable(&key), format!("SANDYARD_KEY_BOX_A{n}"));
+            assert_eq!(key_variables(&key)[0], format!("SANDYARD_KEY_BOX_A{n}"));
             let bad = format!("{key}.");
             inputs.case(&bad);
             refused(
@@ -3695,7 +3745,13 @@ mod tests {
     #[test]
     fn a_key_name_gives_one_route_and_two_variables() {
         assert_eq!(key_label("Model_v2.main").unwrap(), "model-v2-main");
-        assert_eq!(key_variable("model-v2.main"), "SANDYARD_KEY_MODEL_V2_MAIN");
+        assert_eq!(
+            key_variables("model-v2.main"),
+            [
+                "SANDYARD_KEY_MODEL_V2_MAIN",
+                "SANDYARD_KEY_MODEL_V2_MAIN_URL"
+            ]
+        );
         assert!(key_label("-model").is_err());
         assert!(key_label(&"m".repeat(64)).is_err());
         assert!(is_route_name(&format!("model.{KEY_ROUTE_DOMAIN}")));

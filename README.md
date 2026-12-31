@@ -6,11 +6,30 @@ Sandyard has ready settings for Claude Code, Codex, Grok Build, and OMP, and `--
 
 ## Status
 
-**Version 0.7.0.** For this fast release we ran the complete tests on Ubuntu 24.04 and 26.04. We tried a first installation and run on both, on Arch and on Debian 13 desktop and server. We did not try Omarchy or run overnight tests. The last release with the full round of checks was 0.6.0. Versions before 0.5.0 were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before version 0.5.0 are not shown, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
+**Version 0.8.0.** For this fast release we ran the complete tests on Ubuntu 24.04 and 26.04. We tried a first installation and run on both, on Arch and on Debian 13 desktop and server. We did not try Omarchy or run overnight tests. The last release with the full round of checks was 0.6.0. Versions before 0.5.0 were never released. Linux only: Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04, and Ubuntu 26.04 on a 64-bit PC (`x86_64`). Windows is not supported. Sandyard does not support Linux inside Windows (WSL 2). Unattended use is still being tested. Five things that we wanted to show before version 0.5.0 are unmet or untested, among them a week of real use: [What we wanted to show and did not](docs/limits.md#17-what-we-wanted-to-show-and-did-not) names each one with its numbers. The [release page](https://github.com/atlas-shipyard/sandyard/releases) lists outstanding checks for each release. Before you rely on it to protect secrets or isolate untrusted code, read the [Limits](docs/limits.md).
 
 ## Who it is for
 
 Developers on Linux desktops or servers who run coding agents with permission prompts turned off and want walls outside the agent without maintaining custom sandboxes or VMs by hand. Sandyard is open source (Apache-2.0); the agent uses your own subscription or API key.
+
+## Three commands
+
+After [installing Sandyard](#install), three commands cover one piece of work in a Git project on a branch with at least one commit:
+
+```sh
+sandyard run claude
+sandyard diff
+sandyard land
+```
+
+`run` starts the agent in its own copy (signing in on first use, and printing the command that adds its folder if the agent lives in your home); `diff` reviews its commits offline, risks first; `land` brings those exact commits onto your branch. Nothing touches your project folder until `sandyard land`. To test the agent's last commit in a closed copy without network first, run `sandyard test -- COMMAND`.
+
+### Will my project work today?
+
+- **Systems:** 64-bit PC (`x86_64`) Linux only — Arch, Omarchy, Debian 13, Ubuntu 24.04 or 26.04. No Windows or WSL 2.
+- **Works in a yard (tried with Sandyard 0.6.0 on Ubuntu 24.04 and Debian 13):** `git` works at once; system `python3`/`venv`/`pip` (`sandyard allow pypi.org` and `files.pythonhosted.org`), system `cargo` (`index.crates.io`, `static.crates.io`), system `go` (`proxy.golang.org`, `sum.golang.org`), and Node with `npm` 10.9 or 11 (`registry.npmjs.org`) work after `sandyard allow`.
+- **Home-folder installs (`nvm`, `uv`, `rustup` toolchain, Go archive):** allow the same servers, add the version folder (for `uv`, its `bin` folder) with `sandyard tools add`, and put its `bin` on `PATH` inside the command (for `rustup`, mount `~/.rustup/toolchains/...`, not `~/.cargo/bin`); Ubuntu/Debian `apt` `npm` 9.2 fails proxy auth (`E407`, [the repair](docs/problems.md#npm-install-ends-with-e407)).
+- **Needs a workaround or does not work yet:** hook installers (`HUSKY=0`), `tsx` (`node --import tsx`), PostgreSQL by socket (TCP `127.0.0.1`), and Python 3.14 pools ([Common problems](docs/problems.md)); Docker / Compose and Gradle do not work yet.
 
 ## What it does not do
 
@@ -26,34 +45,34 @@ See [Limits](docs/limits.md) for the full list.
 
 ## Install
 
-First install `bubblewrap`, `git`, `curl` and `ca-certificates`, on Ubuntu also `apparmor`, on Debian also `dbus-user-session`, with the package manager of your system ([the commands](docs/install.md#what-you-need)). If you just installed `dbus-user-session`, end all your sessions, wait about ten seconds and sign in again, or restart the computer. Then, as your own user, run these commands in an empty folder. The first replaces any `install.sh` there.
+Install `bubblewrap`, `git`, `curl`, `ca-certificates` (plus `apparmor` on Ubuntu, or `dbus-user-session` on Debian) — [per-system blocks](docs/install.md#install-or-update). If you just installed `dbus-user-session`, sign out and in again before `sandyard check`. Then, as your own user in an empty folder (replacing any `install.sh` there):
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/atlas-shipyard/sandyard/releases/latest/download/install.sh -o install.sh && sh install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The second line is for this terminal; [After the installation](docs/install.md#after-the-installation) says how new terminals find `sandyard`. [Install, update and remove](docs/install.md) says how to [check the file first](docs/install.md#check-the-file-first) and how to [build it yourself](docs/install.md#build-the-archive-yourself).
-
-On Ubuntu, run `sandyard setup` now, and again after every update. It uses `sudo`, and like the packages it needs administrator rights.
+On Ubuntu, run `sandyard setup` now and after every update (uses `sudo`). See [Install, update and remove](docs/install.md) for [new terminals and fish](docs/install.md#after-the-installation), [checking the file first](docs/install.md#check-the-file-first), and [building it yourself](docs/install.md#build-the-archive-yourself).
 
 ## Your first yard
 
-Run `sandyard check` and follow the advice for any failed check. In a Git repository on a branch with at least one commit, preview the settings without starting a yard. This works even before you install Claude Code, so it does not show whether a yard can start your copy of it.
+With `~/.local/bin` on `PATH`, run `sandyard check` and follow the advice for any failed check. Then, in a Git repository on a branch with at least one commit, run a throwaway smoke test (`/usr/bin/true` does nothing and exits 0; `--rm` removes the empty yard when it ends):
 
 ```sh
-sandyard run --dry-run claude
+sandyard run --rm -- /usr/bin/true
 ```
 
-To start, install Claude Code on this computer and choose an unused name with `sandyard ls`. This example uses `hello`. If that name is taken, use your chosen name in every `--yard hello` below. Run `sandyard run --yard hello claude`. The [Guide](docs/guide.md) also shows how to try a yard without an agent.
+To start, install Claude Code on this computer and choose an unused name with `sandyard ls` (below: `hello`). `sandyard check --agent claude` says whether a new yard can start your copy of it. Run `sandyard run --yard hello claude`. The [Guide](docs/guide.md) also shows how to try a yard without an agent.
 
-If Sandyard refuses to start and prints a `tool_dirs` line, check the folders first. The agent can read everything in them. Put the line at the top of the settings file named in the message ([normally `~/.config/sandyard/config.toml`](docs/settings.md#your-rules)), replacing any existing `tool_dirs` line. Create the folder and file if necessary, then try again. If you use a version manager, follow the message to find the actual program. For Claude Code's own installer it is this line, with your user name in place of `you`:
+If Claude Code is installed only for you, for example by its own installer, the first start refuses and prints a command. It shows two folders and asks if every yard may read them. Check what they hold, type `yes`, and start again. After that installer the command is:
 
-```toml
-tool_dirs = ["/home/you/.local/bin", "/home/you/.local/share/claude/versions"]
+```sh
+sandyard tools add -- ~/.local/bin ~/.local/share/claude/versions
 ```
 
-Sign in inside the yard if prompted ([Codex needs Device Code](docs/agents.md#sign-in-1)). If the agent needs another server, exit the agent, run `sandyard allow --yard hello registry.npmjs.org` with the server you trust, then repeat `sandyard run --yard hello claude`. Ask it to commit its work and exit. To run your tests on its last commit in a closed copy, without network, use `sandyard test --yard hello -- COMMAND` ([how](docs/commands.md#sandyard-test)). Review `sandyard diff --yard hello` before you decide whether to run `sandyard land --yard hello`. Landing puts those commits on your own branch.
+If you use a version manager, follow the message to find the actual program. If Sandyard prints a `tool_dirs` line instead of a command, put it at the top of the settings file that the message names, in place of an older one.
+
+Sign in inside the yard if prompted ([Codex needs Device Code](docs/agents.md#sign-in-1)). If the agent needs another server, exit the agent, run `sandyard allow --yard hello registry.npmjs.org` with the server you trust, then repeat `sandyard run --yard hello claude`. Ask it to commit its work and exit. To run your tests on its last commit in a closed copy, without network, use `sandyard test --yard hello -- COMMAND` ([how](docs/commands.md#sandyard-test)). Review `sandyard diff --yard hello` before `sandyard land --yard hello`.
 
 ## Working on Sandyard
 
@@ -69,20 +88,9 @@ The order matters in the full workflow. After checking the pinned tools and buil
 
 ## Documentation
 
-- [Guide: one piece of work](docs/guide.md)
-- [Install, update and remove](docs/install.md)
-- [Commands](docs/commands.md)
-- [What each agent gets](docs/agents.md)
-- [Settings of a project](docs/settings.md)
-- [Service-bound API keys](docs/keys.md)
-- [Pushing from a yard](docs/pushing.md)
-- [Trying the promises on your computer](docs/prove.md)
-- [Looking into a running yard](docs/looking-in.md)
-- [Going back: checkpoint and undo](docs/going-back.md)
-- [Tools and libraries inside a yard](docs/tools.md)
-- [Using Sandyard with Orca](docs/orca.md)
-- [Common problems](docs/problems.md)
-- [Limits of a yard](docs/limits.md)
-- [When Sandyard refuses](docs/refusals.md)
-- [Design](docs/design.md) and [Threat model](docs/threat-model.md)
-- [Changelog](CHANGELOG.md), [Security](SECURITY.md), and [License](LICENSE) (Apache-2.0)
+- [Guide: one piece of work](docs/guide.md) · [Install, update and remove](docs/install.md) · [Commands](docs/commands.md)
+- [What each agent gets](docs/agents.md) · [Settings of a project](docs/settings.md) · [Tools and libraries inside a yard](docs/tools.md)
+- [Service-bound API keys](docs/keys.md) · [Pushing from a yard](docs/pushing.md) · [Using Sandyard with Orca](docs/orca.md)
+- [Trying the promises on your computer](docs/prove.md) · [Looking into a running yard](docs/looking-in.md) · [Going back: checkpoint and undo](docs/going-back.md)
+- [Common problems](docs/problems.md) · [Limits of a yard](docs/limits.md) · [When Sandyard refuses](docs/refusals.md)
+- [Design](docs/design.md) · [Threat model](docs/threat-model.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [License](LICENSE) (Apache-2.0)

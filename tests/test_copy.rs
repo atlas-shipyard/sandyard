@@ -322,3 +322,58 @@ fn ctrl_c_or_a_kill_at_each_step_leaves_nothing() {
     writable(&place.join("home"));
     writable(&places(&owner, "work").1);
 }
+
+#[test]
+fn a_readonly_folder_inside_git_makes_a_clean_copy() {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+    let _disk = shared_disk();
+    let Some(owner) = Owner::with_patience(120) else {
+        return;
+    };
+    let script = "\
+        printf 'build/\\n' > .gitignore
+        echo good > file
+        git add .gitignore file
+        git commit -qm one
+        mkdir -p build/ro .git/.hidden .git/deep/sub
+        echo keep > build/ro/keep
+        echo hidden > .git/.hidden/file
+        echo nested > .git/deep/sub/file
+        ln -s ../build/ro .git/link
+        ln -s ../../../build/ro .git/deep/sub/link
+        chmod 500 build/ro .git/.hidden .git/deep/sub .git/deep";
+    agent(&owner, "work", script);
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for rel in ["build/ro", ".git/deep", ".git/deep/sub", ".git/.hidden"] {
+                let _ = fs::set_permissions(self.0.join(rel), Permissions::from_mode(0o700));
+            }
+        }
+    }
+    let _restore_copy = Restore(places(&owner, "work").0);
+    let place = folder(&owner);
+    let test = made(&owner, "work", &place);
+    let duplicate = place.join("copy");
+    let _restore_dup = Restore(duplicate.clone());
+    assert_eq!(test.commits, 1);
+    assert_eq!(git(&duplicate, &["rev-parse", "HEAD"]).trim(), test.commit);
+    assert_eq!(git(&duplicate, &["status", "--porcelain"]), "");
+    assert!(!duplicate.join(".git/.hidden").exists());
+    assert!(!duplicate.join(".git/deep").exists());
+    assert!(!duplicate.join(".git/link").exists());
+
+    // Neither symlink inside `.git` was followed by `chmod` or `rm`.
+    let ro = duplicate.join("build/ro");
+    let ro_mode = fs::metadata(&ro).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        ro_mode, 0o500,
+        "symlink target inside build/ro changed mode"
+    );
+    assert_eq!(fs::read_to_string(ro.join("keep")).unwrap(), "keep\n");
+
+    drop(_restore_dup);
+    fs::remove_dir_all(&place).unwrap();
+    drop(_restore_copy);
+    owner.nothing_is_left();
+}

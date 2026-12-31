@@ -2098,6 +2098,14 @@ printf 'FIRST_TRY_PROOF arch=%s\n' "$(uname -m)"
     return record
 
 
+def running_tool_digest() -> str:
+    """Digest of the first_try.py and first_try_judge.py files that are running, not HEAD of --repo."""
+    return judge.tool_digest_of({
+        judge.SCRIPT_PATH: (HERE / "first_try.py").read_bytes(),
+        judge.JUDGE_PATH: (HERE / "first_try_judge.py").read_bytes(),
+    })
+
+
 def resolve_commit(repo: Path, given: str | None) -> str:
     if given:
         if not judge.HEX40_RE.fullmatch(given):
@@ -2198,7 +2206,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional installer script path (defaults to packaging/install.sh read from --commit).",
     )
     parser.add_argument("--commit", help="40-char commit SHA of the candidate archive (defaults to git HEAD).")
-    parser.add_argument("--tool-commit", help="Optional 40-char commit SHA of first_try.py (defaults to repo HEAD).")
+    parser.add_argument(
+        "--tool-commit",
+        help="Optional 64-char digest of the running first_try.py and first_try_judge.py files.",
+    )
     parser.add_argument("--previous-version", help="Required previous public release version (e.g. 0.5.0; no default).")
     parser.add_argument("--previous-sha256", help="Required 64-char SHA-256 of the previous public release archive.")
     parser.add_argument("--previous-dir", type=Path, help="Folder containing previous release archive, install.sh, and .sha256 sidecars.")
@@ -2316,7 +2327,11 @@ def main(argv: list[str] | None = None) -> int:
         work_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         commit = resolve_commit(repo, args.commit)
-        first_try_commit = resolve_commit(repo, args.tool_commit)
+        first_try_commit = running_tool_digest()
+        if args.tool_commit and args.tool_commit != first_try_commit:
+            raise FirstTryError(
+                "--tool-commit must be the digest of the running first_try.py and first_try_judge.py files"
+            )
         source_digest = try_source_digest(repo, commit)
         candidate = load_candidate_bundle(
             args.archive,

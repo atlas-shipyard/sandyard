@@ -8,8 +8,10 @@ The machine needs the packages of that job too. On Debian 13 all of them have th
 For each test the results say which `sandyard` it really started (see KINDS), because a test can also pass with
 Cargo's test build, or by calling the source code. `starts.py` beside this file watches that.
 
-The results name the Git tree of the files here. It is read before the build, after it and at the end. So a file that
-is changed and put back while the programs are built is not noticed: nothing else may work in this checkout then.
+The results name the Git tree of the files here. It is read before the build, after it and at the end. The programs are
+built from a copy of exactly this tree (see `pinned_source`), so a file that is changed and put back meanwhile is not in
+them. The copy and all that is built lie in a new folder of this run (see `own_folder`). The tests still read files of
+this checkout while they run, and a change that is put back then is not noticed.
 """
 
 from __future__ import annotations
@@ -74,6 +76,13 @@ assert _LOGIN_SPEC is not None and _LOGIN_SPEC.loader is not None
 user_login = importlib.util.module_from_spec(_LOGIN_SPEC)
 sys.modules.setdefault("sandyard_release_user_login", user_login)
 _LOGIN_SPEC.loader.exec_module(user_login)
+
+_MEASURE_PATH = Path(__file__).resolve().with_name("measure.py")
+_MEASURE_SPEC = importlib.util.spec_from_file_location("sandyard_release_measure", _MEASURE_PATH)
+assert _MEASURE_SPEC is not None and _MEASURE_SPEC.loader is not None
+measure = importlib.util.module_from_spec(_MEASURE_SPEC)
+sys.modules.setdefault("sandyard_release_measure", measure)
+_MEASURE_SPEC.loader.exec_module(measure)
 
 # Requirements that have no meaning on Arch or Omarchy, with the reason each does not apply.
 # Keep this list short and exact; tests/release/test_release.py checks it.
@@ -349,10 +358,10 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True,
+def run(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True, cwd: Path | None = None,
         capture: bool = False, timeout: int | None = None, pass_fds: tuple[int, ...] = ()) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        cmd, cwd=ROOT, env=env, check=check, text=True, timeout=timeout, pass_fds=pass_fds,
+        cmd, cwd=cwd or ROOT, env=env, check=check, text=True, timeout=timeout, pass_fds=pass_fds,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.STDOUT if capture else None,
     )
@@ -449,13 +458,82 @@ def cargo_build_env(
     return env
 
 
-def build_tests(arch: str | None = None) -> tuple[dict[str, Path], Path]:
-    target_arch = arch or detect_system()[4]
+@contextmanager
+def own_folder() -> Iterator[Path]:
+    """A new folder under target/ for all that this run builds, until its tests have ended. Only it is removed then."""
+    target = ROOT / "target"
+    target.mkdir(exist_ok=True)
+    for other in sorted(target.glob("own-*")):
+        print(f"{other} is of another run, which was killed or still goes on. It is left alone.", flush=True)
+    own = Path(tempfile.mkdtemp(prefix="own-", dir=target))
     try:
+        own.chmod(0o755)  # as every other folder of a build
+        yield own
+    finally:
+        shutil.rmtree(own, ignore_errors=True)
+        if own.exists():
+            print(f"{own} could not be removed.", file=sys.stderr)
+
+
+def pinned_source(own: Path, tree: str, added_workflow: str | None = None) -> Path:
+    """A checkout in the folder of this run with exactly the files of `tree`, in which nobody works.
+
+    Without a tree the files here are not those of a commit. Then they are built where they are, and count for no release.
+    """
+    if not tree:
+        return ROOT
+    source = own / "source"
+    commit = evidence.git(ROOT, "rev-parse", "--verify", "HEAD").decode().strip()
+    evidence.git(ROOT, "clone", "--quiet", "--no-checkout", "--template=", str(ROOT), str(source))
+    evidence.git(source, "checkout", "--quiet", "--detach", commit)
+    if tests_tree(source, added_workflow) != tree:
+        raise evidence.Unknown("The files here became others while the programs were built")
+    for name, what in evidence.entries(source, commit).items():
+        if not what.startswith((b"100644 ", b"100755 ")):  # what is behind a link is of no commit
+            raise evidence.Unknown(f"{name} is a link or a submodule")
+    return source
+
+
+def refuse_cargo_settings(source: Path) -> None:
+    """As in packaging/archive.sh: cargo also reads the settings above the copy and its own, and no commit names them."""
+    folders = [folder / ".cargo" for folder in source.parents]
+    for folder in [*folders, Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")]:
+        for file in (folder / "config", folder / "config.toml"):
+            if os.path.lexists(file):
+                raise evidence.Unknown(f"cargo would read {file}, which is no part of the source. Move it away")
+
+
+def pinned_build_env(own: Path) -> dict[str, str]:
+    """Settings for the tests of the copy: an output folder of this run, and the places of this checkout.
+
+    The programs hold the paths under which they look for nono, for other prepared files and for room to work. The copy
+    has none of these, and AppArmor's rule for nono names the file here. So rustc gets the paths of this checkout.
+    A shell cannot do this: dash drops variables with a hyphen in the name, such as CARGO_BIN_EXE_sandyard-wall.
+    """
+    rustc = own / "rustc"
+    places = {"CARGO_MANIFEST_DIR": str(ROOT), "CARGO_TARGET_TMPDIR": str(ROOT / "target" / "tmp")}
+    rustc.write_text("#!/usr/bin/python3 -IS\nimport os, sys\n"
+                     f"os.environ.update({{name: path for name, path in {places!r}.items() if name in os.environ}})\n"
+                     "os.execvp(sys.argv[1], sys.argv[1:])\n", encoding="utf-8")
+    rustc.chmod(0o755)
+    # Without what only a debugger or the next build needs, or this and an ordinary build fill the disk of a test machine.
+    return {"CARGO_TARGET_DIR": str(own / "cargo"), "RUSTC_WORKSPACE_WRAPPER": str(rustc),
+            "CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "0"}
+
+
+def build_tests(arch: str | None = None, source: Path = ROOT, own: Path | None = None) -> tuple[dict[str, Path], Path]:
+    target_arch = arch or detect_system()[4]
+    env = cargo_build_env(target_arch)
+    if own is not None and source != ROOT:
+        refuse_cargo_settings(source)
+        env |= pinned_build_env(own)
+    try:
+        # With --locked, or cargo could take other packages and write that only into the copy.
         proc = run(
-            ["cargo", "test", "--all-targets", "--no-run", "--message-format=json"],
-            env=cargo_build_env(target_arch),
+            ["cargo", "test", "--locked", "--all-targets", "--no-run", "--message-format=json"],
+            env=env,
             capture=True,
+            cwd=source,
         )
     except subprocess.CalledProcessError as error:
         # Cargo mixes plain build errors and JSON diagnostics with the artifacts.
@@ -490,7 +568,7 @@ def build_tests(arch: str | None = None) -> tuple[dict[str, Path], Path]:
                 and not msg.get("profile", {}).get("test", False)):
             debug_dir = p.parent
     if debug_dir is None:
-        debug_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
+        debug_dir = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
     return bins, debug_dir
 
 
@@ -621,15 +699,14 @@ def find_pixi() -> Path:
     raise RuntimeError("pixi 0.87.0 binary not found")
 
 
-def build_archive(arch: str | None = None) -> Path:
-    archive_dir = ROOT / "target" / "release-archive"
-    if archive_dir.exists():
-        shutil.rmtree(archive_dir)
+def build_archive(own: Path, arch: str | None = None, source: Path = ROOT) -> Path:
+    # archive.sh builds below the folder of its own files, so with the copy that is in the folder of this run too.
+    archive_dir = own / "archive"
     cmd = ["sh", "packaging/archive.sh"]
     if (arch or os.uname().machine) == "aarch64":
         cmd.append("--arm64-trial")
     cmd.append(str(archive_dir))
-    proc = run(cmd, capture=True)
+    proc = run(cmd, capture=True, cwd=source)
     return Path(proc.stdout.strip().splitlines()[-1])
 
 
@@ -854,8 +931,9 @@ def prepare_agents(
 
 def archive_sums(archive: Path) -> dict[str, str]:
     """The SHA-256 of the archive and of the two programs in it, read before anything is installed."""
-    sums = {"archive": sha256(archive)}
-    with tarfile.open(archive, "r:gz") as packed:
+    data = measure.regular_bytes(archive)
+    sums = {"archive": hashlib.sha256(data).hexdigest()}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as packed:
         for name in ("sandyard", "sandyard-wall"):
             program = packed.extractfile(name)
             if program is None:
@@ -1871,13 +1949,29 @@ def main() -> int:
         print(format_missing_programs(missing, os_id), file=sys.stderr)
         return 2
 
+    if args.list:  # this is no evidence, and takes what is built already
+        try:
+            return check_list(rows, build_tests(arch=host_arch)[0])
+        except (OSError, subprocess.CalledProcessError) as error:
+            print(f"Could not build the test programs: {error}", file=sys.stderr)
+            return 2
+    if (ROOT / "target").is_symlink():
+        print(f"{ROOT / 'target'} is a link. A run builds only in a folder of this checkout.", file=sys.stderr)
+        return 2
+    with own_folder() as own:
+        return build_and_check(args, rows, own, tree=tree, system_info=system_info)
+
+
+def build_and_check(args: argparse.Namespace, rows: list[tuple[str, str, set[str]]], own: Path, *, tree: str,
+                    system_info: tuple[str, str, str, str, str]) -> int:
+    """Builds in the folder of this run, installs the archive and runs the rows."""
+    host_arch = system_info[4]
     try:
-        bins, debug_dir = build_tests(arch=host_arch)
-    except (OSError, subprocess.CalledProcessError) as error:
+        source = pinned_source(own, tree, args.added_workflow)
+        bins, debug_dir = build_tests(arch=host_arch, source=source, own=own)
+    except (OSError, subprocess.CalledProcessError, evidence.Unknown) as error:
         print(f"Could not build the test programs: {error}", file=sys.stderr)
         return 2
-    if args.list:
-        return check_list(rows, bins)
 
     if os.environ.get("GITHUB_ACTIONS") != "true" and not args.this_computer_may_be_changed:
         print("Refusing to run on this computer: set GITHUB_ACTIONS=true or pass --this-computer-may-be-changed.",
@@ -1902,17 +1996,24 @@ def main() -> int:
         print("The files here are not exactly those of a commit, so these results count for no release.", flush=True)
     args.out.unlink(missing_ok=True)
     (ROOT / "target" / "tmp").mkdir(parents=True, exist_ok=True)
-    archive = build_archive(arch=host_arch) if args.archive is None else args.archive.resolve()
+    expected_full_source: str | None = None
+    if args.archive is None:
+        archive = build_archive(own, arch=host_arch, source=source)
+        if (source / ".git").exists():
+            said = run(["sh", "packaging/archive.sh", "--source"], check=False, capture=True, cwd=source)
+            if said.returncode == 0 and SOURCE_FULL_HEX_RE.fullmatch(said.stdout.strip()):
+                expected_full_source = said.stdout.strip()
+    else:
+        archive = args.archive.resolve()
     if tests_tree(added_workflow=args.added_workflow) != tree:
         print("The files here became others while the programs were built. Nothing was installed.", file=sys.stderr)
         return 2
     # Read before the installation, so that a mistake there cannot change what counts as the archive.
-    sums = archive_sums(archive)
-    expected_full_source: str | None = None
-    if args.archive is None and (ROOT / ".git").exists():
-        said = run(["sh", "packaging/archive.sh", "--source"], check=False, capture=True)
-        if said.returncode == 0 and SOURCE_FULL_HEX_RE.fullmatch(said.stdout.strip()):
-            expected_full_source = said.stdout.strip()
+    try:
+        sums = archive_sums(archive)
+    except measure.Unreadable as error:
+        print(str(error), file=sys.stderr)
+        return 2
     arm64_build_info: dict[str, str] | None = None
     if host_arch == "aarch64" or "aarch64" in archive.name:
         try:

@@ -186,18 +186,96 @@ fn of_the_user(base: &Path, place: &Path) -> BTreeMap<PathBuf, String> {
             continue;
         }
         let m = path.symlink_metadata().unwrap();
-        let mut state = format!("{:o} {}:{} {}", m.mode(), m.uid(), m.gid(), m.nlink());
+        let linked = m.is_file() && m.nlink() > 1;
+        let mut state = if linked {
+            format!("{:o} {}:{} ino:{}", m.mode(), m.uid(), m.gid(), m.ino())
+        } else {
+            format!("{:o} {}:{} {}", m.mode(), m.uid(), m.gid(), m.nlink())
+        };
         if m.is_dir() {
             state += &format!(" {:?}", names(&path));
             todo.extend(names(&path).iter().map(|name| path.join(name)));
         }
         if place.parent() != Some(&path) {
-            let changed = (m.ctime(), m.ctime_nsec());
-            state += &format!(" {} {:?} {changed:?}", m.size(), m.modified().unwrap());
+            state += &format!(" {} {:?}", m.size(), m.modified().unwrap());
+            if !linked {
+                let changed = (m.ctime(), m.ctime_nsec());
+                state += &format!(" {changed:?}");
+            }
         }
         all.insert(path, state);
     }
     all
+}
+
+#[test]
+fn of_the_user_ignores_sibling_hard_links_on_bin_and_catches_real_changes() {
+    let dir = helpers::scratch();
+    let shared = dir.path().join("shared");
+    fs::write(&shared, "one\n").unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let base = dir.path().join("base");
+    let bin = base.join("bin");
+    let cache = base.join("cache");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let tool = bin.join("tool");
+    fs::hard_link(&shared, &tool).unwrap();
+    let solo = base.join("solo");
+    fs::write(&solo, "solo\n").unwrap();
+    fs::set_permissions(&solo, fs::Permissions::from_mode(0o600)).unwrap();
+    let place = cache.join("sandyard-prove");
+
+    let ctime_of = |p: &Path| {
+        let m = p.symlink_metadata().unwrap();
+        (m.ctime(), m.ctime_nsec())
+    };
+    let tick = Duration::from_millis(20);
+
+    sleep(tick);
+    let before = of_the_user(&base, &place);
+    let before_ctime = ctime_of(&tool);
+    let extra = dir.path().join("extra");
+    sleep(tick);
+    fs::hard_link(&shared, &extra).unwrap();
+    assert_ne!(
+        ctime_of(&tool),
+        before_ctime,
+        "control: sibling hard link must advance ctime"
+    );
+    assert_eq!(of_the_user(&base, &place), before);
+    fs::remove_file(&extra).unwrap();
+    assert_eq!(of_the_user(&base, &place), before);
+
+    // Overwriting, chmod-ing, or replacing the linked program still turns it red.
+    sleep(tick);
+    fs::write(&tool, "two\n").unwrap();
+    assert_ne!(of_the_user(&base, &place), before);
+
+    let before = of_the_user(&base, &place);
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(of_the_user(&base, &place), before);
+
+    let before = of_the_user(&base, &place);
+    fs::remove_file(&tool).unwrap();
+    fs::write(&tool, "two\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(of_the_user(&base, &place), before);
+
+    // `bin` itself (a directory) and single-link files still check ctime.
+    let before = of_the_user(&base, &place);
+    sleep(tick);
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(of_the_user(&base, &place), before);
+
+    let before = of_the_user(&base, &place);
+    sleep(tick);
+    fs::set_permissions(&solo, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&solo, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ne!(of_the_user(&base, &place), before);
 }
 
 /// The result of each promise that was tried or not, by its name.

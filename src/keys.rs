@@ -34,6 +34,7 @@ use crate::folders::{
     anchor, at, child, ensure_private_dir, error, mkdir, only_ours, owned, pinned, private, refuse,
     trusted,
 };
+use crate::routes::{KeyNameFault, key_names, key_variables};
 use crate::rules::validate_server_target;
 use crate::secrets::{
     MAX_SECRET_BYTES, SYSTEMD_CREDS_BIN, SecretBytes, SecretScope, StorageMode, list_scoped,
@@ -359,7 +360,7 @@ fn validate_new_key_name(name: &str) -> SandyardResult<()> {
         ))
     })?;
     // A name that gives no route would make every run with its server refuse.
-    crate::routes::key_label(name).map_err(|_| {
+    key_names(name, |_| false).map_err(|_| {
         Refusal::new(
             RefusalKind::InvalidRules,
             format!(
@@ -387,19 +388,16 @@ fn refuse_same_variable(
     if slots.contains_key(name) || secret_exists_scoped(paths, SecretScope::ApiKey, name)? {
         return Ok(());
     }
-    let both = |name: &str| {
-        let variable = crate::routes::key_variable(name);
-        let url = format!("{variable}_URL");
-        [variable, url]
+    // The same question as a run asks, for each stored key alone, so that the message can name it.
+    let clash = |other: &String| {
+        let given = key_variables(other);
+        match key_names(name, |variable| given.iter().any(|v| v == variable)) {
+            Err(KeyNameFault::Taken(shared)) => Some((other.clone(), shared)),
+            _ => None,
+        }
     };
-    let mine = both(name);
-    let same = |other: &&String| both(other).iter().any(|v| mine.contains(v));
-    if let Some(other) = slots.keys().find(same) {
-        let shared = both(other)
-            .into_iter()
-            .find(|v| mine.contains(v))
-            .unwrap_or_default();
-        let other = escape_control_chars(other, false);
+    if let Some((other, shared)) = slots.keys().find_map(clash) {
+        let other = escape_control_chars(&other, false);
         return Err(Refusal::new(
             RefusalKind::InvalidRules,
             format!(

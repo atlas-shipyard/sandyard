@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -16,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parts  # it adds packaging to the path
 import gate_ci
 
+# Automatic maintenance stays off in every test that starts Git.
+GIT = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
 ENV, STEPS = parts.the_job(parts.CI.read_text(encoding="utf-8"))
 
 
@@ -152,6 +155,37 @@ class Parts(unittest.TestCase):
                 ran = subprocess.run(["bash", "-euo", "pipefail", "-c", "\n".join([stand_in, *run])], cwd=folder,
                                      env={**os.environ, "SAYS": says}, capture_output=True, text=True)
             self.assertEqual(ran.returncode == 0, green, (says, run, ran))
+
+    def test_after_a_failure_the_whole_account_of_a_memory_end_is_kept(self):
+        [step] = [step for step in STEPS if "oom-killer" in step.get("run", "")]
+        # Only after a red step, in ci.yml and in each part, and the line about AppArmor stays.
+        self.assertEqual(step["if"], "failure()")
+        for part, its in parts.plan(STEPS).items():
+            self.assertIn(step, its, part)
+            self.assertTrue(any("grep -i apparmor" in one.get("run", "") for one in its), part)
+        # As Linux 7.0 writes it. The other lines of an account are many and say nothing about the reason.
+        said = lambda line: f"[  104.250100] {line}"
+        account = [said(line) for line in [
+            "yes invoked oom-killer: gfp_mask=0x1, order=0, oom_score_adj=200", "memory: usage 524288kB, limit 524288kB, failcnt 9",
+            "anon 5242880", "file 520093696", "shmem 0", "file_dirty 400000000", "file_writeback 100000000",
+            "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/x.service,task=yes,pid=9,uid=1000",
+            "Memory cgroup out of memory: Killed process 9 (yes) total-vm:9kB",
+            "Tasks in /x.service/main are going to be killed due to memory.oom.group set"]]
+        noise = [said(line) for line in ["Call Trace:", " dump_stack_lvl+0x5f/0x90", "file_mapped 7", "pgscan 8", "before it"]]
+        # Many ends on purpose come after the one of the red test, and its account is still there.
+        later = [line.replace("yes", "python3") for line in account + noise * 40] * 60
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "log"
+            log.write_text("\n".join(noise + account + noise + later) + "\n", encoding="utf-8")
+            for sudo, whole in [(f"cat '{log}'", True), ("false", False)]:
+                stand_in = f"sudo() {{ {sudo}; }}; cat() {{ command cat \"$@\" 2>&1; }}; free() {{ false; }}"
+                ran = subprocess.run(["bash", "-euo", "pipefail", "-c", f"{stand_in}\n{step['run']}"],
+                                     capture_output=True, text=True)
+                # It is never red itself, also when nothing can be read.
+                self.assertEqual(ran.returncode, 0, ran)
+                kept = [line for line in ran.stdout.splitlines() if line.startswith("[")]
+                self.assertEqual(kept[:len(account)], account if whole else [], ran)
+                self.assertFalse(set(kept) & set(noise), ran)
 
     def test_a_ci_yml_that_does_not_fit_is_refused(self):
         def changed(name, change):
@@ -311,6 +345,276 @@ class Parts(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "Parts: checks"):
                 parts.main(words)
 
+    def honest_commit_line(self):
+        """The commit line this folder may print, in a worktree, a throwaway machine, a push, or a pull request."""
+        asked = os.environ.get("GITHUB_SHA", "")
+        asked = asked if parts.COMMIT.fullmatch(asked) else None
+        if not (parts.ROOT / ".git").exists():
+            return f"=== commit {asked}" if asked else parts.UNKNOWN_COMMIT
+        try:
+            head = subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=parts.ROOT, text=True).strip()
+            author = subprocess.check_output([*GIT, "log", "-1", "--format=%an %ae"], cwd=parts.ROOT, text=True).strip()
+            count = subprocess.check_output([*GIT, "rev-list", "--count", "HEAD"], cwd=parts.ROOT, text=True).strip()
+        except (OSError, subprocess.CalledProcessError):
+            return parts.UNKNOWN_COMMIT
+        if author == f"ci {parts.THROWAWAY_EMAIL}" and count == "1":
+            return f"=== commit {asked}" if asked else parts.UNKNOWN_COMMIT
+        if asked and asked != head:
+            if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+                return parts.UNKNOWN_COMMIT
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+            if event["pull_request"]["head"]["sha"] != head:
+                return parts.UNKNOWN_COMMIT
+        return f"=== commit {head}"
+
+    def assert_identity_lines(self, lines):
+        if lines and lines[0] == parts.DIRTY:
+            lines = lines[1:]
+        self.assertEqual(lines[0], self.honest_commit_line())
+        ident = version = None
+        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
+            if line.startswith("ID="):
+                ident = line.split("=", 1)[1].strip().strip('"')
+            elif line.startswith("VERSION_ID="):
+                version = line.split("=", 1)[1].strip().strip('"')
+        self.assertEqual(lines[1], f"=== system {ident} {version}")
+        if lines[0] != parts.UNKNOWN_COMMIT:
+            self.assertTrue(gate_ci.CI_COMMIT_RE.match(lines[0]))
+        self.assertTrue(gate_ci.CI_SYSTEM_RE.match(lines[1]))
+        return lines
+
+    def test_identity_comes_from_git_then_github_sha_and_never_an_invented_value(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(parts.main(["identity"]), 0)
+        self.assert_identity_lines(out.getvalue().splitlines())
+
+        asked = "a" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            empty = Path(folder)
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", empty), mock.patch.dict(os.environ, {"GITHUB_SHA": asked}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            self.assertEqual(out.getvalue().splitlines()[0], f"=== commit {asked}")
+
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", empty), mock.patch.dict(os.environ, {"GITHUB_SHA": ""}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            said = out.getvalue().splitlines()
+            self.assertEqual(said[0], parts.UNKNOWN_COMMIT)
+            self.assertFalse(any(gate_ci.CI_COMMIT_RE.match(line) for line in said))
+
+            # The machines make one commit of their own. That is not the tested commit.
+            subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=empty, check=True)
+            (empty / "file").write_text("x\n", encoding="utf-8")
+            subprocess.run([*GIT, "add", "file"], cwd=empty, check=True)
+            machine_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_AUTHOR") and not k.startswith("GIT_COMMITTER")}
+            subprocess.run(
+                [*GIT, "-c", "user.name=ci", "-c", "user.email=ci@example.invalid", "commit", "-q", "-m", "machine"],
+                cwd=empty, check=True, env=machine_env,
+            )
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", empty), mock.patch.dict(os.environ, {"GITHUB_SHA": asked}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            self.assertEqual(out.getvalue().splitlines()[0], f"=== commit {asked}")
+
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", empty), mock.patch.dict(os.environ, {"GITHUB_SHA": ""}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            said = out.getvalue().splitlines()
+            self.assertEqual(said[0], parts.UNKNOWN_COMMIT)
+            self.assertNotIn(subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=empty, text=True).strip(), out.getvalue())
+
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=repo, check=True)
+            tracked = repo / "file"
+            tracked.write_text("x\n", encoding="utf-8")
+            subprocess.run([*GIT, "add", "file"], cwd=repo, check=True)
+            subprocess.run(
+                [*GIT, "-c", "user.name=owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "one"],
+                cwd=repo, check=True,
+            )
+            tracked.write_text("changed\n", encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", repo), mock.patch.dict(os.environ, {"GITHUB_SHA": ""}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            said = out.getvalue().splitlines()
+            self.assertEqual(said[0], parts.DIRTY)
+            self.assertTrue(gate_ci.CI_COMMIT_RE.match(said[1]))
+            self.assertTrue(gate_ci.CI_DIRTY_RE.match(said[0]))
+
+    def test_identity_says_the_commit_is_not_known_when_git_is_missing(self):
+        # ci.yml asks for the identity before it installs packages, and a Git folder may already be there.
+        out = io.StringIO()
+        asked = "a" * 40
+        for sha in ("", asked):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"PATH": "", "GITHUB_SHA": sha}, clear=False), contextlib.redirect_stdout(out):
+                self.assertEqual(parts.main(["identity"]), 0)
+            said = out.getvalue().splitlines()
+            self.assertIn(parts.UNKNOWN_COMMIT, said)
+            self.assertNotIn(asked, out.getvalue())
+            self.assertFalse(any(gate_ci.CI_COMMIT_RE.match(line) for line in said))
+
+    def test_a_real_head_that_is_not_github_sha_is_not_known_and_a_dirty_look_still_runs(self):
+        asked = "b" * 40
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=repo, check=True)
+            tracked = repo / "file"
+            tracked.write_text("x\n", encoding="utf-8")
+            subprocess.run([*GIT, "add", "file"], cwd=repo, check=True)
+            subprocess.run(
+                [*GIT, "-c", "user.name=owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "one"],
+                cwd=repo, check=True,
+            )
+            head = subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            self.assertNotEqual(head, asked)
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", repo), mock.patch.dict(os.environ, {"GITHUB_SHA": asked}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            said = out.getvalue().splitlines()
+            self.assertEqual(said[0], parts.UNKNOWN_COMMIT)
+            self.assertNotIn(asked, out.getvalue())
+            self.assertNotIn(head, out.getvalue())
+
+            tracked.write_text("changed\n", encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", repo), mock.patch.dict(os.environ, {"GITHUB_SHA": asked}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            said = out.getvalue().splitlines()
+            self.assertEqual(said[0], parts.DIRTY)
+            self.assertEqual(said[1], parts.UNKNOWN_COMMIT)
+            self.assertNotIn(asked, out.getvalue())
+
+        # The throwaway commit is not the tested one, and a changed file there is still changed.
+        with tempfile.TemporaryDirectory() as folder:
+            empty = Path(folder)
+            subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=empty, check=True)
+            tracked = empty / "file"
+            tracked.write_text("x\n", encoding="utf-8")
+            subprocess.run([*GIT, "add", "file"], cwd=empty, check=True)
+            machine_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_AUTHOR") and not k.startswith("GIT_COMMITTER")}
+            subprocess.run(
+                [*GIT, "-c", "user.name=ci", "-c", "user.email=ci@example.invalid", "commit", "-q", "-m", "machine"],
+                cwd=empty, check=True, env=machine_env,
+            )
+            tracked.write_text("changed\n", encoding="utf-8")
+            asked = "a" * 40
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", empty), mock.patch.dict(os.environ, {"GITHUB_SHA": asked}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            said = out.getvalue().splitlines()
+            self.assertEqual(said[0], parts.DIRTY)
+            self.assertEqual(said[1], f"=== commit {asked}")
+
+        # A look that cannot run counts as changed.
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=repo, check=True)
+            (repo / "file").write_text("x\n", encoding="utf-8")
+            subprocess.run([*GIT, "add", "file"], cwd=repo, check=True)
+            subprocess.run(
+                [*GIT, "-c", "user.name=owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "one"],
+                cwd=repo, check=True,
+            )
+            real = parts.git_text
+
+            def failed_status(*arguments):
+                if arguments[:1] == ("status",):
+                    return None
+                return real(*arguments)
+
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", repo), mock.patch.object(parts, "git_text", side_effect=failed_status), \
+                    mock.patch.dict(os.environ, {"GITHUB_SHA": ""}, clear=False), contextlib.redirect_stdout(out):
+                parts.say_identity()
+            self.assertEqual(out.getvalue().splitlines()[0], parts.DIRTY)
+
+    def test_identity_is_honest_on_a_push_a_pull_request_and_a_worktree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run([*GIT, "init", "-q", "-b", "main"], cwd=repo, check=True)
+            (repo / "file").write_text("one\n", encoding="utf-8")
+            subprocess.run([*GIT, "add", "file"], cwd=repo, check=True)
+            subprocess.run(
+                [*GIT, "-c", "user.name=owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-m", "one"],
+                cwd=repo, check=True,
+            )
+            first = subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run([*GIT, "switch", "-q", "-c", "work"], cwd=repo, check=True)
+            (repo / "file").write_text("two\n", encoding="utf-8")
+            subprocess.run(
+                [*GIT, "-c", "user.name=owner", "-c", "user.email=owner@example.invalid", "commit", "-q", "-am", "two"],
+                cwd=repo, check=True,
+            )
+            head_sha = subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            subprocess.run([*GIT, "switch", "-q", "main"], cwd=repo, check=True)
+            subprocess.run(
+                [*GIT, "-c", "user.name=owner", "-c", "user.email=owner@example.invalid", "merge", "-q", "--no-ff", "-m", "merge", "work"],
+                cwd=repo, check=True,
+            )
+            merge = subprocess.check_output([*GIT, "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            def said(sha, event):
+                out = io.StringIO()
+                env = {"GITHUB_SHA": sha, "GITHUB_EVENT_NAME": event, "GITHUB_ACTIONS": "true"}
+                with mock.patch.object(parts, "ROOT", repo), mock.patch.dict(os.environ, env, clear=False), \
+                        contextlib.redirect_stdout(out):
+                    parts.say_identity()
+                return out.getvalue().splitlines()
+
+            # A push checks out the commit GitHub named.
+            subprocess.run([*GIT, "checkout", "-q", first], cwd=repo, check=True)
+            self.assertEqual(said(first, "push")[0], f"=== commit {first}")
+            # A pull request checks out the merge commit GitHub named.
+            subprocess.run([*GIT, "checkout", "-q", merge], cwd=repo, check=True)
+            self.assertEqual(said(merge, "pull_request")[0], f"=== commit {merge}")
+            # The last commit of the pull request alone counts when GitHub names it so, and only for this event.
+            subprocess.run([*GIT, "checkout", "-q", head_sha], cwd=repo, check=True)
+            event_file = repo / ".git/event.json"
+            good = json.dumps({"pull_request": {"head": {"sha": head_sha}, "base": {"sha": first}}})
+            for event, content, known in (
+                ("pull_request", good, True),
+                ("pull_request", good.replace(head_sha, first), False),
+                ("pull_request", good.replace(head_sha, head_sha[:12]), False),
+                ("pull_request", json.dumps({"head": {"sha": head_sha}}), False),
+                ("pull_request", json.dumps([head_sha]), False),
+                ("pull_request", "no json", False),
+                ("pull_request", None, False),
+                ("push", good, False),
+                ("workflow_dispatch", good, False),
+                ("pull_request_target", good, False),
+            ):
+                with self.subTest(event=event, content=content):
+                    event_file.unlink(missing_ok=True)
+                    if content is not None:
+                        event_file.write_text(content, encoding="utf-8")
+                    with mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(event_file)}):
+                        lines = said(merge, event)
+                    self.assertNotIn(merge, "\n".join(lines))
+                    if known:
+                        self.assertEqual(lines[0], f"=== commit {head_sha}")
+                    else:
+                        self.assertEqual(lines[0], parts.UNKNOWN_COMMIT)
+                        self.assertNotIn(head_sha, "\n".join(lines))
+            # An ordinary worktree with no asked commit prints its own HEAD.
+            subprocess.run([*GIT, "checkout", "-q", first], cwd=repo, check=True)
+            out = io.StringIO()
+            with mock.patch.object(parts, "ROOT", repo), mock.patch.dict(os.environ, {"GITHUB_SHA": ""}, clear=False), \
+                    contextlib.redirect_stdout(out):
+                parts.say_identity()
+            self.assertEqual(out.getvalue().splitlines()[0], f"=== commit {first}")
+
     def test_the_log_of_a_part_begins_with_its_name(self):
         # memory, tasks and yards have the same names of steps. Without this line the release takes one for another.
         for part in parts.PARTS:
@@ -319,7 +623,10 @@ class Parts(unittest.TestCase):
                     mock.patch.object(parts, "run_steps", return_value=[]) as ran, contextlib.redirect_stdout(out):
                 self.assertEqual(parts.main(["run", part]), 0)
             ran.assert_called_once()
-            self.assertEqual([gate_ci.PART_BEGINS_RE.match(line)[1] for line in out.getvalue().splitlines()], [part])
+            lines = out.getvalue().splitlines()
+            self.assertEqual([m[1] for line in lines if (m := gate_ci.PART_BEGINS_RE.match(line))], [part])
+            self.assertEqual(lines[0], f"Part {part} of ci.yml begins.")
+            self.assert_identity_lines(lines[1:])
 
 
 SEARCH = r"(?:sudo )?(?:e?grep|pgrep|find|ls|systemctl|gh)\b"

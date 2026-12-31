@@ -12,12 +12,13 @@ use sandyard::{
 };
 use std::{
     fs,
+    io::Read,
     os::unix::{
         fs::{PermissionsExt, symlink},
         process::ExitStatusExt,
     },
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -164,7 +165,13 @@ fn only_exact_system_ids_and_versions_pass() {
 fn full_output_is_reported_even_for_help_and_version() {
     let _guard = host_install_lock();
     let dir = scratch();
-    for args in [&["--version"][..], &["--help"], &["key", "ls"], &["check"]] {
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["check", "--help"],
+        &["key", "ls"],
+        &["check"],
+    ] {
         let full = fs::File::options().write(true).open("/dev/full").unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_sandyard"))
             .env_clear()
@@ -183,6 +190,67 @@ fn full_output_is_reported_even_for_help_and_version() {
             "{args:?}: {err}"
         );
         assert!(err.contains("refused: output-failed"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn a_closed_pipe_after_enough_lines_ends_like_the_other_commands() {
+    let _guard = host_install_lock();
+    let dir = scratch();
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sandyard"));
+        command
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", "/usr/bin")
+            .env("TMPDIR", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let ended = |args: &[&str], first_line_only: bool| {
+        let mut child = command(args).spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        if first_line_only {
+            let head = Command::new("/usr/bin/head")
+                .args(["-n", "1"])
+                .stdin(stdout)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(head.success(), "{args:?}");
+        } else {
+            let mut sink = Vec::new();
+            stdout.read_to_end(&mut sink).unwrap();
+        }
+        let status = child.wait().unwrap();
+        let mut err = String::new();
+        stderr.read_to_string(&mut err).unwrap();
+        (status.code(), err)
+    };
+    let (key_code, key_err) = ended(&["key", "ls"], true);
+    assert_eq!(key_code, Some(0), "key ls: {key_err}");
+    for args in [
+        &["--version"][..],
+        &["--help"],
+        &["check", "--help"],
+        &["check"],
+        &["key", "ls"],
+    ] {
+        let (full_code, full_err) = ended(args, false);
+        let (code, err) = ended(args, true);
+        assert_eq!(code, full_code, "{args:?}: {err} / {full_err}");
+        assert!(!err.contains("output-failed"), "{args:?}: {err}");
+        // A short output is whole in the pipe before `head` ends. Here nobody reads from the start.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let closed = command(args).stdout(writer).output().unwrap();
+        let err = String::from_utf8_lossy(&closed.stderr);
+        assert_eq!(closed.status.code(), full_code, "{args:?}: {err}");
+        assert!(!err.contains("output-failed"), "{args:?}: {err}");
     }
 }
 
@@ -738,6 +806,148 @@ fn check(cmd: &mut Command, tmp: &Path, failed: &[(ProbeKind, &str)]) {
         );
     }
     assert_eq!(lines.next(), None, "{text}");
+}
+
+/// `check --agent` finds what a start finds. In each place the same owner asks both, so a second way
+/// of looking would show itself in the words or in the path.
+#[test]
+fn check_says_of_an_agent_what_a_start_says() {
+    let _guard = host_install_lock();
+    let dir = scratch();
+    let home = dir.path();
+    let (tmp, runtime) = (home.join("tmp"), home.join("run"));
+    let project = home.join("project");
+    let (bin, versions) = (
+        home.join(".local/bin"),
+        home.join(".local/share/claude/versions"),
+    );
+    for folder in [&tmp, &project, &bin, &versions] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    let identity = [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+    ];
+    for words in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    ] {
+        let mut git = helpers::git::git_command(&project);
+        assert!(git.args(identity).args(words).status().unwrap().success());
+    }
+    let sandyard = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", home)
+            .env("TMPDIR", &tmp)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env(
+                "PATH",
+                std::env::join_paths([bin.as_path(), Path::new("/usr/bin")]).unwrap(),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    };
+    let config = home.join(".config/sandyard/config.toml");
+    let admit = |folders: &[&Path]| {
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, format!("tool_dirs = {folders:?}\n")).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let schema = serde_json::from_str(include_str!("../docs/schema/check.json")).unwrap();
+    // The path that a new yard starts, or the refusal of the start, which `check` has to repeat.
+    let ask = |place: &str| -> Result<String, String> {
+        let (code, out, err) = sandyard(&["check", "--agent", "grok", "--json"]);
+        let answer: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{place}: {e}: {out}{err}"));
+        assert!(jsonschema::is_valid(&schema, &answer), "{place}: {answer}");
+        let agent = &answer["data"]["agent"];
+        assert_eq!(agent["name"], "grok", "{place}");
+        // Nobody can sign in here, so a start that has found the program ends there.
+        let (_, _, refused) = sandyard(&["run", "--yard", "agent", "grok"]);
+        if agent["passed"] == true {
+            let head = "sandyard: refused: sign-in-required\n";
+            assert!(refused.contains(head), "{place}: {refused}");
+            return Ok(agent["program"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{place}");
+        assert_eq!(answer["error"]["code"], "failed-check", "{place}");
+        let detail = agent["detail"].as_str().unwrap();
+        let said = format!("{detail}\n{}", agent["advice"].as_str().unwrap());
+        assert!(refused.contains(&said), "{place}: {said}\nrun: {refused}");
+        Err(said)
+    };
+
+    let said = ask("nowhere").unwrap_err();
+    assert!(said.contains("is not installed where a yard can start it"));
+
+    let real = versions.join("1.0.0");
+    let started = home.join("started");
+    fs::write(&real, format!("#!/bin/sh\n: > {started:?}\n")).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = bin.join("grok");
+    symlink(&real, &link).unwrap();
+    let both = [bin.as_path(), versions.as_path()];
+    let line = format!(
+        "sandyard tools add -- {} {}",
+        bin.display(),
+        versions.display()
+    );
+    let said = ask("on the PATH only").unwrap_err();
+    assert!(said.contains(&line), "{said}");
+    // Only half of the way is in the yard.
+    admit(&both[..1]);
+    let line = format!("sandyard tools add -- {}", versions.display());
+    let said = ask("a link that leads out").unwrap_err();
+    assert!(said.contains(&line), "{said}");
+    // The text has that line too, whole and ready to copy.
+    let (code, out, _) = sandyard(&["check", "--agent", "grok"]);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE));
+    assert!(out.contains("\nagent grok: failed\n  "), "{out}");
+    assert!(out.ends_with(&format!("\n  {line}\n")), "{out}");
+
+    admit(&both);
+    assert_eq!(ask("both folders").unwrap(), link.to_str().unwrap());
+    let (_, out, _) = sandyard(&["check", "--agent", "grok"]);
+    let last =
+        format!("\nagent grok: passed (a new yard starts {link:?}; it was not started here)\n");
+    assert!(out.ends_with(&last), "{out}");
+    // Nobody has started the program until now. It would have left a file.
+    assert!(!started.exists());
+    assert!(Command::new(&link).status().unwrap().success());
+    assert!(started.exists());
+
+    // What lies in the project of the current folder is no program for a yard, and no tool folder.
+    let inside = project.join("grok");
+    fs::copy(&real, &inside).unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&inside, &link).unwrap();
+    let said = ask("a link into the project").unwrap_err();
+    assert!(said.contains("which belongs to this project."), "{said}");
+    assert!(!said.contains("tool_dirs"), "{said}");
+    admit(&[&project]);
+    let said = ask("a tool folder in the project").unwrap_err();
+    assert!(said.contains("may not lie in the project."), "{said}");
+
+    // A folder of the list that is gone stops every start.
+    admit(&[&bin, &versions, &home.join("gone")]);
+    let said = ask("a missing folder").unwrap_err();
+    assert!(
+        said.contains("gone") && said.contains("cannot be used"),
+        "{said}"
+    );
+
+    // Without the option there is no word about an agent.
+    let (_, out, _) = sandyard(&["check", "--json"]);
+    assert!(!out.contains("\"agent\""), "{out}");
 }
 
 fn compare_check_json(mut plain: Command) {

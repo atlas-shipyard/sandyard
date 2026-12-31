@@ -967,6 +967,33 @@ fn a_build_names_its_source_and_says_when_it_was_changed() {
     it.git(first, &["commit", "-qam", "Another tree", "-m", &record]);
     fails("stale", stale);
 
+    // An ordinary commit has no record. It is a release when the tag of its own version leads to it.
+    let version = |number: &str| {
+        let words = format!("[package]\nname = \"sandyard\"\nversion = \"{number}\"\n");
+        fs::write(first.join("Cargo.toml"), words).unwrap();
+        it.commit(first);
+    };
+    let elsewhere = "The tag v9.1.0 does not lead to this commit. \
+                     Fetch the tags and check out v9.1.0, as docs/install.md says.\n";
+    version("9.1.0");
+    fails("no tag", elsewhere);
+    it.git(first, &["tag", "v9.1.0"]);
+    ok(rebuild("tagged"));
+    assert!(it.built("tagged").1 == archive);
+    fs::write(first.join("docs/one.md"), "later").unwrap();
+    it.commit(first);
+    fails("after the tag", elsewhere);
+    // No tag makes a wrong record right.
+    public(&record.replace(&digest, &"b".repeat(40)));
+    it.git(first, &["tag", "-f", "v9.1.0"]);
+    fails("a tag on a wrong record", stale);
+    version("9.2.0-dev");
+    it.git(first, &["tag", "v9.2.0-dev"]);
+    fails(
+        "no release",
+        "This commit has the version 9.2.0-dev, which is no release. Check out the tag of a release.\n",
+    );
+
     // A caller running inside the first checkout must not stamp its source on the second.
     fs::write(first.join("src/main.rs"), "other\n").unwrap();
     it.commit(first);
@@ -1383,14 +1410,18 @@ fn every_spelling_of_ubuntu_is_sent_to_setup() {
         .arg(literal.strip_suffix(',').unwrap())
         .output()
         .unwrap());
-    let page = found("docs/index.html");
-    let page = page
-        .strip_prefix("<b>")
+    let condition = test(release.trim_end());
+    // `docs/index.html` gives Ubuntu its own install tab that calls `sandyard setup` directly.
+    let index_html = fs::read_to_string(Path::new(SOURCE).join("docs/index.html")).unwrap();
+    let ubuntu_panel = index_html
+        .split_once("data-os=\"ubuntu\"")
         .unwrap()
-        .strip_suffix("</b>")
-        .unwrap();
-    let condition = test(page);
-    assert_eq!(test(release.trim_end()), condition, "{release}");
+        .1
+        .split_once("</div>")
+        .unwrap()
+        .0;
+    assert!(ubuntu_panel.contains("sandyard setup"), "{ubuntu_panel}");
+    assert!(!index_html.contains("grep -qx 'ID=ubuntu'"));
     // `docs/install.md` calls `sandyard setup` directly (a no-op outside Ubuntu), and
     // `packaging/install.sh` checks the parsed `os_id` via `parse_os_release`.
     let install_doc = fs::read_to_string(Path::new(SOURCE).join("docs/install.md")).unwrap();

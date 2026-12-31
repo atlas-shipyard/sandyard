@@ -12,6 +12,7 @@
 //!    yard (opening each target from `/` with `openat2` without following symlinks, comparing
 //!    `(st_dev, st_ino)`, and checking `ST_RDONLY` on read-only mounts) with what it expects, and
 //!    writes `checked` into the answer pipe.
+//!    Then it deletes the copy that nono has put of itself into the yard's `/tmp`.
 //! 4. The supervisor opens the folder with nono's record, releases its [`MountPlan`] descriptors,
 //!    and sends the real input and output of the agent together with one end of each of two
 //!    dedicated `CLOEXEC` Unix sockets: one for frames, and one for the exit codes that the first
@@ -62,7 +63,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::escape::escape_untrusted;
-use crate::folders::{open_in_root, open_root_no_follow};
+use crate::folders::{anchor, child, error, euid, open_in_root, open_root_no_follow, pinned};
 use crate::frames::{AGENT_CHANNEL, CHANNEL_WINDOW, Frame, FrameLink, MAX_FRAME_DATA, PortMux};
 use crate::nono::{NONO_STATE, nono_environment};
 use crate::printed::here;
@@ -111,6 +112,13 @@ const YARD_TMP: &str = "/home/yard/.tmp";
 const ONLY_FOR_NONO: [&str; 2] = ["BROWSER", "NONO_CAP_FILE"];
 /// nono puts a folder with this beginning in front of `PATH`.
 const NONO_PATH_ENTRY: &str = "/tmp/nono-browser-";
+/// The place where nono makes that folder, always the yard's own.
+const NONO_TMP: &str = "/tmp";
+/// A whole copy of nono in that folder, about 34 MiB of the yard's memory. Its only use is to open an
+/// address in a browser outside, which no yard may do.
+const NONO_COPY: &str = "nono-open-url-helper";
+/// The program beside it, which `BROWSER` names.
+const NONO_BROWSER: &str = "nono-browser";
 /// How nono tells the command about its proxy.
 const PROXY_NAMES: [&str; 9] = [
     "HTTP_PROXY",
@@ -1899,7 +1907,9 @@ fn run_starter_role_inner(
         return Err(refused("There is no command to start."));
     }
     check_files()?;
-    let env = checked_env(std::env::vars_os().collect(), &args.expected_env)?;
+    let found: Vec<_> = std::env::vars_os().collect();
+    let nono_folder = folder_of_nono_copy(&found);
+    let env = checked_env(found, &args.expected_env)?;
 
     let lost = failed("reach the supervisor");
     // SAFETY: 2 is open, or the first use fails. `ManuallyDrop` leaves it open until redirected.
@@ -1914,6 +1924,12 @@ fn run_starter_role_inner(
         ready.write_all(OWN_SOCKETS_HOLD).map_err(&lost)?;
     }
     ready.write_all(CHECKED).map_err(&lost)?;
+
+    // The supervisor has its own work now, and nothing of the agent runs in this yard yet. With the
+    // copy still there, the yard only uses more memory, so that is no reason to refuse the start.
+    if let Some(folder) = nono_folder {
+        let _ = remove_nono_copy(Path::new(NONO_TMP), &folder);
+    }
 
     let (_, [stdin, stdout, stderr, framed_fd, exits_fd]) =
         receive_files::<5>(&channel, &mut [0]).map_err(&lost)?;
@@ -2291,6 +2307,38 @@ fn nameless_connection(number: RawFd) -> bool {
     nameless(libc::getsockname) && nameless(libc::getpeername)
 }
 
+/// The name of the folder below [`NONO_TMP`] with nono's copy of itself, from the one variable that
+/// names it. `None` when nono made no copy, or when the value is not exactly as nono 0.83.0 writes it.
+fn folder_of_nono_copy(found: &[(OsString, OsString)]) -> Option<String> {
+    let mut named = found.iter().filter(|(name, _)| name == "BROWSER");
+    let (Some((_, program)), None) = (named.next(), named.next()) else {
+        return None;
+    };
+    let rest = program.to_str()?.strip_prefix(NONO_PATH_ENTRY)?;
+    let random = rest.strip_suffix(NONO_BROWSER)?.strip_suffix('/')?;
+    // So it is one name, and no way to another folder.
+    let plain = !random.is_empty() && random.bytes().all(|b| b.is_ascii_alphanumeric());
+    plain.then(|| format!("nono-browser-{random}"))
+}
+
+/// Empties and deletes nono's copy of itself in this folder below `tmp`. It follows no link and enters
+/// no other file system, and it leaves alone what is not a file of this user with this one name.
+///
+/// Emptying gives the memory back also while somebody has the file open.
+fn remove_nono_copy(tmp: &Path, folder: &str) -> SandyardResult<()> {
+    let folder = child(&anchor(tmp)?, Path::new(folder)).map_err(error)?;
+    let copy = child(&folder, Path::new(NONO_COPY)).map_err(error)?;
+    let found = copy.metadata().map_err(error)?;
+    if !found.is_file() || found.uid() != euid() || found.nlink() != 1 {
+        return Err(refused(
+            "The place of nono's copy of itself holds something else.",
+        ));
+    }
+    let writable = File::options().write(true).open(pinned(&copy));
+    writable.and_then(|f| f.set_len(0)).map_err(error)?;
+    fs::remove_file(pinned(&folder).join(NONO_COPY)).map_err(error)
+}
+
 /// Compares the variables with the list and returns the ones of the command.
 fn checked_env(
     mut found: Vec<(OsString, OsString)>,
@@ -2553,6 +2601,144 @@ mod tests {
             let got = checked_env(found, &names(&["PATH", "HOME", "TMPDIR"])).unwrap();
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn only_the_folder_that_nono_names_is_taken_for_the_one_with_its_copy() {
+        let folder = |values: &[&str]| {
+            let found: Vec<_> = values.iter().map(|value| ("BROWSER", *value)).collect();
+            folder_of_nono_copy(&env(&found))
+        };
+        let real = "/tmp/nono-browser-aB3xY9/nono-browser";
+        assert_eq!(folder(&[real]).as_deref(), Some("nono-browser-aB3xY9"));
+        // nono made none, or somebody else has named one too.
+        assert_eq!(folder(&[]), None);
+        assert_eq!(folder(&[real, real]), None);
+        for other in [
+            "",
+            "x",
+            "/tmp/nono-browser",
+            "/tmp/nono-browser-/nono-browser",
+            "/tmp/nono-browser-aB3xY9",
+            "/tmp/nono-browser-aB3xY9/",
+            "/tmp/nono-browser-aB3xY9nono-browser",
+            "/tmp/nono-browser-aB3xY9//nono-browser",
+            "/tmp/nono-browser-aB3xY9/firefox",
+            "/tmp/nono-browser-aB3xY9/nono-browser %s",
+            "/tmp/nono-browser-aB3xY9/more/nono-browser",
+            "/tmp/nono-browser-a/../../home/yard/nono-browser",
+            "/tmp/nono-browser-../nono-browser",
+            "/home/yard/nono-browser-aB3xY9/nono-browser",
+            "tmp/nono-browser-aB3xY9/nono-browser",
+            "nono-browser-aB3xY9/nono-browser",
+        ] {
+            assert_eq!(folder(&[other]), None, "{other}");
+        }
+    }
+
+    /// Everything below this folder: a file with its text, a link with its target.
+    fn tree(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut all = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = path.symlink_metadata().unwrap().file_type();
+            if kind.is_dir() {
+                all.push((path.clone(), "a folder".to_owned()));
+                all.extend(tree(&path));
+            } else if kind.is_symlink() {
+                let target = fs::read_link(&path).unwrap();
+                all.push((path, format!("to {}", target.display())));
+            } else {
+                let text = fs::read_to_string(&path).unwrap();
+                all.push((path, text));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    const FOLDER: &str = "nono-browser-aB3xY9";
+
+    #[test]
+    fn the_copy_of_nono_is_emptied_and_deleted_and_nothing_beside_it() {
+        let base = tempfile::tempdir().unwrap();
+        let tmp = base.path().canonicalize().unwrap();
+        for folder in [FOLDER, "nono-browser-other1", "nono-url-sock-aB3xY9"] {
+            fs::create_dir(tmp.join(folder)).unwrap();
+            for name in [NONO_COPY, NONO_BROWSER, "nono-open-url-helper2"] {
+                fs::write(tmp.join(folder).join(name), "planted").unwrap();
+            }
+        }
+        fs::write(tmp.join(NONO_COPY), "planted").unwrap();
+        let copy = tmp.join(FOLDER).join(NONO_COPY);
+        let mut wanted = tree(&tmp);
+        wanted.retain(|(path, _)| *path != copy);
+        // Somebody still has it open. Only an empty file gives its memory back then.
+        let open = File::open(&copy).unwrap();
+        assert_eq!(open.metadata().unwrap().len(), 7);
+
+        remove_nono_copy(&tmp, FOLDER).unwrap();
+        assert_eq!(open.metadata().unwrap().len(), 0);
+        assert_eq!(tree(&tmp), wanted);
+        // It is gone, so there is nothing to do.
+        assert!(remove_nono_copy(&tmp, FOLDER).is_err());
+        assert!(remove_nono_copy(&tmp, "nono-browser-missing").is_err());
+        assert_eq!(tree(&tmp), wanted);
+    }
+
+    #[test]
+    fn a_link_or_a_folder_in_the_place_of_the_copy_of_nono_is_left_alone() {
+        use std::os::unix::fs::symlink;
+        type Plant = fn(&Path, &Path);
+        let plants: [(&str, Plant); 7] = [
+            ("a link", |copy, victim| symlink(victim, copy).unwrap()),
+            ("a link to nothing", |copy, _| {
+                symlink("missing", copy).unwrap()
+            }),
+            ("a second name", |copy, victim| {
+                fs::hard_link(victim, copy).unwrap()
+            }),
+            ("an empty folder", |copy, _| fs::create_dir(copy).unwrap()),
+            ("a full folder", |copy, _| {
+                fs::create_dir(copy).unwrap();
+                fs::write(copy.join(NONO_COPY), "planted").unwrap();
+            }),
+            ("a link in the place of the folder", |copy, victim| {
+                let folder = copy.parent().unwrap();
+                fs::remove_dir(folder).unwrap();
+                symlink(victim.parent().unwrap(), folder).unwrap();
+            }),
+            ("a file in the place of the folder", |copy, _| {
+                let folder = copy.parent().unwrap();
+                fs::remove_dir(folder).unwrap();
+                fs::write(folder, "planted").unwrap();
+            }),
+        ];
+        for (what, plant) in plants {
+            let base = tempfile::tempdir().unwrap();
+            let base = base.path().canonicalize().unwrap();
+            let (tmp, outside) = (base.join("tmp"), base.join("outside"));
+            fs::create_dir_all(tmp.join(FOLDER)).unwrap();
+            fs::create_dir(&outside).unwrap();
+            // The victim has the name of the copy, so that a followed link would reach it.
+            let victim = outside.join(NONO_COPY);
+            fs::write(&victim, "planted").unwrap();
+            plant(&tmp.join(FOLDER).join(NONO_COPY), &victim);
+            let before = tree(&base);
+            assert!(remove_nono_copy(&tmp, FOLDER).is_err(), "{what}");
+            assert_eq!(tree(&base), before, "{what}");
+        }
+
+        // A pipe must not make the start wait for a reader either.
+        let base = tempfile::tempdir().unwrap();
+        let tmp = base.path().canonicalize().unwrap();
+        fs::create_dir(tmp.join(FOLDER)).unwrap();
+        let pipe = tmp.join(FOLDER).join(NONO_COPY);
+        let name = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` ends with a zero byte and lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(remove_nono_copy(&tmp, FOLDER).is_err());
+        assert!(pipe.symlink_metadata().is_ok());
     }
 
     #[test]

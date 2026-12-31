@@ -58,7 +58,7 @@ const STARTS: [&[&str]; 9] = [
 
 /// The other commands that believe something of the owner's folders. `setup` asks for a password,
 /// so a unit test of `src/cli.rs` has it.
-const OTHERS: [&[&str]; 41] = [
+const OTHERS: [&[&str]; 42] = [
     &["prove"],
     &["prove", "--json"],
     &["approve", "--list"],
@@ -90,6 +90,7 @@ const OTHERS: [&[&str]; 41] = [
     &["push", "revoke", "--app-id", "1"],
     &["key", "grant", "shop"],
     &["key", "revoke", "shop"],
+    &["tools", "add", "--", "/"],
     &[
         "key",
         "add",
@@ -570,9 +571,19 @@ fn a_yard_that_the_home_has_already_stays_usable() {
     home.close();
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SnapshotEntry {
+    linked: bool,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    time: (i64, i64),
+}
+
 /// Everything below `base`, without following a link. The time of the last change shows also what
-/// came and went.
-fn snapshot(base: &Path) -> BTreeMap<PathBuf, (u64, u64, i64, i64)> {
+/// came and went; for regular files with more than one name (such as the shared programs linked
+/// into `bin`), use mtime and mode so a link added or removed beside the test does not move it.
+fn snapshot(base: &Path) -> BTreeMap<PathBuf, SnapshotEntry> {
     // The times of some disks move only every few milliseconds.
     std::thread::sleep(Duration::from_millis(10));
     let mut found = BTreeMap::new();
@@ -582,15 +593,101 @@ fn snapshot(base: &Path) -> BTreeMap<PathBuf, (u64, u64, i64, i64)> {
         if m.is_dir() {
             todo.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
         }
-        // Another name for the same file, made by a neighbour, changes only the ctime.
-        let (s, ns) = if m.is_file() && m.nlink() > 1 {
+        let linked = m.is_file() && m.nlink() > 1;
+        let time = if linked {
             (m.mtime(), m.mtime_nsec())
         } else {
             (m.ctime(), m.ctime_nsec())
         };
-        found.insert(path, (m.ino(), m.len(), s, ns));
+        found.insert(
+            path,
+            SnapshotEntry {
+                linked,
+                ino: m.ino(),
+                mode: m.mode(),
+                len: m.len(),
+                time,
+            },
+        );
     }
     found
+}
+
+#[test]
+fn snapshot_ignores_sibling_hard_links_and_catches_real_changes() {
+    let dir = helpers::scratch();
+    let shared = dir.path().join("shared");
+    fs::write(&shared, "one\n").unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let base = dir.path().join("base");
+    let bin = base.join("bin");
+    let sub = base.join("sub");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    let tool = bin.join("tool");
+    fs::hard_link(&shared, &tool).unwrap();
+    let solo = base.join("solo");
+    fs::write(&solo, "solo\n").unwrap();
+    fs::set_permissions(&solo, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let ctime_of = |p: &Path| {
+        let m = p.symlink_metadata().unwrap();
+        (m.ctime(), m.ctime_nsec())
+    };
+    let tick = Duration::from_millis(20);
+
+    // Adding and removing a hard link beside `base` moves ctime, but must not change `snapshot`.
+    let before = snapshot(&base);
+    let before_ctime = ctime_of(&tool);
+    let extra = dir.path().join("extra");
+    std::thread::sleep(tick);
+    fs::hard_link(&shared, &extra).unwrap();
+    assert_ne!(
+        ctime_of(&tool),
+        before_ctime,
+        "control: sibling hard link must advance ctime"
+    );
+    assert_eq!(snapshot(&base), before);
+    fs::remove_file(&extra).unwrap();
+    assert_eq!(snapshot(&base), before);
+
+    // Overwriting the linked file (even with the same length) still turns it red.
+    std::thread::sleep(tick);
+    fs::write(&tool, "two\n").unwrap();
+    assert_ne!(snapshot(&base), before);
+
+    // Changing permissions on the linked file still turns it red.
+    let before = snapshot(&base);
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(snapshot(&base), before);
+
+    // Replacing the linked file with a new inode of the same bytes and mode still turns it red.
+    let before = snapshot(&base);
+    fs::remove_file(&tool).unwrap();
+    fs::write(&tool, "two\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(snapshot(&base), before);
+
+    // Single-link files still check ctime (a chmod round-trip moves only ctime).
+    let before = snapshot(&base);
+    std::thread::sleep(tick);
+    fs::set_permissions(&solo, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&solo, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ne!(snapshot(&base), before);
+
+    // Directories (nlink >= 2) still check ctime.
+    let before = snapshot(&base);
+    std::thread::sleep(tick);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(snapshot(&base), before);
+
+    // Hard-linking a previously single-link file still turns it red even if mtime stays equal.
+    let before = snapshot(&base);
+    fs::hard_link(&solo, dir.path().join("solo-alias")).unwrap();
+    assert_ne!(snapshot(&base), before);
 }
 
 /// Each of these ways leads into a yard, or through one.
