@@ -127,12 +127,18 @@ static ENTRY: extern "C" fn() = {
                     work.file_name().unwrap().as_ref(),
                 )
                 .unwrap();
+                let limit = match role {
+                    "offline-two-seconds" => 2,
+                    // Walking every visible folder (including `/usr` on a busy CI runner) can take over 60 s.
+                    "offline-sockets" => 180,
+                    _ => 30,
+                };
                 let limits = sandyard::types::YardLimits {
                     memory_bytes: 256 << 20,
                     guaranteed_memory_bytes: None,
                     max_processes: 64,
                     cpu_quota_percent: 100,
-                    runtime_limit_secs: 60,
+                    runtime_limit_secs: limit.max(60),
                     tmpfs_size_bytes: 1 << 20,
                 };
                 let script = std::env::args_os().nth(3).unwrap();
@@ -150,10 +156,7 @@ static ENTRY: extern "C" fn() = {
                         ]
                         .into(),
                         limits,
-                        time_limit: Duration::from_secs(match role {
-                            "offline-two-seconds" => 2,
-                            _ => 30,
-                        }),
+                        time_limit: Duration::from_secs(limit),
                     });
                 if let Some(look) = look {
                     println!("{}", look.join().unwrap());
@@ -1065,6 +1068,7 @@ fn in_offline_service(role: &str, script: &str) -> Option<std::process::Output> 
     if !Path::new("/usr/lib/sandyard/sandyard-wall").exists() {
         install_wall(&root);
     }
+    let outer_limit = if role == "offline-sockets" { 210 } else { 60 };
     let out = Command::new("/usr/bin/systemd-run")
         .env_clear()
         .env("LC_ALL", "C")
@@ -1093,9 +1097,8 @@ fn in_offline_service(role: &str, script: &str) -> Option<std::process::Output> 
             "TasksMax=64",
             "-p",
             "CPUQuota=100%",
-            "-p",
-            "RuntimeMaxSec=60",
         ])
+        .args(["-p", &format!("RuntimeMaxSec={outer_limit}")])
         .arg(format!("--unit=sandyard-{role}-{}", std::process::id()))
         .args(["--", "/usr/bin/env", "-i", "PATH=/usr/bin:/bin"])
         .arg(format!("HOME={}", home.display()))
