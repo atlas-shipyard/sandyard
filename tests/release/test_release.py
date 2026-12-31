@@ -4471,7 +4471,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "Unattended use is still being tested. Before you rely on it to protect secrets or isolate untrusted code, "
             f"read the [README]({release.README_URL}), the [Guide]({release.DOCS_URL}guide.md) and the [limits]({release.DOCS_URL}limits.md).\n\n"
             "## Systems\n\n"
-            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` 0.83.0, and pinned `pixi` 0.87.0).\n"
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{self.commit[:12]}`.\n"
@@ -4663,7 +4663,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "Unattended use is still being tested. Before you rely on it to protect secrets or isolate untrusted code, "
             f"read the [README]({release.README_URL}), the [Guide]({release.DOCS_URL}guide.md) and the [limits]({release.DOCS_URL}limits.md).\n\n"
             "## Systems\n\n"
-            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` 0.83.0, and pinned `pixi` 0.87.0).\n"
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{self.commit[:12]}`.\n"
@@ -5136,10 +5136,15 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 entry.update(result="not_on_system", tests=[], test_build=[], detail=f"not on this system: {reason}")
                 path.write_text(json.dumps(payload), encoding="utf-8")
 
-        # 1. Arch alone without Omarchy: says "Arch" alone, never "Arch / Omarchy" or Omarchy in results.
+        # 1. Arch alone without Omarchy: says "Arch" alone, never "Arch / Omarchy" or Omarchy in results or Supported systems.
         with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
             page_arch = self.page_of("out-arch-only", autos, sessions)
         self.assertNotIn("Arch / Omarchy", page_arch)
+        self.assertIn(
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
+            page_arch,
+        )
+        self.assertNotIn("Arch, Omarchy", page_arch)
         self.assertIn("  - **Arch:** Arch Linux, desktop,", page_arch)
         self.assertNotIn("  - **Omarchy:**", page_arch)
         self.assertIn(f"\n| 3 | {self.COMMON_ROW} | passed on Arch and Ubuntu, with a test build |\n", page_arch)
@@ -5166,6 +5171,10 @@ class MultiSystemReleaseTests(unittest.TestCase):
         with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
             page_both = self.page_of("out-arch-and-omarchy", [*autos, omarchy], sessions)
         self.assertNotIn("Arch / Omarchy", page_both)
+        self.assertIn(
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
+            page_both,
+        )
         self.assertIn("  - **Arch:** Arch Linux, desktop,", page_both)
         self.assertIn("  - **Omarchy:** Omarchy, desktop,", page_both)
         self.assertIn(
@@ -5181,7 +5190,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             page_both,
         )
 
-        # 3. Omarchy whose /etc/os-release reports ID=arch and PRETTY_NAME="Omarchy" is still distinct from Arch.
+        # 3. Omarchy whose /etc/os-release reports ID=arch and PRETTY_NAME="Omarchy" is still distinct from Arch
+        # in bullets, Supported systems, Result column family names, and footnotes.
         omarchy_id_arch = self.write_system_auto(
             "omarchy-id-arch.json",
             system="Omarchy Linux",
@@ -5194,8 +5204,57 @@ class MultiSystemReleaseTests(unittest.TestCase):
         )
         with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
             page_id_arch = self.page_of("out-omarchy-id-arch", [*autos, omarchy_id_arch], sessions)
+        self.assertIn(
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
+            page_id_arch,
+        )
         self.assertIn("  - **Arch:** Arch Linux, desktop,", page_id_arch)
         self.assertIn("  - **Omarchy:** Omarchy Linux, desktop,", page_id_arch)
+        self.assertIn(
+            f"\n| 3 | {self.COMMON_ROW} | passed on Arch, Omarchy and Ubuntu, with a test build |\n",
+            page_id_arch,
+        )
+
+        # 3b. Repeated rows of Omarchy with ID=arch must NEVER merge into Arch.
+        omarchy_repeat = self.base / "omarchy-id-arch-repeat.json"
+        omarchy_payload = json.loads(omarchy_id_arch.read_text(encoding="utf-8"))
+        repeat_row = next(dict(r) for r in omarchy_payload["results"] if r["requirement"] == self.COMMON_ROW)
+        repeat_row["not_shown"] = ["same tenth not reached, smallest gap 173 ms"]
+        omarchy_repeat.write_text(
+            json.dumps(
+                {
+                    **omarchy_payload,
+                    "time": "2026-12-22T21:10:00Z",
+                    "some_rows": True,
+                    "results": [repeat_row],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        out_repeat_no_whole = self.base / "out-omarchy-repeat-no-whole"
+        with self.assertRaises(release.ReleaseError) as ctx:
+            with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+                release.run_release(
+                    repo=self.repo,
+                    expected_commit=self.commit,
+                    table_path=self.table,
+                    auto_paths=[*autos, omarchy_repeat],
+                    session_paths=sessions,
+                    person_path=self.person,
+                    out_dir=out_repeat_no_whole,
+                    rehearsal=False,
+                    os_release=self.ubuntu,
+                )
+        self.assertIn("need the results of the whole table of the same system beside them, once, and there are 0", str(ctx.exception))
+        self.assertFalse(out_repeat_no_whole.exists())
+
+        # Positive control: when an Omarchy ID=arch whole table IS present, the repeat merges onto Omarchy, not Arch.
+        with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
+            page_repeat_ok = self.page_of("out-omarchy-repeat-ok", [*autos, omarchy_id_arch, omarchy_repeat], sessions)
+        self.assertIn("Not shown on: Omarchy (same tenth not reached, smallest gap 173 ms)", page_repeat_ok)
+        self.assertNotIn("Not shown on: Arch", page_repeat_ok)
 
         # 4. Omarchy cannot silently satisfy the required Arch slot in an ordinary release.
         with self.assertRaises(release.ReleaseError) as ctx:
@@ -5273,6 +5332,32 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 parsed_five,
                 parsed_sessions,
             ),
+            (
+                "Supported systems names Omarchy without Omarchy evidence",
+                page_arch.replace("on Arch, Debian 13", "on Arch, Omarchy, Debian 13", 1),
+                parsed_five,
+                parsed_sessions,
+            ),
+            (
+                "Known limits claims Omarchy was tested without Omarchy evidence",
+                page_arch.replace(
+                    "## Known limits\n\n",
+                    "## Known limits\n\n- [Omarchy](https://example.invalid) — Omarchy was tested.\n",
+                    1,
+                ),
+                parsed_five,
+                parsed_sessions,
+            ),
+            (
+                "Checksums section names Omarchy without Omarchy evidence",
+                page_arch.replace(
+                    "## Checksums (SHA-256)\n\n",
+                    "## Checksums (SHA-256)\n\nTested on Omarchy.\n\n",
+                    1,
+                ),
+                parsed_five,
+                parsed_sessions,
+            ),
         ]
         for label, bad_page, given_autos, given_sessions in tampered_cases:
             with self.subTest(label=label):
@@ -5281,7 +5366,53 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 )
                 self.assertTrue(problems, f"expected refusal for {label}")
 
-        # 6. run_release refuses and writes nothing if the rendered page names an unbacked system.
+        # Positive control: an explicit "Omarchy itself was not tried" note in Known limits is allowed.
+        limits_not_tried = page_arch.replace(
+            "## Known limits\n\n",
+            "## Known limits\n\n- Omarchy itself was not tried.\n",
+            1,
+        )
+        self.assertEqual(
+            release.check_page_systems(limits_not_tried, autos=parsed_five, sessions=parsed_sessions),
+            [],
+        )
+
+        # 6. render_page itself enforces check_page_systems even when called directly without run_release.
+        built_stub = release.BuiltArchive(
+            archive_bytes=b"",
+            checksum_bytes=b"",
+            archive_sha256="a" * 64,
+            sandyard_sha256=SANDYARD_SHA,
+            sandyard_wall_sha256=WALL_SHA,
+            nono_version="0.83.0",
+            nono_sha256=PRETEND_NONO_SHA,
+            pixi_version="0.87.0",
+            pixi_sha256=PRETEND_PIXI_SHA,
+            commit=self.commit,
+            source=release.source_of(self.repo, "HEAD"),
+        )
+        reqs = release.load_requirements(self.table)
+        parsed_person = release.parse_person_results(self.person)
+        with mock.patch.object(
+            release,
+            "KNOWN_LIMITS",
+            (*release.KNOWN_LIMITS, ("Omarchy", "limits.md#omarchy", "Omarchy was tested.")),
+        ):
+            with self.assertRaises(release.ReleaseError) as ctx:
+                release.render_page(
+                    version=VERSION,
+                    rehearsal=False,
+                    build_os=release.detect_os(self.ubuntu),
+                    built=built_stub,
+                    requirements=reqs,
+                    auto=parsed_five,
+                    person=parsed_person,
+                    not_tested=[],
+                    sessions=parsed_sessions,
+                )
+        self.assertIn("Known limits", str(ctx.exception))
+
+        # 7. run_release refuses and writes nothing if the rendered page names an unbacked system.
         out_tampered = self.base / "out-tampered-system"
         with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
             with mock.patch.object(release, "render_page", return_value=page_both):

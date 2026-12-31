@@ -1531,7 +1531,8 @@ def with_repeated_rows(repo: Path, autos: Sequence[AutoResults]) -> list[AutoRes
     has changed for it by the rule of packaging/evidence.py, and once without a change.
     """
     def system(auto: AutoResults) -> tuple[str, ...]:
-        return (auto.os_id, auto.os_version_id, auto.desktop_check, auto.arch)
+        key = auto_system_key(auto)
+        return (key or f"raw:{auto.os_id}", auto.os_version_id, auto.desktop_check, auto.arch)
 
     def check_named(auto: AutoResults) -> None:
         if not UTC_TIME_RE.fullmatch(auto.time):
@@ -3924,6 +3925,12 @@ def render_page(
         lines.append("")
         lines.append(f"Public six-part run `{public_run}` on Ubuntu 24.04 passed for this commit.")
 
+    omarchy_tested = any(auto_system_key(a) == "omarchy" for a in autos)
+    pc_systems = (
+        "Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04"
+        if omarchy_tested
+        else "Arch, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04"
+    )
     lines.extend(
         [
             "",
@@ -3967,7 +3974,7 @@ def render_page(
             "",
             "## Systems",
             "",
-            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04"
+            f"- **Supported systems:** 64-bit PC Linux (`x86_64`) on {pc_systems}"
             + (", and Ubuntu 24.04 on 64-bit Arm64 (`aarch64`), see [Arm64](#arm64) " if arm64 else " ") +
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` "
             f"{built.nono_version}, and pinned `pixi` {built.pixi_version}).",
@@ -4569,7 +4576,6 @@ def check_page_systems(
                         )
         if (
             not has_omarchy
-            and not line.startswith("- **Supported systems:**")
             and not line.startswith("- **Person checks run on")
             and "omarchy" in line.lower()
         ):
@@ -4710,6 +4716,21 @@ def check_page_systems(
             violations.append(
                 f"generated page names Omarchy in requirement evidence without Omarchy evidence: {body!r}"
             )
+
+    # 5. All other sections (header, Try it, Checksums, Known limits, Arm64, etc.):
+    # without Omarchy evidence, Omarchy may appear only in an explicit "not tried" / "not tested" note.
+    if not has_omarchy:
+        checked_sections = {"Systems", "Fast release", "Verification results", "How each requirement was shown"}
+        for sec_name, sec_lines in sections.items():
+            if sec_name in checked_sections:
+                continue
+            where = sec_name or "header"
+            for line in sec_lines:
+                low = line.lower()
+                if "omarchy" in low and "not tried" not in low and "not tested" not in low:
+                    violations.append(
+                        f"generated page names Omarchy in {where} without Omarchy evidence: {line.strip()!r}"
+                    )
 
     return violations
 

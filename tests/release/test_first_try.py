@@ -3109,9 +3109,9 @@ def _make_measure(
 
 
 class TestFastReleasePageAndProtectedParts(unittest.TestCase):
-    # Exact SHA-256 digests of ordinary (non-fast) pages (updated when the Arch slot label changed from "Arch / Omarchy" to "Arch").
-    ORDINARY_SINGLE_SHA256 = "2c0ce862e0fc8db62f7be8dfb44cdfbde547c09297ab53e42c9271121f452d24"
-    ORDINARY_MULTI_SHA256 = "0cddcc57888b4ba486740ad1d4cba8d4aa9d51edf863ddaa75319c54c5c67595"
+    # Exact SHA-256 digests of ordinary (non-fast) pages (updated when Arch stopped being labeled "Arch / Omarchy" and Omarchy moved off Supported systems without evidence).
+    ORDINARY_SINGLE_SHA256 = "68c960fb8afecd9cff2f5a0480a0822372227753871d56c8232e686be280106e"
+    ORDINARY_MULTI_SHA256 = "325dab7e73a4932c48521e76bfcd79f596007f88fb74012c1c272d7fce588721"
 
     def setUp(self) -> None:
         self.built = release.BuiltArchive(
@@ -3313,6 +3313,10 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         self.assertIn("Omarchy was tested in the automated suite listed above", page_with)
         self.assertNotIn("Omarchy itself was not tried", page_with)
         self.assertNotIn("Arch / Omarchy", page_with)
+        self.assertIn(
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
+            page_with,
+        )
         self.assertIn("  - **Arch:** first-try official-image check only", page_with)
         self.assertIn("  - **Omarchy:** Omarchy Linux,", page_with)
         self.assertEqual(
@@ -3332,6 +3336,11 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
 
         # 2b. Fast release without Omarchy says Arch alone and refuses tampered system claims.
         self.assertNotIn("Arch / Omarchy", page)
+        self.assertIn(
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
+            page,
+        )
+        self.assertNotIn("Arch, Omarchy", page)
         self.assertIn("  - **Arch:** first-try official-image check only", page)
         self.assertNotIn("  - **Omarchy:** Omarchy", page)
         self.assertEqual(
@@ -3345,6 +3354,10 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             [],
         )
         for bad_label, bad_page in (
+            (
+                "Supported systems names Omarchy without Omarchy auto",
+                page.replace("on Arch, Debian 13", "on Arch, Omarchy, Debian 13", 1),
+            ),
             (
                 "summary names Arch without Arch auto",
                 page.replace("on Ubuntu 24.04, Ubuntu 26.04;", "on Arch, Ubuntu 24.04, Ubuntu 26.04;"),
