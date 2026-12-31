@@ -876,14 +876,50 @@ pub(crate) struct AgentReport {
     pub kind: PresetKind,
     /// Whether the program was compared with the project of the current folder.
     pub in_a_project: bool,
+    /// Why the project of the current folder was not used, when it could not be read.
+    pub unread_project: Option<String>,
     pub found: SandyardResult<AgentProgram>,
+}
+
+/// How the current folder stands to a project, for `check --agent`.
+#[derive(Debug)]
+enum ProjectLook {
+    Found(crate::types::ProjectIdentity),
+    None,
+    Unreadable(String),
+}
+
+/// A `.git` on the way up means this folder belongs to a project, even when that project cannot be read.
+fn git_marker_above(here: &Path) -> bool {
+    let start = fs::canonicalize(here).unwrap_or_else(|_| here.to_path_buf());
+    start
+        .ancestors()
+        .any(|root| root.join(".git").symlink_metadata().is_ok())
+}
+
+fn look_for_project(here: &Path) -> ProjectLook {
+    match crate::yards::identify_project(here) {
+        Ok(project) => ProjectLook::Found(project),
+        Err(refusal) => {
+            if git_marker_above(here) || refusal.kind != RefusalKind::NotAGitRepository {
+                ProjectLook::Unreadable(refusal.message)
+            } else {
+                ProjectLook::None
+            }
+        }
+    }
 }
 
 /// Asks what a start in the current folder asks, with the rules of a new yard. A yard whose own rules
 /// file has `tool_dirs` can find another program. Nothing is started.
 pub(crate) fn find_agent(paths: &SandyardPaths, kind: PresetKind) -> AgentReport {
     let here = std::env::current_dir().ok();
-    let project = here.and_then(|here| crate::yards::identify_project(&here).ok());
+    let look = here.as_deref().map(look_for_project);
+    let (project, unread_project) = match look {
+        Some(ProjectLook::Found(project)) => (Some(project), None),
+        Some(ProjectLook::Unreadable(why)) => (None, Some(why)),
+        Some(ProjectLook::None) | None => (None, None),
+    };
     let find = || {
         let rules = crate::rules::load_rules_of_the_files(paths, None)?;
         let (owner, tool_dirs) = owner_with_tools(paths, &rules, None, project.as_ref())?;
@@ -892,6 +928,7 @@ pub(crate) fn find_agent(paths: &SandyardPaths, kind: PresetKind) -> AgentReport
     AgentReport {
         kind,
         in_a_project: project.is_some(),
+        unread_project,
         found: find(),
     }
 }
@@ -907,7 +944,10 @@ impl AgentReport {
                     "a new yard starts {:?}; it was not started here",
                     program.path
                 );
-                if !self.in_a_project {
+                if let Some(why) = &self.unread_project {
+                    detail += ", and not compared with a project, because ";
+                    detail += &shown(why);
+                } else if !self.in_a_project {
                     detail +=
                         ", and not compared with a project, because the current folder is in none";
                 }
@@ -1140,6 +1180,7 @@ mod tests {
         let agent = |found| AgentReport {
             kind: PresetKind::Claude,
             in_a_project: true,
+            unread_project: None,
             found,
         };
         let found = |other: Option<&str>| {
@@ -1202,10 +1243,48 @@ mod tests {
             outside.lines(),
             format!("agent claude: passed ({starts}, {more})")
         );
+        let unread = AgentReport {
+            unread_project: Some("This folder is not a Git project that Sandyard can use.".into()),
+            ..outside
+        };
+        let said = unread.lines();
+        assert!(
+            said.contains("This folder is not a Git project that Sandyard can use."),
+            "{said}"
+        );
+        assert!(!said.contains("current folder is in none"), "{said}");
         // Without the option nothing is new: a program that reads the old answer still can.
         assert_eq!(status(&passing(), None), 0);
         let data = crate::json_commands::check_data(&passing(), sockets, None);
         assert!(data.get("agent").is_none(), "{data}");
+    }
+
+    /// A folder with a damaged `.git` is not "in none". The look names why the project could not be read.
+    #[test]
+    fn a_project_that_cannot_be_read_is_not_called_none() {
+        // The default temporary folder can sit under a `.git` of its own, so these folders are made
+        // where no Git marker stands above them.
+        let empty = tempfile::tempdir_in("/var/tmp").unwrap();
+        assert!(
+            !git_marker_above(empty.path()),
+            "the empty folder sits under a .git"
+        );
+        match look_for_project(empty.path()) {
+            ProjectLook::None => {}
+            other => panic!("{other:?}"),
+        }
+
+        let damaged = tempfile::tempdir_in("/var/tmp").unwrap();
+        fs::create_dir(damaged.path().join(".git")).unwrap();
+        match look_for_project(damaged.path()) {
+            ProjectLook::Unreadable(why) => {
+                assert!(
+                    why.contains("not a Git project") || why.contains(".git"),
+                    "{why}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn start(report: CheckReport, marker: &Path) -> SandyardResult<()> {
