@@ -22,6 +22,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep source lines for backtraces without linking full debug data into every
+  # test binary. This changes neither debug assertions nor overflow checks.
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   check:

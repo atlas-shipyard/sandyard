@@ -838,6 +838,9 @@ class NothingFound(unittest.TestCase):
             found += [(file, line) for line in hiding((parts.ROOT / file).read_text(encoding="utf-8"))]
         self.assertEqual(found, [], "use tests/ci/none.sh, or keep the exit code")
 
+    def test_ci_keeps_source_lines_in_smaller_test_binaries(self):
+        self.assertEqual(ENV.get("CARGO_PROFILE_TEST_DEBUG"), "line-tables-only")
+
     def test_a_step_without_its_log_is_red(self):
         def red(run):
             # Silent, because who runs this file may look for SKIPPED in its output.
