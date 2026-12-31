@@ -33,6 +33,31 @@ fn the_postgres_example_locates_the_server_on_ubuntu() {
 }
 
 #[test]
+fn the_pages_say_that_a_task_is_not_warned_about_a_logout() {
+    let install = page("install.md");
+    let guide = page("guide.md");
+    let commands = page("commands.md");
+    for (file, text) in [
+        ("docs/install.md", install.as_str()),
+        ("docs/guide.md", guide.as_str()),
+        ("docs/commands.md", commands.as_str()),
+    ] {
+        assert!(
+            text.contains("`sandyard task`")
+                && (text.contains("prints no such warning")
+                    || text.contains("prints no warning about that")),
+            "{file} must say that a task prints no logout warning"
+        );
+        assert!(
+            text.contains("ends at that logout")
+                || text.contains("ends at logout")
+                || text.contains("ends when your last login session ends"),
+            "{file} must say that a task still ends at logout"
+        );
+    }
+}
+
+#[test]
 fn the_install_page_build_example_does_not_name_a_version_that_gets_old() {
     let install = page("install.md");
     let line = install
