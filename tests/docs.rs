@@ -33,6 +33,29 @@ fn the_postgres_example_locates_the_server_on_ubuntu() {
 }
 
 #[test]
+fn the_install_page_lists_what_going_back_to_07_loses() {
+    let page = page("install.md");
+    let section = page
+        .split_once("\n## Going back to 0.7\n")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split("\n## ").next())
+        .expect("docs/install.md has Going back to 0.7");
+    for words in [
+        "ls --waiting",
+        "sandyard test",
+        "</dev/null",
+        "tools add",
+        "--agent",
+        "unfinished",
+    ] {
+        assert!(
+            section.contains(words),
+            "Going back to 0.7 does not say {words}"
+        );
+    }
+}
+
+#[test]
 fn the_pages_say_that_a_task_is_not_warned_about_a_logout() {
     let install = page("install.md");
     let guide = page("guide.md");

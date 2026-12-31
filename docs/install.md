@@ -175,6 +175,7 @@ Install 0.7 with `sh install.sh https://github.com/atlas-shipyard/sandyard/relea
 - 0.7 has no `sandyard tools add`, and its `sandyard check` has no `--agent`.
 - `sandyard result` says `"unfinished": false` while Git still has commits to pick, or changes put aside for a merge. `sandyard task` says `true`.
 - `sandyard ls --waiting` counts commits that your branch had before, for example before `git reset`, and does not say that it may.
+- 0.7 `sandyard test` reads the input it was started with. In a shell loop, give that command `</dev/null`, or the loop loses the rest of its list.
 
 ## Going back to 0.6
 
