@@ -3199,11 +3199,8 @@ mod tests {
             let told_count = AtomicUsize::new(0);
             let mut ran = 0usize;
             let mut first_elapsed = Duration::ZERO;
-            let mut rest_start = None;
+            let mut first_waited = Duration::ZERO;
             for i in 0..4 {
-                if i == 1 {
-                    rest_start = Some(Instant::now());
-                }
                 let t0 = Instant::now();
                 let res = super::call_about_in(
                     super::QueueConfig {
@@ -3234,13 +3231,13 @@ mod tests {
                 );
                 if i == 0 {
                     first_elapsed = t0.elapsed();
+                    first_waited = super::waited_from(&waited);
                 }
                 res.unwrap();
             }
-            let rest_elapsed = rest_start.unwrap().elapsed();
             let _ = tx.send((
                 first_elapsed,
-                rest_elapsed,
+                super::waited_from(&waited) - first_waited,
                 ran,
                 told_count.load(Ordering::SeqCst),
             ));
@@ -3254,7 +3251,7 @@ mod tests {
             let _ = child.wait();
         }
         let _ = worker.join();
-        let (first_elapsed, rest_elapsed, ran, told_count) =
+        let (first_elapsed, waited_after_first, ran, told_count) =
             outcome.expect("multi-call offline wait exceeded 6 s watchdog");
         assert!(both_stopped);
         assert_eq!(ran, 4);
@@ -3263,10 +3260,12 @@ mod tests {
             first_elapsed >= Duration::from_millis(450),
             "first call should wait the command cap: {first_elapsed:?}"
         );
-        // Without the whole-command cap, calls 2..=4 each wait 500 ms (>= 1500 ms total).
-        assert!(
-            rest_elapsed < Duration::from_millis(900),
-            "subsequent calls waited again instead of sharing the command cap: {rest_elapsed:?}"
+        // Without the whole-command cap, calls 2..=4 each wait 500 ms and add it to the count. The
+        // time that they take says less: on a busy computer it is long also without a wait.
+        assert_eq!(
+            waited_after_first,
+            Duration::ZERO,
+            "subsequent calls waited again instead of sharing the command cap"
         );
     }
 
