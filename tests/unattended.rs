@@ -594,8 +594,16 @@ fn nobody_takes_the_end(owner: &Owner, script: &str, stop: bool) -> (String, Opt
     output.read_exact(&mut [0; 6]).unwrap();
     let run = the_run(owner);
     if stop {
-        // Until everything between the command and this test is full.
-        std::thread::sleep(Duration::from_secs(1));
+        // Until everything between the command and this test is full. The command counts what it has written.
+        let written = owner.home("yard-1").join("written");
+        let mut last = (0, Instant::now());
+        until("everything is full", PATIENCE, || {
+            let now = fs::metadata(&written).map_or(0, |file| file.len());
+            if now != last.0 {
+                last = (now, Instant::now());
+            }
+            now > 0 && last.1.elapsed() >= Duration::from_secs(1)
+        });
         assert_eq!(end(owner.sandyard().arg("stop")).0, Some(0));
     }
     until("the run has ended", PATIENCE, || {
@@ -1093,8 +1101,12 @@ exit({wanted})"
 #[test]
 fn the_end_of_a_stopped_run_that_nobody_reads_is_told() {
     let Some(owner) = Owner::new() else { return };
-    let script = "print('ready', flush=True)
-while True: print('x' * 1000)";
+    let script = "import os
+written = open(os.environ['HOME'] + '/written', 'wb', buffering=0)
+print('ready', flush=True)
+while True:
+    print('x' * 1000)
+    written.write(b'.')";
     let (run, code, last) = nobody_takes_the_end(&owner, script, true);
     assert_eq!(code, Some(REFUSAL_EXIT_CODE));
     let log = format!("To see the log: sandyard log --run {run}\n");
