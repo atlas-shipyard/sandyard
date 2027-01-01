@@ -4846,6 +4846,13 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(chosen.layout.yard_id, layout.yard_id);
             assert!(!chosen.layout.is_first_start);
+            // Only closing it leaves the yard locked while a program that another test starts
+            // has a copy, and the next round then finds no shared lock.
+            release(
+                chosen
+                    ._lock
+                    .expect("the preview of an existing yard holds its lock"),
+            );
         }
     }
 
