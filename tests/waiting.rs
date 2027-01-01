@@ -917,7 +917,7 @@ fn step(at: &str) -> bool {
         ("next", "three") => NEXT.fetch_add(1, Ordering::Relaxed) < 3,
         ("locked", "pause") => {
             fs::write(base.join("held"), "").unwrap();
-            until("release the offline look", Duration::from_secs(10), || {
+            until("release the offline look", Duration::from_secs(20), || {
                 base.join("release").exists()
             });
             true
@@ -1057,7 +1057,9 @@ fn a_start_waits_for_the_look_and_succeeds() {
     let before = std::time::Instant::now();
     let timed = data(&owner);
     assert!(held.exists());
-    assert!(before.elapsed() < Duration::from_secs(7));
+    // The service of the look has 4 seconds. The step that holds it would end only after 20.
+    let took = before.elapsed();
+    assert!(took < Duration::from_secs(12), "{took:?}");
     assert_eq!(timed["not_checked"][0]["yard"], "again", "{timed}");
     assert!(timed["not_checked"][0].get("commits").is_none());
     assert!(
