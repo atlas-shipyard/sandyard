@@ -27,8 +27,10 @@ pub const MAX_BLOCKED_FILE_BYTES: usize = 16 * 1024;
 const NOTHING: &str = "Nothing has been blocked in this run so far.\n";
 const ABOVE: &str = "\
 These connections were blocked. Only the owner of this computer can allow one, outside of this \
-yard. Run the command from this project's folder (or add `--project FOLDER`); if the project has \
-several yards, add `--yard=NAME` to select this yard.\n\n";
+yard. Run the command from this project's folder (or add `--project FOLDER`)";
+/// Only when the commands below do not name the yard already.
+const WHICH_YARD: &str =
+    "; if the project has several yards, add `--yard=NAME` to select this yard";
 const MORE: &str = "There may be more. The owner sees all of them with: sandyard log\n";
 /// The agent of a `--live` yard reads this first, also before anything was blocked.
 const LIVE: &str = "\
@@ -268,12 +270,13 @@ pub fn write_agent_blocked_file_at(
         Moment::AtOnce => LIVE.to_owned(),
         Moment::NextStart => String::new(),
     };
-    text += match (hints, moment) {
+    match (hints, moment) {
         // Opening the last blocked name also leaves a live yard with an empty list.
-        ([], Moment::AtOnce) => "There are no blocked names to show now.\n",
-        ([], Moment::NextStart) => NOTHING,
-        _ => ABOVE,
-    };
+        ([], Moment::AtOnce) => text += "There are no blocked names to show now.\n",
+        ([], Moment::NextStart) => text += NOTHING,
+        _ if crate::printed::names_yard() => text += &format!("{ABOVE}.\n\n"),
+        _ => text += &format!("{ABOVE}{WHICH_YARD}.\n\n"),
+    }
     let mut more = hints.len() >= MAX_HINTS;
     for hint in hints {
         // With the yard, as the owner is told, but without the folder of the project.
@@ -333,6 +336,8 @@ mod tests {
             });
             let blocked = fs::read_to_string(&path).unwrap();
             assert!(blocked.ends_with(&format!("start: {line}")), "{blocked}");
+            // Following the advice must not give `--yard` twice.
+            assert_eq!(blocked.contains("--yard=NAME"), yard.is_none(), "{blocked}");
             assert!(!blocked.contains("/private/project"), "{blocked}");
             assert!(owner.contains("--project /private/project"), "{owner}");
             assert_eq!(owner.contains("--yard=-demo"), yard.is_some(), "{owner}");

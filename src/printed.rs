@@ -67,6 +67,11 @@ pub(crate) fn set_agent(agent: Option<PresetKind>) {
     PLACE.with_borrow_mut(|place| place.agent = agent);
 }
 
+/// Whether the commands of this place name the yard.
+pub(crate) fn names_yard() -> bool {
+    PLACE.with_borrow(|place| place.yard.is_some())
+}
+
 /// The preset chosen after reading the project's settings, without any project or yard name.
 pub(crate) fn agent() -> Option<PresetKind> {
     PLACE.with_borrow(|place| place.agent)
