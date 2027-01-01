@@ -813,7 +813,20 @@ fn configuration_refusals_match_and_binding_waits() {
         "{err}"
     );
     drop(held);
-    assert_eq!(success(&mut owner.run(&args)).0, "ENTERED\n");
+    // Another program can take the number as soon as it is let go. Then the start is tried with
+    // another one.
+    let mut spec = fixed.clone();
+    for tries_left in (0..3).rev() {
+        let (status, out, err) = end(&mut owner.run(&["-p", &spec, "--", "echo", "ENTERED"]));
+        let busy = err.contains("Could not listen on") && err.contains("os error 98");
+        if busy && tries_left > 0 {
+            let next = helpers::servers::bind_non_ephemeral_loopback_excluding(&[port]);
+            spec = format!("{}:3000", next.local_addr().unwrap().port());
+            continue;
+        }
+        assert_eq!((status, &*out), (Some(0), "ENTERED\n"), "{err}");
+        break;
+    }
     success(owner.sandyard().args(["deny", "api.anthropic.com"]));
     same(&["claude"], "invalid-rules");
     key(&owner, "api.anthropic.com", None);
