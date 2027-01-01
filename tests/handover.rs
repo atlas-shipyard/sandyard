@@ -1032,16 +1032,8 @@ print('ended', flush=True)
 /// command listen on one of its own.
 #[test]
 fn an_offline_command_sees_no_socket() {
-    // The sockets of the programs that run outside, as the kernel lists them.
-    let kernel = fs::read_to_string("/proc/net/unix").unwrap();
-    let paths = kernel
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(7));
-    let known: Vec<_> = paths.filter(|path| path.starts_with('/')).collect();
-    assert!(!known.is_empty(), "{kernel}");
-    let known = serde_json::to_string(&known).unwrap();
-    let script = format!("KNOWN = {known}\n{}", include_str!("helpers/sockets.py"));
-    let Some(out) = in_offline_service("offline-sockets", &script) else {
+    let Some(out) = in_offline_service("offline-sockets", include_str!("helpers/sockets.py"))
+    else {
         return;
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1078,6 +1070,28 @@ fn in_offline_service(role: &str, script: &str) -> Option<std::process::Output> 
         install_wall(&root);
     }
     let outer_limit = if role == "offline-sockets" { 210 } else { 60 };
+    let mut script = script.to_owned();
+    if role == "offline-sockets" {
+        // Read here, right before the service starts, so that the list is as new as it can be.
+        // The sockets of the programs that run outside, as the kernel lists them. The path is the rest of
+        // its line and can hold spaces. A link on the way can lead elsewhere in the yard, so where the
+        // path really leads counts too.
+        let kernel = fs::read_to_string("/proc/net/unix").unwrap();
+        let mut known = std::collections::BTreeSet::new();
+        for line in kernel.lines() {
+            let Some((_, path)) = line.split_once(" /") else {
+                continue;
+            };
+            let path = format!("/{path}");
+            if let Ok(real) = fs::canonicalize(&path) {
+                known.insert(real.to_string_lossy().into_owned());
+            }
+            known.insert(path);
+        }
+        assert!(!known.is_empty(), "{kernel}");
+        let known = serde_json::to_string(&known).unwrap();
+        script = format!("KNOWN = {known}\n{script}");
+    }
     let out = Command::new("/usr/bin/systemd-run")
         .env_clear()
         .env("LC_ALL", "C")

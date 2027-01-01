@@ -5,7 +5,9 @@ It makes one itself, so a look that finds nothing is no result. It also tries to
 at which step that ends.
 
 The test puts KNOWN in front: the paths that the kernel outside lists for the sockets of running
-programs. Each of those is looked at by its name, wherever it lies.
+programs. Each of those is looked at by its name, wherever it lies. The look cannot see a socket deep in
+/usr whose path the list does not give, such as one of another network namespace, one bound by a relative
+path or made after the list was read, or one that the list names only by the other side of a bind mount.
 """
 
 import os

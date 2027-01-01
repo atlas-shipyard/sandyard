@@ -750,12 +750,21 @@ fn a_command_sees_no_socket() {
     let mut plan = lab.plan("");
     // A busy computer can be slow to read the folders from its disk for the first time.
     plan.seconds = 180;
-    // The sockets of the programs that run outside, as the kernel lists them.
+    // The sockets of the programs that run outside, as the kernel lists them. The path is the rest of
+    // its line and can hold spaces. A link on the way can lead elsewhere in the yard, so where the
+    // path really leads counts too.
     let kernel = fs::read_to_string("/proc/net/unix").unwrap();
-    let paths = kernel
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(7));
-    let known: Vec<_> = paths.filter(|path| path.starts_with('/')).collect();
+    let mut known = std::collections::BTreeSet::new();
+    for line in kernel.lines() {
+        let Some((_, path)) = line.split_once(" /") else {
+            continue;
+        };
+        let path = format!("/{path}");
+        if let Ok(real) = fs::canonicalize(&path) {
+            known.insert(real.to_string_lossy().into_owned());
+        }
+        known.insert(path);
+    }
     assert!(!known.is_empty(), "{kernel}");
     let known = serde_json::to_string(&known).unwrap();
     let script = format!("KNOWN = {known}\n{}", include_str!("helpers/sockets.py"));
