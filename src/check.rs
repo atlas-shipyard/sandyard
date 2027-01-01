@@ -876,7 +876,7 @@ pub(crate) struct AgentReport {
     pub kind: PresetKind,
     /// Whether the program was compared with the project of the current folder.
     pub in_a_project: bool,
-    /// Why the project of the current folder was not used, when it could not be read.
+    /// Why the project of the current folder was not used, when it or the folder could not be read.
     pub unread_project: Option<String>,
     pub found: SandyardResult<AgentProgram>,
 }
@@ -913,12 +913,12 @@ fn look_for_project(here: &Path) -> ProjectLook {
 /// Asks what a start in the current folder asks, with the rules of a new yard. A yard whose own rules
 /// file has `tool_dirs` can find another program. Nothing is started.
 pub(crate) fn find_agent(paths: &SandyardPaths, kind: PresetKind) -> AgentReport {
-    let here = std::env::current_dir().ok();
-    let look = here.as_deref().map(look_for_project);
+    let look = crate::cli::resolve_project_dir(None).map(|here| look_for_project(&here));
     let (project, unread_project) = match look {
-        Some(ProjectLook::Found(project)) => (Some(project), None),
-        Some(ProjectLook::Unreadable(why)) => (None, Some(why)),
-        Some(ProjectLook::None) | None => (None, None),
+        Ok(ProjectLook::Found(project)) => (Some(project), None),
+        Ok(ProjectLook::Unreadable(why)) => (None, Some(why)),
+        Ok(ProjectLook::None) => (None, None),
+        Err(refusal) => (None, Some(refusal.message)),
     };
     let find = || {
         let rules = crate::rules::load_rules_of_the_files(paths, None)?;
@@ -1285,6 +1285,55 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Somebody has removed the current folder. Whether it was in a project is not known, so the answer
+    /// does not say that it is in none. The folder belongs to a whole process, so a second one asks.
+    #[test]
+    fn a_current_folder_that_is_gone_is_not_called_none() {
+        const GONE: &str = "SANDYARD_TEST_GONE_FOLDER";
+        if let Some(base) = std::env::var_os(GONE) {
+            fs::remove_dir(std::env::current_dir().unwrap()).unwrap();
+            let base = Path::new(&base);
+            let paths = SandyardPaths {
+                config_file: base.join("config_file"),
+                yards_dir: base.join("yards_dir"),
+                reviews_dir: base.join("reviews_dir"),
+                logs_dir: base.join("logs_dir"),
+                runtime_dir: base.join("runtime_dir"),
+            };
+            let report = AgentReport {
+                found: Ok(AgentProgram {
+                    path: "/usr/local/bin/claude".into(),
+                    other: None,
+                }),
+                ..find_agent(&paths, PresetKind::Claude)
+            };
+            let said = report.lines();
+            assert!(
+                said.contains(
+                    "because Could not determine current working directory: No such file"
+                ),
+                "{said}"
+            );
+            assert!(!said.contains("current folder is in none"), "{said}");
+            return;
+        }
+        let base = tempfile::tempdir().unwrap();
+        let here = base.path().join("here");
+        fs::create_dir(&here).unwrap();
+        let asked = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "check::tests::a_current_folder_that_is_gone_is_not_called_none",
+            ])
+            .env(GONE, base.path())
+            .current_dir(&here)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&asked.stdout);
+        assert!(asked.status.success() && out.contains("1 passed"), "{out}");
+        assert!(!here.exists());
     }
 
     fn start(report: CheckReport, marker: &Path) -> SandyardResult<()> {
