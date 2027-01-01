@@ -781,19 +781,28 @@ fn allow_opens_a_name_within_two_seconds_in_its_live_yard_alone() {
     // F13: what the agent reads in /run/sandyard/blocked.
     let at_once = "To allow it at once, while this --live yard runs: sandyard allow";
     let next = "To allow it from the next start: sandyard allow";
-    for yard in ["yard-1", "yard-2"] {
+    // The first yard was alone at its start, so its commands name no yard, and the list says how
+    // to add it. The later ones name their yard, and the list asks for no second `--yard`.
+    let which = "if the project has several yards, add `--yard=NAME` to select this yard";
+    for (yard, option) in [("yard-1", ""), ("yard-2", " --yard yard-2")] {
         let blocked = read(&owner, yard, "blocked");
         assert!(blocked.starts_with("This yard runs with --live: only Sandyard's filter"));
         assert!(
-            blocked.contains(&format!("{at_once} chatgpt.com\n")),
+            blocked.contains(&format!("{at_once} chatgpt.com{option}\n")),
+            "{yard}: {blocked}"
+        );
+        assert_eq!(
+            blocked.contains(which),
+            option.is_empty(),
             "{yard}: {blocked}"
         );
     }
     let blocked = read(&owner, "yard-3", "blocked");
     assert!(
-        blocked.contains(&format!("{next} chatgpt.com\n")),
+        blocked.contains(&format!("{next} chatgpt.com --yard yard-3\n")),
         "{blocked}"
     );
+    assert!(!blocked.contains(which), "{blocked}");
     assert!(!blocked.contains("--live"), "{blocked}");
 
     // F49: within two seconds, in yard-1 alone.
