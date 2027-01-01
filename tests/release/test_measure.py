@@ -710,6 +710,121 @@ class InPlace(unittest.TestCase):
             run.installer_for_archive.assert_called_once_with(archive)
             run.run.assert_called_once_with(["sh", str(trial_inst), str(archive)])
 
+    def test_fix_archives_keeps_sha256_for_real_install_sh(self) -> None:
+        arch = os.uname().machine
+        machine = measure.ELF_MACHINES.get(arch)
+        if machine is None:
+            self.skipTest(f"unsupported architecture for install.sh: {arch}")
+        real_installer = SCRIPT.parents[2] / "packaging" / "install.sh"
+        nono_bytes, pixi_bytes = b"fake-nono\n", b"fake-pixi\n"
+        nono_sum = hashlib.sha256(nono_bytes).hexdigest()
+        pixi_sum = hashlib.sha256(pixi_bytes).hexdigest()
+
+        def fake_elf(tag: bytes) -> bytes:
+            return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + machine.to_bytes(2, "little") + b"\x00" * 44 + tag
+
+        def make_archive(path: Path, sandyard: bytes, wall: bytes) -> str:
+            members = (
+                ("LICENSE", b"MIT\n"),
+                ("README.md", b"Sandyard\n"),
+                ("THIRD-PARTY-LICENSES.txt", b"none\n"),
+                ("nono-needed", f"0.83.0 {nono_sum}\n".encode()),
+                ("pixi-needed", f"0.87.0 {pixi_sum}\n".encode()),
+                ("sandyard", sandyard),
+                ("sandyard-wall", wall),
+            )
+            with tarfile.open(path, "w:gz") as tar:
+                for member, data in members:
+                    info = tarfile.TarInfo(member)
+                    info.size = len(data)
+                    info.mtime = 1_700_000_000
+                    info.mode = 0o755 if member in ("sandyard", "sandyard-wall") else 0o644
+                    tar.addfile(info, io.BytesIO(data))
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder)
+            home = top / "home"
+            seed = home / ".local/lib/sandyard/v.00000001"
+            seed.mkdir(parents=True)
+            (seed / ".sandyard").write_text("")
+            (seed / "nono").write_bytes(nono_bytes)
+            (seed / "pixi").write_bytes(pixi_bytes)
+            (home / ".local/lib/sandyard/current").symlink_to("v.00000001")
+
+            installer = real_installer
+            if arch == "aarch64":
+                installer = top / "install.sh"
+                installer.write_bytes(
+                    real_installer.read_bytes().replace(b"\narm64_supported=0\n", b"\narm64_supported=1\n", 1)
+                )
+
+            given = top / "given"
+            given.mkdir()
+            old_sandyard, old_wall = fake_elf(b"old-s"), fake_elf(b"old-w")
+            new_sandyard, new_wall = fake_elf(b"new-s"), fake_elf(b"new-w")
+            old_arc, new_arc = given / "old.tar.gz", given / "new.tar.gz"
+            old_sum = make_archive(old_arc, old_sandyard, old_wall)
+            new_sum = make_archive(new_arc, new_sandyard, new_wall)
+            old_arc.with_name("old.tar.gz.sha256").write_text(f"{old_sum}  old.tar.gz\n")
+            new_arc.with_name("new.tar.gz.sha256").write_text(f"{new_sum}  new.tar.gz\n")
+
+            args = measure.argparse.Namespace(archive=new_arc, release=None, old_archive=old_arc)
+            private = top / "private"
+            private.mkdir()
+            measure.fix_archives(args, private)
+
+            # Removing the originals afterwards must not affect installation of the private copies.
+            for path in (old_arc, new_arc, old_arc.with_name("old.tar.gz.sha256"), new_arc.with_name("new.tar.gz.sha256")):
+                path.unlink()
+
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(top / "data"),
+            }
+            run = mock.Mock()
+            run.installer_for_archive.return_value = installer
+            run.run.side_effect = lambda cmd, **kw: subprocess.run(
+                cmd, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+            bench = object.__new__(measure.Bench)
+            bench.run, bench.os_id, bench.installed = run, "arch", None
+            bench.versions = {"old": ("b" * 40, args.old_archive), "new": ("a" * 40, args.archive)}
+            bench.programs = {"sandyard": top / "bin/sandyard", "sandyard-wall": top / "bin/sandyard-wall"}
+            with mock.patch.object(Path, "home", return_value=home), mock.patch.object(measure, "ROOT", top):
+                bench.install("old")
+                self.assertEqual(bench.installed, "old")
+                self.assertEqual(bench.programs["sandyard"].read_bytes(), old_sandyard)
+                self.assertEqual(bench.programs["sandyard-wall"].read_bytes(), old_wall)
+                bench.install("new")
+                self.assertEqual(bench.installed, "new")
+                self.assertEqual(bench.programs["sandyard"].read_bytes(), new_sandyard)
+                self.assertEqual(bench.programs["sandyard-wall"].read_bytes(), new_wall)
+
+                # Missing or wrong .sha256 must still be refused by the real install.sh.
+                for label, sum_text, expected_error in (
+                    ("missing", None, "Cannot read "),
+                    ("wrong", "0" * 64 + "  bad.tar.gz\n", "does not have the checksum in"),
+                ):
+                    case = top / label
+                    case.mkdir()
+                    bad_arc = case / "bad.tar.gz"
+                    make_archive(bad_arc, new_sandyard, new_wall)
+                    if sum_text is not None:
+                        bad_arc.with_name("bad.tar.gz.sha256").write_text(sum_text)
+                    bad_args = measure.argparse.Namespace(archive=bad_arc, release=None, old_archive=None)
+                    bad_private = case / "private"
+                    bad_private.mkdir()
+                    measure.fix_archives(bad_args, bad_private)
+                    bench.installed = None
+                    bench.versions = {"new": ("a" * 40, bad_args.archive)}
+                    with self.assertRaises(subprocess.CalledProcessError) as err:
+                        bench.install("new")
+                    self.assertEqual(err.exception.returncode, 1, err.exception.output)
+                    self.assertIn(expected_error, err.exception.output)
+                    self.assertIn(".sha256", err.exception.output)
+
 
 class OfflineSlice(unittest.TestCase):
     """The offline service has a slice of its own in a measurement, whatever name a version gives it."""
@@ -984,12 +1099,13 @@ class CommandLine(Files):
         run, given = mock.Mock(), []
         run.detect_system.return_value = ("Ubuntu", "ubuntu", "24.04", "6.8", "x86_64")
         run._install_signal_handlers.side_effect = lambda: self.archive.write_bytes(bad)
+        (self.top / "good.tar.gz.sha256").write_text("checksum")
         (self.top / "good.tar.gz.build-info").write_text("beside")
         (self.top / "install.sh").write_text("the installer")
 
         def bench(_run, _os_id, versions, _plant):
             archive = versions["new"][1]
-            given.append((archive.name, archive.read_bytes(), *(archive.with_name(name).read_text() for name in ("good.tar.gz.build-info", "install.sh"))))
+            given.append((archive.name, archive.read_bytes(), *(archive.with_name(name).read_text() for name in ("good.tar.gz.sha256", "good.tar.gz.build-info", "install.sh"))))
             raise SystemExit("far enough")
         with (mock.patch.object(measure, "load_run", return_value=run), mock.patch.object(measure, "Bench", side_effect=bench),
               mock.patch.object(measure, "clean_tree", return_value="c" * 40),
@@ -997,7 +1113,7 @@ class CommandLine(Files):
               contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "far enough")):
             measure.main(["measure", "--commit", self.commit, "--archive", str(self.archive), "--release", str(release), "--this-computer-may-be-changed"])
         self.assertEqual(self.archive.read_bytes(), bad)
-        self.assertEqual(given, [("good.tar.gz", good, "beside", "the installer")])
+        self.assertEqual(given, [("good.tar.gz", good, "checksum", "beside", "the installer")])
 
     def test_only_a_regular_file_is_read_as_an_archive(self) -> None:
         pipe = self.top / "pipe"

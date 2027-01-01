@@ -593,8 +593,8 @@ def fix_archives(args: argparse.Namespace, folder: Path) -> None:
         place = folder / name
         place.mkdir()
         seen[name] = copy(given, place / given.name)
-        # The installer for Arm64 lies beside its archive, and run.py checks both.
-        for beside in (f"{given.name}.build-info", "install.sh"):
+        # install.sh needs the checksum beside the archive; on Arm64 run.py also checks build-info and install.sh.
+        for beside in (f"{given.name}.sha256", f"{given.name}.build-info", "install.sh"):
             if given.with_name(beside).is_file():
                 copy(given.with_name(beside), place / beside)
         setattr(args, name, place / given.name)
