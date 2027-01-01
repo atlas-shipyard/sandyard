@@ -342,13 +342,8 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         fs::create_dir(&empty).unwrap();
         let debian12 = owner.program("os", "ID=debian\nVERSION_ID=12\n");
         let debian12_front = exchanged(&debian12, "/etc/os-release");
+        let unsupported = format!("Unsupported system debian 12 ({}).", std::env::consts::ARCH);
         for (file, target, missing, reason) in [
-            (
-                &debian12,
-                "/etc/os-release",
-                "system",
-                "Unsupported system debian 12 (x86_64).",
-            ),
             (
                 &owner.program("git", "#!/bin/sh\necho git version 2.42.9\n"),
                 "/usr/bin/git",
@@ -365,22 +360,21 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         ] {
             refuses_behind(&exchanged(file, target), missing, reason);
         }
-        // PC parity check: on an unsupported x86-64 OS (Debian 12), `check`, `check --json`,
-        // `run --dry-run`, and `run claude` keep the exact answers of the base.
-        {
-            let mut chk = owner.sandyard();
-            chk.arg("check");
+        let mut chk = owner.sandyard();
+        chk.arg("check");
+        let mut chkj = owner.sandyard();
+        chkj.args(["check", "--json"]);
+        let dry = owner.run(&["--dry-run", "--", "/bin/true"]);
+        if cfg!(target_arch = "x86_64") {
+            // PC parity check: on an unsupported x86-64 OS (Debian 12), `check`, `check --json`,
+            // `run --dry-run`, and `run claude` keep the exact answers of the base.
+            refuses_behind(&debian12_front, "system", &unsupported);
             let (code, out, err) = end(&mut behind(&debian12_front, &chk));
             assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
             assert!(out.starts_with("system: failed\n"), "{out}");
-            assert!(
-                out.contains("Unsupported system debian 12 (x86_64)."),
-                "{out}"
-            );
+            assert!(out.contains(&unsupported), "{out}");
             assert!(out.contains("disk-reserve: "), "{out}");
 
-            let mut chkj = owner.sandyard();
-            chkj.args(["check", "--json"]);
             let (code, out, err) = end(&mut behind(&debian12_front, &chkj));
             assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
             let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -391,10 +385,29 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
                 "{out}"
             );
 
-            let dry = owner.run(&["--dry-run", "--", "/bin/true"]);
             let (code, out, err) = end(&mut behind(&debian12_front, &dry));
             assert_eq!(code, Some(0), "{out}{err}");
             assert!(out.starts_with("Preview of "), "{out}");
+        } else {
+            // Every other processor is refused before the first check, and nothing runs.
+            let before = owner.runs();
+            let start = format!("unsupported-system\n{unsupported}");
+            for command in [&chk, &dry, &script] {
+                let mut command = behind(&debian12_front, command);
+                let said = refuses(&mut command, "unsupported-system");
+                assert!(said.starts_with(&start), "{said}");
+            }
+            let (code, out, err) = end(&mut behind(&debian12_front, &chkj));
+            assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{out}{err}");
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["error"]["code"], "unsupported-system", "{out}");
+            let message = parsed["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with(&unsupported), "{out}");
+            assert!(parsed["data"].is_null(), "{out}");
+            assert!(!mark.exists(), "the command ran on an unsupported system");
+            assert_eq!(owner.runs(), before);
+            owner.nothing_is_left();
+            assert_eq!(owner.yards(), ["yard-1"]);
         }
         // Only the shared limit. The kernel has its file as long as another yard runs. Both checks
         // start a service below this limit, so both say it.

@@ -5211,7 +5211,7 @@ fn a_full_disk_leaves_the_old_version() {
         "remount,size=32m",
         disk.to_str().unwrap(),
     ]));
-    ok(home.install(home.base().join("zeros").join(ARCHIVE)));
+    ok(home.install(home.base().join("zeros").join(RELEASE_ARCHIVE)));
 }
 
 #[test]
