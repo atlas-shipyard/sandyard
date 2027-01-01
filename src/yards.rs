@@ -1582,7 +1582,7 @@ fn preview_with_rest(
     preset: Option<PresetKind>,
     explicit: Option<&YardId>,
     fresh: bool,
-    rest: impl FnOnce(Duration),
+    mut rest: impl FnMut(Duration),
 ) -> SandyardResult<YardPreview> {
     if fresh && explicit.is_some() {
         return Err(refuse("`--rm` always takes a new yard."));
@@ -1594,10 +1594,12 @@ fn preview_with_rest(
         let root = preview_catalog(&paths.yards_dir)?;
         let entries = root.as_ref().map(names).transpose()?.unwrap_or_default();
         let recovery_pending = entries.iter().any(|name| name.starts_with(".tmp-"));
-        let preview = |layout, lock| YardPreview {
-            layout,
-            recovery_pending,
-            _lock: lock,
+        let preview = |layout, lock| {
+            Some(YardPreview {
+                layout,
+                recovery_pending,
+                _lock: lock,
+            })
         };
         let selection = Selection {
             project,
@@ -1610,8 +1612,12 @@ fn preview_with_rest(
             root.as_ref(),
             || Ok(entries),
             |candidate| {
-                let lock = candidate
-                    .take_lock(UNCHANGED)
+                let lock = candidate.take_lock(UNCHANGED);
+                // As a start, wait for a look at the yard that ends soon.
+                if waits_for_it(begin, &candidate.dir, &lock, explicit.is_some()) {
+                    return Ok(None);
+                }
+                let lock = lock
                     .inspect_err(|e| {
                         if e.kind == RefusalKind::YardBusy && !is_held(e) {
                             saw_busy.set(true);
@@ -1623,20 +1629,29 @@ fn preview_with_rest(
             |layout| Ok(preview(layout, None)),
         )
     };
-    // As at a start, try another existing yard first. Only rest once, outside
-    // the catalog lock, then read the catalog anew in case a comparison ended.
-    let first = inspect();
-    let retry = match &first {
-        Ok(chosen) => chosen.layout.is_first_start,
-        Err(e) => explicit.is_some() && e.kind == RefusalKind::YardBusy,
-    };
-    if retry && saw_busy.get() && begin.elapsed() + REST <= WAIT_FOR_A_LOOK {
-        rest(REST);
-        inspect()
-    } else {
-        first
+    // As at a start, try another existing yard first. Rest outside the catalog lock, then read
+    // the catalog anew: as long as a start waits for a look, and once in case a comparison ended.
+    let mut retry_left = true;
+    loop {
+        let chosen = match inspect() {
+            Ok(None) => {
+                rest(REST);
+                continue;
+            }
+            Ok(Some(chosen)) => Ok(chosen),
+            Err(e) => Err(e),
+        };
+        let retry = match &chosen {
+            Ok(chosen) => chosen.layout.is_first_start,
+            Err(e) => explicit.is_some() && e.kind == RefusalKind::YardBusy,
+        };
+        if retry && saw_busy.get() && retry_left && begin.elapsed() + REST <= WAIT_FOR_A_LOOK {
+            retry_left = false;
+            rest(REST);
+            continue;
+        }
+        return chosen.map_err(at(&paths.yards_dir));
     }
-    .map_err(at(&paths.yards_dir))
 }
 
 fn preview_catalog(path: &Path) -> SandyardResult<Option<File>> {
@@ -4853,6 +4868,67 @@ pub(crate) mod tests {
                     ._lock
                     .expect("the preview of an existing yard holds its lock"),
             );
+        }
+    }
+
+    /// A look of Git after a run can take longer than one rest. A start waits for it, and so must
+    /// the preview of the same start.
+    #[test]
+    fn a_preview_waits_for_a_look_of_git_as_long_as_a_start() {
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        const HOLDER: &str = "TEST_PREVIEW_GIT_LOOK";
+        if std::env::var_os(HOLDER).is_some() {
+            let mut gate = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+            gate.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let lock = try_lock_yard(&std::env::current_dir().unwrap()).unwrap();
+            gate.write_all(b"+").unwrap();
+            gate.read_exact(&mut [0]).unwrap();
+            release(lock);
+            return;
+        }
+
+        let _guard = FORK_GUARD.write().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, layout, lock) = held_yard(temp.path());
+        let project = record_project(temp.path());
+        release(lock);
+        let dir = File::open(&layout.yard_dir).unwrap();
+        for yard in [None, Some(&layout.yard_id)] {
+            let (mut gate, other) = UnixStream::pair().unwrap();
+            gate.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // The role word in its command line makes it a look of Git for the start.
+            let test = "yards::tests::a_preview_waits_for_a_look_of_git_as_long_as_a_start";
+            let mut holder = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, crate::offline::ROLE])
+                .env(HOLDER, "1")
+                .current_dir(&layout.yard_dir)
+                .stdin(Stdio::from(OwnedFd::from(other)))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            gate.read_exact(&mut [0]).unwrap();
+            soon("the holder is seen as Git", || is_read_by_git(&dir));
+            let mut rests = 0;
+            let chosen = preview_with_rest(&paths, &project, None, yard, false, |duration| {
+                assert_eq!(duration, REST);
+                rests += 1;
+                if rests == 3 {
+                    gate.write_all(b"-").unwrap();
+                }
+                std::thread::sleep(duration);
+            });
+            if rests < 3 {
+                gate.write_all(b"-").unwrap();
+            }
+            assert!(holder.wait().unwrap().success());
+            let chosen = chosen.unwrap_or_else(|e| panic!("{yard:?}: {e:?}"));
+            assert_eq!(chosen.layout.yard_id, layout.yard_id, "{yard:?}");
+            assert!(!chosen.layout.is_first_start, "{yard:?}");
+            assert!(rests >= 3, "{yard:?}: {rests} rests");
         }
     }
 
