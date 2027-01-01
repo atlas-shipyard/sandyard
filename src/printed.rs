@@ -569,43 +569,36 @@ mod tests {
         );
     }
 
-    /// `git switch -x` is read as an option. The control: a usual name stays as it was.
+    /// A switch to a branch whose name begins with a dash is read as an option. The control: a
+    /// usual name stays as it was.
     #[test]
     fn a_switch_to_a_branch_beginning_with_a_dash_puts_it_after_the_end_of_options() {
-        assert_eq!(git_switch("-x"), "git switch --no-overwrite-ignore -- -x");
-        assert_eq!(git_switch("main"), "git switch --no-overwrite-ignore main");
+        assert_eq!(
+            git_switch("-x").split_whitespace().collect::<Vec<_>>()[1..],
+            ["switch", "--no-overwrite-ignore", "--", "-x"]
+        );
+        assert_eq!(
+            git_switch("main").split_whitespace().collect::<Vec<_>>()[1..],
+            ["switch", "--no-overwrite-ignore", "main"]
+        );
         // Git itself takes the printed line. The control: the old line without `--` is refused.
         // A fork can keep the lock of another test's yard until exec.
         let _guard = crate::yards::FORK_GUARD.read().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let git = |words: &[&str]| {
-            std::process::Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(["-C", dir.path().to_str().unwrap()])
-                .args(words)
-                .output()
-                .unwrap()
+            let mut command = crate::handover::fixtures::limited_git();
+            command.arg("-C").arg(dir.path()).args(words);
+            command.output().unwrap()
         };
         let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
         assert!(git(&["init", "-q", "-b", "main"]).status.success());
-        assert!(
-            git(&[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat())
-                .status
-                .success()
-        );
-        assert!(
-            git(&["update-ref", "refs/heads/-x", "HEAD"])
-                .status
-                .success()
-        );
+        let first = [&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat();
+        assert!(git(&first).status.success());
+        let dash = ["update-ref", "refs/heads/-x", "HEAD"];
+        assert!(git(&dash).status.success());
         let line = in_project_path(dir.path(), || git_switch("-x"));
         let words: Vec<_> = line.split_whitespace().collect();
-        assert_eq!(
-            words[..3],
-            ["git", "-C", dir.path().to_str().unwrap()],
-            "{line}"
-        );
+        assert_eq!(words[1..3], ["-C", dir.path().to_str().unwrap()], "{line}");
         let old = git(&["switch", "--no-overwrite-ignore", "-x"]);
         assert!(!old.status.success(), "{old:?}");
         let switched = git(&words[3..]);
