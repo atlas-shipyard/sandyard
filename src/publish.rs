@@ -2787,8 +2787,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(logged, 1);
-        let refused = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+        assert_port_closed_soon(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // Owner hard-links the same programs into each fixture. A concurrent link or unlink
@@ -1464,11 +1464,16 @@ fn live_preset_and_raw_command_match_their_starts() {
                 .contains("rules/branches/main")
         );
         fs::remove_file(&requests).unwrap();
+        // A program that a part of the yard has just started holds its listeners until it runs.
+        let closed_by = Instant::now() + Duration::from_secs(2);
         for port in [fixed, auto] {
-            assert_eq!(
-                TcpStream::connect(("127.0.0.1", port)).unwrap_err().kind(),
-                std::io::ErrorKind::ConnectionRefused
-            );
+            loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                    other => assert!(Instant::now() < closed_by, "{port} is open: {other:?}"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let warning = if live {
             "only Sandyard's filter checks the names"
