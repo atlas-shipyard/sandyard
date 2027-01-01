@@ -923,14 +923,25 @@ fn a_stop_overtakes_a_long_text_that_nobody_reads() {
     let lines: Vec<_> = mine.iter().filter(shared).collect();
     assert_eq!(lines.len(), 1, "{mine:?} {heard:?}");
     let line = &lines[0].0;
-    let all = fs::read_dir("/proc").unwrap().flatten();
-    let numbers = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
     let holds = |pid: &i32| pipes(*pid).iter().any(|(pipe, _)| pipe == line);
-    let mut holders: Vec<i32> = numbers.filter(holds).collect();
-    holders.sort_unstable();
     let mut expected = vec![caller.pid(), supervisor];
     expected.sort_unstable();
-    assert_eq!(holders, expected);
+    // A program that one of the two has just started holds the pipe too, until it runs.
+    let only_two_by = Instant::now() + Duration::from_secs(5);
+    loop {
+        let all = fs::read_dir("/proc").unwrap().flatten();
+        let numbers = all.filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+        let mut holders: Vec<i32> = numbers.filter(holds).collect();
+        holders.sort_unstable();
+        if holders == expected {
+            break;
+        }
+        assert!(
+            Instant::now() < only_two_by,
+            "the pipe is held by {holders:?} and not by {expected:?}"
+        );
+        sleep(Duration::from_millis(10));
+    }
     assert!(
         !heard.contains(&(line.clone(), true)),
         "the supervisor can write too"
