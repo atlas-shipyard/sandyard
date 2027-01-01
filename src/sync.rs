@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::copy::{COMMITTED_SECRETS_TITLE, new_secrets, remove_leftovers};
-use crate::escape::{escape_untrusted, shell_word};
+use crate::escape::escape_untrusted;
 use crate::folders::{
     at, ensure_private_dir, error, open_checked_dir, open_checked_file, remove_dir_no_follow,
 };
@@ -1057,7 +1057,7 @@ fn verify_identity_and_pin_tip(
     let recorded = escape_untrusted(meta.branch.as_bytes(), MAX_SHOWN);
     let switch_hint = format!(
         "Switch back with `{}`, then run `{}` again.",
-        git_here(&format!("switch {}", shell_word(&meta.branch))),
+        crate::printed::git_switch(&meta.branch),
         here("sandyard sync")
     );
     if let Some(asked) = request.requested_branch

@@ -1442,7 +1442,7 @@ impl Landing {
         let again = here("sandyard land");
         format!(
             "{first}Go back with `{}`, and run `{again}` again.",
-            git_here(&format!("switch {}", shell_word(branch)))
+            crate::printed::git_switch(branch)
         )
     }
 
@@ -2345,7 +2345,7 @@ impl Landing {
             ),
             &format!(
                 "Nothing is lost. To land them on your branch too:\n  `{}`\n  `{land}`",
-                git_here(&format!("switch {}", shell_word(mine)))
+                crate::printed::git_switch(mine)
             ),
         )
     }

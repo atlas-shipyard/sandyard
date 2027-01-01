@@ -1659,10 +1659,10 @@ fn has_branch(place: &RecordedPlace, branch: &str) -> bool {
 
 /// The command that goes back to the branch of an old copy, also when that branch is gone.
 fn switch_to(place: &RecordedPlace, old: &str, base: &str) -> String {
-    git_here(&match has_branch(place, old) {
-        true => format!("switch {}", shell_word(old)),
-        false => format!("switch -c {} {base}", shell_word(old)),
-    })
+    match has_branch(place, old) {
+        true => crate::printed::git_switch(old),
+        false => git_here(&format!("switch -c {} {base}", shell_word(old))),
+    }
 }
 
 /// How an old copy comes back while the owner is on the branch `present`. Goes on after "To get it back, ".

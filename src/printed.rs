@@ -93,6 +93,14 @@ pub(crate) fn git_here(words: &str) -> String {
     format!("git {there}{words}")
 }
 
+/// `git switch` to a branch of the owner in the worktree of the message. Git's plumbing can make
+/// a branch whose name begins with a dash, and then the name must come after `--`.
+pub(crate) fn git_switch(branch: &str) -> String {
+    let word = crate::escape::shell_word(branch);
+    let end = if branch.starts_with('-') { " --" } else { "" };
+    git_here(&format!("switch{end} {word}"))
+}
+
 /// The same, always with the name of the yard. For what ends or deletes something: the project can
 /// have another yard by the time the owner copies it.
 pub(crate) fn here_for(command: &str, yard: &YardId) -> String {
@@ -453,6 +461,7 @@ mod tests {
                     let source = std::fs::read_to_string(&path).unwrap();
                     for word in [
                         "--yard",
+                        "switch",
                         "--skip-key",
                         "key rm",
                         "key grant",
@@ -553,6 +562,13 @@ mod tests {
             here_for("sandyard stop", &yard),
             "sandyard stop --yard yard-2"
         );
+    }
+
+    /// `git switch -x` is read as an option. The control: a usual name stays as it was.
+    #[test]
+    fn a_switch_to_a_branch_beginning_with_a_dash_puts_it_after_the_end_of_options() {
+        assert_eq!(git_switch("-x"), "git switch --no-overwrite-ignore -- -x");
+        assert_eq!(git_switch("main"), "git switch --no-overwrite-ignore main");
     }
 
     #[test]
