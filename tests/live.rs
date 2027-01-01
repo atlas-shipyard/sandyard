@@ -835,8 +835,9 @@ fn allow_opens_a_name_within_two_seconds_in_its_live_yard_alone() {
         "{first}"
     );
     let second = shown("yard-2");
+    let named = format!("{at_once} chatgpt.com --yard yard-2\n");
     assert!(
-        second.contains(refused) && second.contains(&hint),
+        second.contains(refused) && second.contains(&named),
         "{second}"
     );
 
