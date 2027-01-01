@@ -3109,9 +3109,9 @@ def _make_measure(
 
 
 class TestFastReleasePageAndProtectedParts(unittest.TestCase):
-    # Exact SHA-256 digests of ordinary (non-fast) pages (updated when Arch stopped being labeled "Arch / Omarchy" and Omarchy moved off Supported systems without evidence).
-    ORDINARY_SINGLE_SHA256 = "68c960fb8afecd9cff2f5a0480a0822372227753871d56c8232e686be280106e"
-    ORDINARY_MULTI_SHA256 = "325dab7e73a4932c48521e76bfcd79f596007f88fb74012c1c272d7fce588721"
+    # Exact SHA-256 digests of ordinary (non-fast) pages (updated when Supported systems began to name Omarchy always, with a line beside it for what was not tried).
+    ORDINARY_SINGLE_SHA256 = "1c7bafa5d3adcc6bee7687221ee2f735c57e4b68c13357a74a4179e508fef944"
+    ORDINARY_MULTI_SHA256 = "7ff578e57333c37ec3819631094900a063bc57393168dfe2e2e235dbcfeabb4f"
 
     def setUp(self) -> None:
         self.built = release.BuiltArchive(
@@ -3337,10 +3337,12 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         # 2b. Fast release without Omarchy says Arch alone and refuses tampered system claims.
         self.assertNotIn("Arch / Omarchy", page)
         self.assertIn(
-            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
+            "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
             page,
         )
-        self.assertNotIn("Arch, Omarchy", page)
+        not_tried = "- **Supported, but not tried for this release:** Omarchy.\n"
+        self.assertIn(f"and pinned `pixi` 0.87.0).\n{not_tried}", page)
+        self.assertNotIn(not_tried, page_with)
         self.assertIn("  - **Arch:** first-try official-image check only", page)
         self.assertNotIn("  - **Omarchy:** Omarchy", page)
         self.assertEqual(
@@ -3355,8 +3357,19 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
         )
         for bad_label, bad_page in (
             (
-                "Supported systems names Omarchy without Omarchy auto",
-                page.replace("on Arch, Debian 13", "on Arch, Omarchy, Debian 13", 1),
+                "Supported systems leaves Omarchy out",
+                page.replace("on Arch, Omarchy, Debian 13", "on Arch, Debian 13", 1),
+            ),
+            (
+                "no word beside Supported systems that Omarchy was not tried",
+                page.replace(not_tried, "", 1),
+            ),
+            (
+                "fast section claims person checks on Omarchy without any",
+                page.replace(
+                    "Omarchy itself was not tried for this release; only the official Arch Linux cloud image was tested.",
+                    "only person checks ran on Omarchy for this release; the automated suite was not tried on it, and the official-image first try used the official Arch Linux cloud image.",
+                ),
             ),
             (
                 "summary names Arch without Arch auto",
@@ -3382,6 +3395,7 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
             ),
         ):
             with self.subTest(bad_label=bad_label):
+                self.assertNotEqual(bad_page, page)
                 self.assertTrue(
                     release.check_page_systems(
                         bad_page,
@@ -3392,6 +3406,32 @@ class TestFastReleasePageAndProtectedParts(unittest.TestCase):
                     ),
                     bad_label,
                 )
+
+        # 2b2. Person checks on Omarchy are a try: the page does not deny them, and claims no automated ones.
+        on_omarchy = release.replace(
+            self.person,
+            rows={text: release.replace(row, machine="Omarchy x86_64") for text, row in self.person.rows.items()},
+        )
+        page_person = release.render_page(
+            version="0.7.0",
+            rehearsal=False,
+            build_os=self.os_info,
+            built=self.built,
+            requirements=self.reqs,
+            auto=[self.u24, self.u26],
+            person=on_omarchy,
+            not_tested=[],
+            install_sha256="f" * 64,
+            fast=True,
+            first_try=self.five_ft,
+            last_full_release="0.6.0",
+            gate=self.gate,
+        )
+        self.assertIn("- **Omarchy:** only person checks ran on Omarchy for this release; ", page_person)
+        self.assertIn("| Arch (official image) |", page_person)
+        self.assertNotIn(not_tried, page_person)
+        self.assertNotIn("Omarchy itself was not tried", page_person)
+        self.assertNotIn("(Omarchy not tried)", page_person)
 
         # 2c. Fast release with both Arch and Omarchy keeps them separate in bullets and summary.
         page_arch_omarchy = release.render_page(
