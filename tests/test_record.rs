@@ -1108,7 +1108,9 @@ fn an_earlier_sandyard_only_drops_the_record_of_the_last_landing() {
         land.arg("land").current_dir(&seen.project);
         let branch = seen.project.join(".git/refs/heads/main");
         let is_there = || fs::read_to_string(&branch).is_ok_and(|now| now.trim() == tip);
-        kill_landing(land, &note, |_| is_there());
+        // Git moves the branch first, and removes this one only after that.
+        let lock = seen.project.join(".git/HEAD.lock");
+        kill_landing(land, &note, |_| is_there() && !lock.exists());
         let now = yards::read_copy_metadata(&note).unwrap();
         if now.landing_started.is_some() && is_there() {
             break tip;
