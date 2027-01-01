@@ -1562,8 +1562,8 @@ pub struct YardPreview {
     _lock: Option<YardLock>,
 }
 
-/// Select from the catalog as it stands. Leave recovery, service queries and
-/// waiting for a Git reader to the real start. The catalog is released on return.
+/// Select from the catalog as it stands, waiting for a Git reader as a start does. Leave recovery
+/// and service queries to the real start. The catalog is released on return.
 /// Drop the preview as soon as the yard rules have been read. Until then a
 /// concurrent start sees the selected yard as busy and may choose another.
 pub fn preview_yard(
