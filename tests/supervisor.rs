@@ -748,10 +748,18 @@ fn no_process_of_a_yard_has_the_terminal_of_the_owner() {
 fn a_command_sees_no_socket() {
     let Some(lab) = Lab::new() else { return };
     let mut plan = lab.plan("");
-    // Walking every visible folder (including `/usr` on a busy CI runner) can take over 60 s.
+    // A busy computer can be slow to read the folders from its disk for the first time.
     plan.seconds = 180;
-    let script = include_str!("helpers/sockets.py");
-    plan.command = ["/usr/bin/python3", "-I", "-c", script]
+    // The sockets of the programs that run outside, as the kernel lists them.
+    let kernel = fs::read_to_string("/proc/net/unix").unwrap();
+    let paths = kernel
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(7));
+    let known: Vec<_> = paths.filter(|path| path.starts_with('/')).collect();
+    assert!(!known.is_empty(), "{kernel}");
+    let known = serde_json::to_string(&known).unwrap();
+    let script = format!("KNOWN = {known}\n{}", include_str!("helpers/sockets.py"));
+    plan.command = ["/usr/bin/python3", "-I", "-c", &script]
         .map(str::to_owned)
         .into();
     let mut run = lab.start(&plan);

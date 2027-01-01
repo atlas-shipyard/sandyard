@@ -129,7 +129,7 @@ static ENTRY: extern "C" fn() = {
                 .unwrap();
                 let limit = match role {
                     "offline-two-seconds" => 2,
-                    // Walking every visible folder (including `/usr` on a busy CI runner) can take over 60 s.
+                    // A busy computer can be slow to read the folders from its disk for the first time.
                     "offline-sockets" => 180,
                     _ => 30,
                 };
@@ -1032,8 +1032,16 @@ print('ended', flush=True)
 /// command listen on one of its own.
 #[test]
 fn an_offline_command_sees_no_socket() {
-    let Some(out) = in_offline_service("offline-sockets", include_str!("helpers/sockets.py"))
-    else {
+    // The sockets of the programs that run outside, as the kernel lists them.
+    let kernel = fs::read_to_string("/proc/net/unix").unwrap();
+    let paths = kernel
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(7));
+    let known: Vec<_> = paths.filter(|path| path.starts_with('/')).collect();
+    assert!(!known.is_empty(), "{kernel}");
+    let known = serde_json::to_string(&known).unwrap();
+    let script = format!("KNOWN = {known}\n{}", include_str!("helpers/sockets.py"));
+    let Some(out) = in_offline_service("offline-sockets", &script) else {
         return;
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
