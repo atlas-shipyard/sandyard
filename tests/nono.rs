@@ -1958,18 +1958,22 @@ fn nono_pins_match_x86_64_and_arm64_and_refuse_wrong_checksum() {
     );
     assert!(nono_pin_for("riscv64").is_none());
 
-    // Positive control: the x86-64 binary verifies against the x86-64 pin.
-    verify_nono_binary_for(&program(), "x86_64").unwrap();
+    // Positive control: the binary of this computer verifies against the pin of its processor.
+    let (here, here_archive, other, other_archive, other_sum) = match std::env::consts::ARCH {
+        "x86_64" => ("x86_64", x86_archive, "aarch64", arm_archive, arm_sum),
+        _ => ("aarch64", arm_archive, "x86_64", x86_archive, x86_sum),
+    };
+    verify_nono_binary_for(&program(), here).unwrap();
 
-    // The x86-64 binary must fail verification against the Arm64 pin and name the Arm64 archive
-    // and checksum in its hint.
-    let err = verify_nono_binary_for(&program(), "aarch64").unwrap_err();
+    // It must fail verification against the pin of the other processor, and the hint names the
+    // archive and checksum of that one.
+    let err = verify_nono_binary_for(&program(), other).unwrap_err();
     assert_eq!(err.kind, RefusalKind::NonoVerificationFailed);
     assert!(err.message.contains("its checksum is"), "{err}");
     let hint = err.hint.as_deref().unwrap();
-    assert!(hint.contains(arm_archive), "{hint}");
-    assert!(hint.contains(arm_sum), "{hint}");
-    assert!(!hint.contains(x86_archive), "{hint}");
+    assert!(hint.contains(other_archive), "{hint}");
+    assert!(hint.contains(other_sum), "{hint}");
+    assert!(!hint.contains(here_archive), "{hint}");
 
     let err = verify_nono_binary_for(&program(), "riscv64").unwrap_err();
     assert_eq!(err.kind, RefusalKind::NonoVerificationFailed);
