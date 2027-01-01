@@ -641,7 +641,13 @@ impl<'a> Glance<'a> {
 
     fn trouble(&mut self) -> Option<Trouble> {
         let read = |file| fs::read_to_string(file).unwrap_or_default();
-        self.trouble_in(&read("/proc/meminfo"), &read(VMSTAT))
+        // A test of the ten must not hang on what other programs move to the swap. Only a test build can
+        // have this plan, and the rule itself has a test of its own.
+        let vmstat = match planned("no look at the swap") {
+            true => String::new(),
+            false => read(VMSTAT),
+        };
+        self.trouble_in(&read("/proc/meminfo"), &vmstat)
     }
 
     /// The same with these texts of Linux.

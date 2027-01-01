@@ -37,8 +37,10 @@ static BEFORE_MAIN: extern "C" fn() = {
 
 const PATIENCE: Duration = Duration::from_secs(120);
 const WHOLE_TRY: Duration = Duration::from_secs(600);
-/// Without the plain `prove`, and with little work.
-const SHORT: &str = "prove ten alone\nprove short work\n";
+/// Without the plain `prove`, and with little work. Also without the look at the swap: what other programs
+/// move there meanwhile ends the ten at once, and a try that was broken off shows nothing of what a test
+/// looks for.
+const SHORT: &str = "prove ten alone\nprove short work\nprove no look at the swap\n";
 const PRETEND: &str = "These were pretend agents, not real ones.\n";
 const NAMES: [&str; 4] = [
     "ten-at-once",
@@ -205,7 +207,7 @@ fn hold_memory(mib: u64) -> Guard {
 /// The plain part, the ten and the summary, as every user has them. Nothing goes to another computer.
 #[test]
 fn a_user_sees_ten_yards_and_the_greedy_one_stopped_for_the_others() {
-    whole_try("prove short work\n", 15);
+    whole_try("prove short work\nprove no look at the swap\n", 15);
 }
 
 /// About five minutes: `cargo test --test prove_ten -- --ignored`.
@@ -446,7 +448,12 @@ fn memory_that_is_held_outside_comes_first() {
     let Some(owner) = Owner::new() else { return };
     let place = place(&owner);
     let _last = LastOrder(&place);
-    fs::write(owner.base.join("fail"), SHORT).unwrap();
+    // With the look at the swap: this test makes the memory short itself, and it takes either reason.
+    fs::write(
+        owner.base.join("fail"),
+        "prove ten alone\nprove short work\n",
+    )
+    .unwrap();
     // On a large computer the test would have to take too much.
     let (available, usable_before) = free_mib();
     if available > 20_000 {
@@ -546,9 +553,10 @@ fn a_standstill_of_the_greedy_yard_is_named() {
     std::thread::sleep(Duration::from_secs(7));
     // SAFETY: as above. It cannot have ended, because it does nothing.
     assert_eq!(unsafe { libc::kill(agent, libc::SIGCONT) }, 0);
-    // The control for the test below.
-    assert!(looks_at_files(&mut whole, &place));
+    let has_looked = looks_at_files(&mut whole, &place);
     let answers = whole.answers();
+    // The control for the test below. The answers say why, if nobody looked.
+    assert!(has_looked, "{answers:#?}");
     assert_eq!(words(&answers), ["invalid", "held", "held", "held"]);
     let why = &answers[0].1;
     assert!(why.contains("The yard t4 did nothing for "), "{why}");
