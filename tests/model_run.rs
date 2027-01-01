@@ -1877,22 +1877,32 @@ fn publish_never_takes_a_named_model_server_port_even_while_down() {
     assert_ne!(code, Some(0), "{err}");
     assert!(err.contains("reserved for model server"), "{err}");
 
-    let neighbour_listener = helpers::servers::bind_non_ephemeral_loopback_excluding(&[model_port]);
-    let neighbour_port = neighbour_listener.local_addr().unwrap().port();
-    assert_ne!(neighbour_port, model_port);
-    drop(neighbour_listener);
-    let neighbour_spec = format!("{neighbour_port}:3000");
-    let (code, out, err) =
-        run_capture(
-            owner
-                .sandyard()
-                .args(["publish", "--yard", "pub-yard", &neighbour_spec]),
+    // Another program can take the neighbour as soon as it is let go. Then another one is tried.
+    let mut taken = vec![model_port];
+    loop {
+        let neighbour = helpers::servers::bind_non_ephemeral_loopback_excluding(&taken);
+        let neighbour_port = neighbour.local_addr().unwrap().port();
+        assert_ne!(neighbour_port, model_port);
+        drop(neighbour);
+        let neighbour_spec = format!("{neighbour_port}:3000");
+        let (code, out, err) =
+            run_capture(
+                owner
+                    .sandyard()
+                    .args(["publish", "--yard", "pub-yard", &neighbour_spec]),
+            );
+        let busy = err.contains("Could not listen on") && err.contains("os error 98");
+        if busy && taken.len() < 3 {
+            taken.push(neighbour_port);
+            continue;
+        }
+        assert_eq!(code, Some(0), "{err}");
+        assert!(
+            out.contains(&format!("127.0.0.1:{neighbour_port}")),
+            "{out}"
         );
-    assert_eq!(code, Some(0), "{err}");
-    assert!(
-        out.contains(&format!("127.0.0.1:{neighbour_port}")),
-        "{out}"
-    );
+        break;
+    }
 
     fs::write(home.join("stop"), "1").unwrap();
     let (code, _, err) = words(wait(running));
