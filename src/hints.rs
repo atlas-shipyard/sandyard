@@ -276,7 +276,12 @@ pub fn write_agent_blocked_file_at(
     };
     let mut more = hints.len() >= MAX_HINTS;
     for hint in hints {
-        let lines = hint_lines(hint, "", moment);
+        // With the yard, as the owner is told, but without the folder of the project.
+        let mut hint = hint.clone();
+        if !hint.allow_command.is_empty() {
+            hint.allow_command = crate::printed::in_that_folder(&hint.allow_command);
+        }
+        let lines = hint_lines(&hint, "", moment);
         if text.len() + lines.len() + MORE.len() > MAX_BLOCKED_FILE_BYTES {
             more = true;
             break;
@@ -301,6 +306,38 @@ pub fn write_agent_blocked_file_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With several yards in the project, `sandyard allow NAME` alone is refused. The control: with
+    /// one yard the command names none.
+    #[test]
+    fn the_agent_is_told_the_command_with_the_yard_that_the_owner_is_told() {
+        use crate::printed::{Place, in_place, in_project_path, set_yard};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked");
+        let hint = hint_for_shown("shop.example", 443, "not-on-list", Some(&[]));
+        for (yard, line) in [
+            (None, "sandyard allow shop.example\n"),
+            (Some("-demo"), "sandyard allow shop.example --yard=-demo\n"),
+        ] {
+            let owner = in_place(Place::default(), || {
+                in_project_path(Path::new("/private/project"), || {
+                    set_yard(yard.map(|yard| crate::types::YardId::new(yard).unwrap()));
+                    write_agent_blocked_file_at(
+                        &path,
+                        std::slice::from_ref(&hint),
+                        Moment::NextStart,
+                    )
+                    .unwrap();
+                    format_owner_hint(&hint)
+                })
+            });
+            let blocked = fs::read_to_string(&path).unwrap();
+            assert!(blocked.ends_with(&format!("start: {line}")), "{blocked}");
+            assert!(!blocked.contains("/private/project"), "{blocked}");
+            assert!(owner.contains("--project /private/project"), "{owner}");
+            assert_eq!(owner.contains("--yard=-demo"), yard.is_some(), "{owner}");
+        }
+    }
 
     #[test]
     fn clearing_the_last_live_hint_does_not_deny_the_block() {
