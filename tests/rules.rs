@@ -3478,8 +3478,13 @@ fn allow_does_not_promise_only_the_next_start_for_a_yard_that_is_held() {
             let args = [&["allow", "shop.example"], more].concat();
             let (code, out, err) = run_sandyard_cli(tmp.path(), &proj, &args);
             assert_eq!(code, Some(0), "{args:?}: {err}");
-            let said = if held { said } else { "" };
-            let first = "Allowed from the next start: shop.example:443\n";
+            let (first, said) = match held {
+                true => (
+                    "Allowed: shop.example:443. It stays on the list for later starts.\n",
+                    said.as_str(),
+                ),
+                false => ("Allowed from the next start: shop.example:443\n", ""),
+            };
             assert_eq!(out, format!("{first}{said}"), "{args:?}, held: {held}");
         }
     }

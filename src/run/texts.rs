@@ -1019,6 +1019,10 @@ fn lead(server: &AllowedServer, now: &AllowedNow, confirmed: bool) -> String {
     if let Some(written) = &now.written {
         match written {
             // Nothing is open now, and a yard stays closed: say what was written.
+            // A yard that is just starting can take it in already, see the line about it.
+            Written::GlobalList if now.open == 0 && now.held > 0 => {
+                return format!("{server} is on the global list.\n");
+            }
             Written::GlobalList if now.open == 0 => {
                 return format!("{server} is on the global list from the next start.\n");
             }
@@ -1078,6 +1082,9 @@ fn lead(server: &AllowedServer, now: &AllowedNow, confirmed: bool) -> String {
         // "Allowed" would promise a direct way that the route or model server keeps closed.
         (Some(yard), 0) if now.only_route > 0 || now.model_closed > 0 || !confirmed => {
             format!("{server} is on the list of yard {yard}.\n")
+        }
+        (_, 0) if now.held > 0 => {
+            format!("Allowed: {server}. It stays on the list for later starts.\n")
         }
         (_, 0) => allowed(server),
     }
@@ -1938,6 +1945,42 @@ mod tests {
              shop`."
         );
         assert_eq!(start_notice(&[], &[key("shop", "api.example")]), None);
+    }
+
+    /// A yard that is just starting takes the name in already, so the first line does not say
+    /// "from the next start". The control: without such a yard it does.
+    #[test]
+    fn allow_promises_no_next_start_beside_a_yard_that_is_starting() {
+        let server = AllowedServer {
+            host: "shop.example".into(),
+            port: 443,
+        };
+        let starting = " in use, but no run could be asked there yet. If it is just starting with \
+                        --live, the start takes in shop.example:443 too, and says whether it is open.\n";
+        for (yard, global) in [
+            (Some(YardId::new("yard-1").unwrap()), None),
+            (None, None),
+            (None, Some(Written::GlobalList)),
+        ] {
+            let mut now = AllowedNow {
+                yard: yard.clone(),
+                written: global.clone(),
+                ..AllowedNow::default()
+            };
+            let before = allowed_now(&server, &now);
+            assert!(before.contains("from the next start"), "{before}");
+            now.held = 1;
+            let said = allowed_now(&server, &now);
+            let first = match global {
+                Some(_) => "shop.example:443 is on the global list.\n",
+                None => "Allowed: shop.example:443. It stays on the list for later starts.\n",
+            };
+            let which = match yard {
+                Some(_) => "Yard yard-1 is",
+                None => "1 yard is",
+            };
+            assert_eq!(said, format!("{first}{which}{starting}"));
+        }
     }
 
     #[test]

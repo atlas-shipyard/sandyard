@@ -5936,7 +5936,8 @@ curl -skS --max-time 5 https://chatgpt.com/page
         assert_eq!(
             said,
             format!(
-                "Allowed from the next start: shop.example:443\nYard {yard} is in use, but no run \
+                "Allowed: shop.example:443. It stays on the list for later starts.\nYard {yard} \
+                 is in use, but no run \
                  could be asked there yet. If it is just starting with --live, the start takes in \
                  shop.example:443 too, and says whether it is open.\n"
             )
