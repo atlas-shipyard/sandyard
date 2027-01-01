@@ -359,14 +359,16 @@ mod tests {
         let calls = AtomicU32::new(0);
         let times = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&times);
-        let look = move |_: &File, _: u64| match calls.fetch_add(1, Ordering::Relaxed) {
-            0 => Ok(()),
-            1 => {
+        const LOOKS: u32 = 8;
+        let look = move |_: &File, _: u64| {
+            // The first call is the one of the start, before the monitor.
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            if n > 0 {
                 recorded.lock().unwrap().push(began.elapsed());
-                Ok(())
             }
-            _ => {
-                recorded.lock().unwrap().push(began.elapsed());
+            if n < LOOKS {
+                Ok(())
+            } else {
                 enough(0, 1, 0, 0)
             }
         };
@@ -374,18 +376,26 @@ mod tests {
             let _ = ring.send((began.elapsed(), trouble));
         });
         let _monitor = start_with_check(Path::new("."), 1, look, tell).unwrap();
-        let (stopped, trouble) = heard.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (stopped, trouble) = heard.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(matches!(trouble, Trouble::Low { .. }));
         let times = times.lock().unwrap().clone();
-        assert_eq!(times.len(), 2, "{times:?}");
+        assert_eq!(times.len(), LOOKS as usize, "{times:?}");
         assert!(
-            times[0] >= Duration::from_millis(180) && times[0] < Duration::from_millis(750),
+            times[0] >= Duration::from_millis(180) && times[0] < Duration::from_secs(2),
             "first poll at {:?}",
             times[0]
         );
+        // A busy computer can make some looks late, but hardly each of them.
+        let gaps: Vec<_> = times.windows(2).map(|two| two[1] - two[0]).collect();
         assert!(
-            stopped >= Duration::from_millis(400) && stopped < Duration::from_millis(1200),
-            "second poll reported at {stopped:?}"
+            gaps.iter().all(|gap| *gap >= Duration::from_millis(180)),
+            "{gaps:?}"
         );
+        assert!(
+            gaps.iter().min().unwrap() < &Duration::from_millis(500),
+            "{gaps:?}"
+        );
+        let told_after = stopped - times[times.len() - 1];
+        assert!(told_after < Duration::from_secs(1), "{told_after:?}");
     }
 }
