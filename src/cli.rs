@@ -913,7 +913,7 @@ fn prune_parse_error(err: &clap::Error, args: &[OsString], stderr: &mut impl Wri
     let text = text.strip_prefix("error: ").unwrap_or(&text);
     let detail = escape_control_chars(text.trim_end(), true);
     let refusal = Refusal::new(RefusalKind::InvalidCommand, detail).with_hint(
-        "Nothing was looked at or removed. To see the list: sandyard prune. To remove \
+        "Nothing was looked at or removed. To see the list: `sandyard prune`. To remove \
          the yards that it shows as could go: sandyard prune --yes TOKEN...",
     );
     refuse_prune(refusal, prune_json_requested(args), stderr)
@@ -2828,6 +2828,14 @@ mod tests {
             let (_, _, err) = said(&["run", option, "claude", "codex", "-p", "x"]);
             assert!(err.contains("sandyard run codex -- -p"), "{option}: {err}");
         }
+    }
+
+    /// `prune.` is no command of Sandyard.
+    #[test]
+    fn an_unreadable_prune_names_the_list_without_a_stop_behind_it() {
+        let (code, _, err) = said(&["prune", "--no-such-option"]);
+        assert_eq!(code, crate::prune::USAGE_EXIT_CODE, "{err}");
+        assert!(err.contains("To see the list: `sandyard prune`."), "{err}");
     }
 
     #[test]

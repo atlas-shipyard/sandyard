@@ -585,19 +585,23 @@ fn send_allow_until_stop(
         Ok(ControlResponse::Refused { refusal }) => Err(refusal),
         Ok(ControlResponse::Ok { .. }) => Ok(()),
         Err(SendFailure::SocketGone | SendFailure::Disconnected) => Err(no_such_run(run, server)),
-        Err(SendFailure::TimedOut(_)) => Err(Refusal::new(
-            RefusalKind::InternalError,
-            format!(
-                "The outcome of `allow --until-stop` for run {} is unknown, because the run did \
-                 not answer in time. Look at its log: sandyard log --run {}, or stop it with \
-                 `sandyard stop --run {}`. It was not tried again.",
-                escape_name(run.as_str()),
-                escape_name(run.as_str()),
-                escape_name(run.as_str())
-            ),
-        )),
+        Err(SendFailure::TimedOut(_)) => Err(until_stop_unknown(run)),
         Err(SendFailure::Refusal(refusal)) => Err(refusal),
     }
+}
+
+fn until_stop_unknown(run: &RunId) -> Refusal {
+    Refusal::new(
+        RefusalKind::InternalError,
+        format!(
+            "The outcome of `allow --until-stop` for run {} is unknown, because the run did not \
+             answer in time. Look at its log with `sandyard log --run {}`, or stop it with \
+             `sandyard stop --run {}`. It was not tried again.",
+            escape_name(run.as_str()),
+            escape_name(run.as_str()),
+            escape_name(run.as_str())
+        ),
+    )
 }
 
 fn no_such_run(run: &RunId, server: &AllowedServer) -> Refusal {
@@ -2098,6 +2102,17 @@ fn not_confirmed(server: &AllowedServer, now: &AllowedNow, unconfirmed: &[String
 mod tests {
     use super::*;
     use crate::rules::validate_server_target;
+
+    /// A run ID with a comma or a full stop right behind it names no run when it is copied along.
+    #[test]
+    fn an_unknown_until_stop_names_its_commands_whole() {
+        let run = RunId::new("20261228T142731-188-120d7164").unwrap();
+        let said = until_stop_unknown(&run).message;
+        for command in ["log", "stop"] {
+            let whole = format!("`sandyard {command} --run 20261228T142731-188-120d7164`");
+            assert!(said.contains(&whole), "{said}");
+        }
+    }
 
     /// What a run answered before the wait of `deny` counts once, also when the run has ended
     /// before the second time. The control: a run that answers both times counts once, and its

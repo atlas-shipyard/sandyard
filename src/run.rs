@@ -2628,7 +2628,7 @@ mod tests {
         assert_eq!(
             refusal.hint.as_deref(),
             Some(
-                "Name an agent: sandyard run claude, sandyard run codex, sandyard run grok, or sandyard run omp.\nFor any program: sandyard run -- COMMAND"
+                "Name an agent: `sandyard run claude`, `sandyard run codex`, `sandyard run grok`, or `sandyard run omp`.\nFor any program: sandyard run -- COMMAND"
             )
         );
     }

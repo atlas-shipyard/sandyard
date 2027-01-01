@@ -680,7 +680,7 @@ pub fn rest_is_gone() -> String {
 
 pub fn nothing_to_run() -> Refusal {
     Refusal::new(RefusalKind::InvalidCommand, "There is nothing to run.").with_hint(format!(
-        "Name an agent: {}, {}, {}, or {}.\nFor any program: {} -- COMMAND",
+        "Name an agent: `{}`, `{}`, `{}`, or `{}`.\nFor any program: {} -- COMMAND",
         in_project("sandyard run claude"),
         in_project("sandyard run codex"),
         in_project("sandyard run grok"),
@@ -1252,6 +1252,22 @@ pub const STOPPED: &str = "The run has ended.\n";
 mod tests {
     use super::*;
     use crate::types::{BlockedHint, PresetKind, PresetSpec, Rules, YardLimits};
+
+    /// A comma or a full stop right behind a folder would become part of it in the shell.
+    #[test]
+    fn nothing_to_run_keeps_each_command_apart_from_the_sentence() {
+        let hint = crate::printed::in_project_path(std::path::Path::new("/my shop"), || {
+            nothing_to_run().hint.unwrap()
+        });
+        for agent in ["claude", "codex", "grok", "omp"] {
+            let whole = format!("`sandyard run {agent} --project '/my shop'`");
+            assert!(hint.contains(&whole), "{hint}");
+        }
+        assert!(
+            hint.ends_with("\nFor any program: sandyard run --project '/my shop' -- COMMAND"),
+            "{hint}"
+        );
+    }
 
     fn start(details: &Start) -> String {
         super::start(details, false)
