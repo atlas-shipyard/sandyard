@@ -1045,7 +1045,10 @@ fn lead(server: &AllowedServer, now: &AllowedNow, confirmed: bool) -> String {
                     where_open.push(format!("now in {} {until}", joined(&yards_named(this_run))));
                 }
                 let later = yards_named(later.iter().filter(|yard| !open_now.contains(yard)));
-                if !later.is_empty() {
+                // A yard that is just starting can take it in already, see the line about it.
+                if !later.is_empty() && now.held > 0 {
+                    where_open.push(format!("in {}", joined(&later)));
+                } else if !later.is_empty() {
                     where_open.push(format!("from the next start in {}", joined(&later)));
                 }
                 if where_open.is_empty() {
@@ -1981,6 +1984,42 @@ mod tests {
             };
             assert_eq!(said, format!("{first}{which}{starting}"));
         }
+    }
+
+    /// The same when `allow` takes back the exclusion of a project with several yards.
+    #[test]
+    fn a_taken_back_exclusion_promises_no_next_start_beside_a_yard_that_is_starting() {
+        let server = AllowedServer {
+            host: "shop.example".into(),
+            port: 443,
+        };
+        let [c1, c2, c3] = ["c1", "c2", "c3"].map(|name| YardId::new(name).unwrap());
+        let mut now = AllowedNow {
+            written: Some(Written::Project {
+                now: Vec::new(),
+                later: vec![c1, c2],
+            }),
+            stays_closed: vec![(c3, "sandyard allow --yard c3 shop.example".into())],
+            ..AllowedNow::default()
+        };
+        let before = allowed_now(&server, &now);
+        assert!(
+            before.starts_with(
+                "The exclusion of shop.example:443 is taken back. Allowed from the next start \
+                 in yard c1 and yard c2.\n"
+            ),
+            "{before}"
+        );
+        now.held = 1;
+        let said = allowed_now(&server, &now);
+        assert!(
+            said.starts_with(
+                "The exclusion of shop.example:443 is taken back. Allowed in yard c1 and yard c2.\n"
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("next start"), "{said}");
+        assert!(said.ends_with("and says whether it is open.\n"), "{said}");
     }
 
     #[test]
