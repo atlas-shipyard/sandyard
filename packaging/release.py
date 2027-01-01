@@ -277,7 +277,7 @@ PAGE_SYSTEM_SLOTS: tuple[tuple[str, str | None, str, bool], ...] = (
     ("ubuntu-26.04", None, "Ubuntu 26.04", True),
 )
 # What src/check.rs accepts on a PC, in the words of the page. Evidence does not change this list. Right below it the
-# page names the systems of PAGE_SYSTEM_SLOTS that were not tried for the release.
+# page names the systems of PAGE_SYSTEM_SLOTS without an automatic test for the release.
 SUPPORTED_ON_PCS = "Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04"
 SUPPORTED_LINE = f"- **Supported systems:** 64-bit PC Linux (`x86_64`) on {SUPPORTED_ON_PCS}"
 # The whole line, so that no word in it can say more than what is supported.
@@ -286,7 +286,7 @@ SUPPORTED_LINE_RE = re.compile(
     + r"(?:, and Ubuntu 24\.04 on 64-bit Arm64 \(`aarch64`\), see \[Arm64\]\(#arm64\))? "
     r"\(with `bubblewrap`, Git 2\.43 or newer, `systemd --user`, pinned `nono` \S+, and pinned `pixi` \S+\)\."
 )
-NOT_TRIED_START = "- **Supported, but not tried for this release:** "
+NO_TESTS_START = "- **No automatic tests for this release on:** "
 SESSION_SCRIPT_PATH = "tests/release/debian_session.py"
 SESSION_REQUIRED_CHECKS = ("logout", "linger", "restart", "encryption")
 
@@ -648,56 +648,36 @@ def slot_label(sys_key: str, kind: str) -> str:
     return sys_key
 
 
-def labels_in(text: str) -> set[str]:
-    """The systems that free words name, such as the computer of a person check, by their labels on the page."""
-    low = text.lower()
-    found = set()
-    if re.search(r"\bomarchy\b", low):
-        found.add("Omarchy")
-    elif re.search(r"\barch\b", low):
-        found.add("Arch")
-    if re.search(r"\bdebian\b\D*\b13\b", low):
-        kinds = [kind for kind in ("desktop", "server") if kind in low]
-        found.update(f"Debian 13 ({kind})" for kind in kinds or ("desktop", "server"))
-    found.update(f"Ubuntu {number}" for number in re.findall(r"\bubuntu (2[46]\.04)", low))
-    return found
-
-
-def person_machines_of(requirements: Sequence[Requirement], person: PersonResults | None) -> list[str]:
-    """The computers on which person checks passed, each once."""
-    rows = [person.rows[r.text] for r in requirements if r.needs_person] if person is not None else []
-    return list(dict.fromkeys(row.machine for row in rows if row.result == "passed" and row.machine))
-
-
-def not_tried_line(
+def no_tests_line(
     autos: Sequence[AutoResults],
     *,
     sessions: Sequence[SessionResults] = (),
     first_try: dict[str, dict] | None = None,
     gate: GateResults | None = None,
     measures: Sequence[MeasureResults] = (),
-    person_machines: Sequence[str] = (),
 ) -> str | None:
-    """The line with the supported systems on which nothing ran for this release, or None when something ran on each."""
-    tried = {f"Debian 13 ({sess.kind})" for sess in sessions}
-    for auto in autos:
-        key = auto_system_key(auto)
-        tried |= {slot_label(key, kind_for(auto.desktop_check) or "server")} if key else labels_in(auto.system)
+    """The line with the supported systems without any automatic test for this release, or None when each had one.
+
+    Only results that name their system in a checked field count. A person check names its computer in free words, such
+    as "Ubuntu in a machine on Omarchy", so it says nothing here. The page shows those words in their own place.
+    """
+    tested = {f"Debian 13 ({sess.kind})" for sess in sessions}
     for name in (*(first_try or ()), *(gate.ci if gate is not None else ()), *(m.system for m in measures)):
-        tried.add(_FIRST_TRY_LABEL_BY_KEY.get(name.removesuffix("-server"), name))
-    for machine in person_machines:
-        tried |= labels_in(machine)
-    missing = [label for _key, _kind, label, _always in PAGE_SYSTEM_SLOTS if label not in tried]
-    return f"{NOT_TRIED_START}{', '.join(missing)}." if missing else None
+        tested.add(_FIRST_TRY_LABEL_BY_KEY.get(name.removesuffix("-server"), name))
+    missing = [
+        label
+        for key, kind, label, _always in PAGE_SYSTEM_SLOTS
+        if label not in tested
+        and not any(auto_system_key(a) == key and kind in (None, kind_for(a.desktop_check)) for a in autos)
+    ]
+    return f"{NO_TESTS_START}{', '.join(missing)}." if missing else None
 
 
-def fast_omarchy_line(autos: Sequence[AutoResults], person_machines: Sequence[str]) -> str:
+def fast_omarchy_line(autos: Sequence[AutoResults]) -> str:
     """What the Fast release section says of Omarchy, which no first try covers."""
     if any(auto_system_key(a) == "omarchy" for a in autos):
         return "- **Omarchy:** Omarchy was tested in the automated suite listed above; the official-image first try used the official Arch Linux cloud image."
-    if any("Omarchy" in labels_in(machine) for machine in person_machines):
-        return "- **Omarchy:** only person checks ran on Omarchy for this release; the automated suite was not tried on it, and the official-image first try used the official Arch Linux cloud image."
-    return "- **Omarchy:** Omarchy itself was not tried for this release; only the official Arch Linux cloud image was tested."
+    return "- **Omarchy:** no automatic tests ran on Omarchy for this release; the official-image first try used the official Arch Linux cloud image."
 
 
 def source_matches(recorded: str, expected: str) -> bool:
@@ -3819,7 +3799,6 @@ def fast_release_section(
     prev_version = str(sample.get("previous_version", "")).strip()
     prev_sha = str(sample.get("previous_archive_sha256", "")).strip()
     auto_reqs = [r for r in requirements if not r.needs_person]
-    omarchy_line = fast_omarchy_line(autos, person_machines_of(requirements, person))
 
     lines = [
         "",
@@ -3897,7 +3876,7 @@ def fast_release_section(
     lines.extend(
         [
             f"- **First try on fresh official images (all five systems):** each machine started from the maker's untouched official image with an ordinary user account and ran prerequisite package installation, install with SHA-256 verification, `sandyard setup` (on Ubuntu) and `sandyard check`, a first yard with a plain command (no agent, no sign-in, no key), `sandyard diff` and `sandyard land`, {update_note}, and removal.",
-            omarchy_line,
+            fast_omarchy_line(autos),
             "- **Debian 13 (desktop):** started from Debian's untouched official server image (`debian-13-generic-amd64.qcow2`) and installed `task-gnome-desktop` from Debian's own repositories inside the machine before Sandyard; it is not a separate maker desktop image.",
             "",
             "| System | Kernel | Official image | Verified image checksum | Result |",
@@ -3915,13 +3894,8 @@ def fast_release_section(
         seconds = rec.get("seconds")
         dur = f"{float(seconds):.0f}s" if isinstance(seconds, (int, float)) else "?"
         ck_cell = f"{algo}: `{checksum}`" if algo and checksum else f"`{checksum}`"
-        row_label = (
-            "Arch (Omarchy not tried)"
-            if sys_name == "arch" and "Omarchy itself was not tried" in omarchy_line
-            else label
-        )
         lines.append(
-            f"| {md_cell(row_label)} | `{md_cell(kernel)}` | `{md_cell(img_name)}` | {md_cell(ck_cell)} | passed ({dur}, `{md_cell(ended)}`) |"
+            f"| {md_cell(label)} | `{md_cell(kernel)}` | `{md_cell(img_name)}` | {md_cell(ck_cell)} | passed ({dur}, `{md_cell(ended)}`) |"
         )
     return lines
 
@@ -3960,7 +3934,13 @@ def render_page(
     multi = len(autos) > 1 or bool(sessions) or fast
     passed_count = len(requirements) - len(not_tested)
     person_total = sum(1 for r in requirements if r.needs_person)
-    person_machines = person_machines_of(requirements, person)
+    person_machines: list[str] = []
+    if person is not None:
+        for req in requirements:
+            if req.needs_person:
+                row = person.rows[req.text]
+                if row.result == "passed" and row.machine and row.machine not in person_machines:
+                    person_machines.append(row.machine)
 
     lines: list[str] = []
     if rehearsal:
@@ -3979,13 +3959,12 @@ def render_page(
         lines.append("")
         lines.append(f"Public six-part run `{public_run}` on Ubuntu 24.04 passed for this commit.")
 
-    not_tried = not_tried_line(
+    no_tests = no_tests_line(
         autos,
         sessions=sessions,
         first_try=first_try,
         gate=gate,
         measures=measures,
-        person_machines=person_machines,
     )
     lines.extend(
         [
@@ -4034,7 +4013,7 @@ def render_page(
             + (", and Ubuntu 24.04 on 64-bit Arm64 (`aarch64`), see [Arm64](#arm64) " if arm64 else " ") +
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` "
             f"{built.nono_version}, and pinned `pixi` {built.pixi_version}).",
-            *([not_tried] if not_tried else []),
+            *([no_tests] if no_tests else []),
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{built.commit[:12]}`.",
         ]
@@ -4392,7 +4371,6 @@ def render_page(
         gate=gate,
         measures=measures,
         arm64=arm64,
-        person_machines=person_machines,
     )
     if system_problems:
         raise ReleaseError(system_problems)
@@ -4408,7 +4386,6 @@ _FIRST_TRY_LABEL_BY_KEY: dict[str, str] = {
 }
 _FIRST_TRY_KEY_BY_ROW_LABEL: dict[str, str] = {
     "Arch (official image)": "arch",
-    "Arch (Omarchy not tried)": "arch",
     "Arch": "arch",
     "Debian 13 (desktop, from server image)": "debian-13-desktop",
     "Debian 13 (server)": "debian-13",
@@ -4522,12 +4499,11 @@ def check_page_systems(
     gate: GateResults | None = None,
     measures: Sequence[MeasureResults] = (),
     arm64: Arm64Release | None = None,
-    person_machines: Sequence[str] = (),
 ) -> list[str]:
     """Refuse any release page that says or suggests without matching evidence that a system was tested.
 
     The list of supported systems is no such claim. It has to be whole, and the line after it has to name exactly the
-    systems on it that were not tried.
+    systems on it without an automatic test.
     """
     violations: list[str] = []
     sections = _split_page_sections(page_text)
@@ -4581,17 +4557,16 @@ def check_page_systems(
     supported_at = [i for i, line in enumerate(systems_lines) if line.startswith("- **Supported systems")]
     if len(supported_at) != 1 or not SUPPORTED_LINE_RE.fullmatch(systems_lines[supported_at[0]]):
         violations.append("generated page does not list exactly the systems that Sandyard supports")
-    not_tried = not_tried_line(
+    no_tests = no_tests_line(
         autos,
         sessions=sessions,
         first_try=first_try,
         gate=gate,
         measures=measures,
-        person_machines=person_machines,
     )
-    said = [line for i in supported_at for line in systems_lines[i + 1 : i + 2] if line.startswith(NOT_TRIED_START)]
-    if said != ([not_tried] if not_tried else []) or page_text.count(NOT_TRIED_START) != len(said):
-        violations.append(f"generated page does not say right below the supported systems what was not tried: {not_tried!r}")
+    said = [line for i in supported_at for line in systems_lines[i + 1 : i + 2] if line.startswith(NO_TESTS_START)]
+    if said != ([no_tests] if no_tests else []) or page_text.count(NO_TESTS_START) != len(said):
+        violations.append(f"generated page does not say right below the supported systems which had no automatic tests: {no_tests!r}")
     sub_block = ""
     for line in systems_lines:
         if line.startswith("- **Automated checks run on:** "):
@@ -4654,7 +4629,7 @@ def check_page_systems(
                         )
         if (
             not has_omarchy
-            and not line.startswith(("- **Person checks run on", "- **Supported systems:** ", NOT_TRIED_START))
+            and not line.startswith(("- **Person checks run on", "- **Supported systems:** ", NO_TESTS_START))
             and "omarchy" in line.lower()
         ):
             violations.append(
@@ -4700,11 +4675,10 @@ def check_page_systems(
                         violations.append(
                             f"generated page claims first-try result for {row_label!r} without matching evidence"
                         )
-            if line.startswith("- **Omarchy:**") and line != fast_omarchy_line(autos, person_machines):
-                violations.append(f"generated page says of Omarchy what the evidence does not show: {line.strip()!r}")
-            if not has_omarchy and "omarchy" in line.lower() and "not tried" not in line.lower():
+            about_omarchy = line.startswith("- **Omarchy:**") or (not has_omarchy and "omarchy" in line.lower())
+            if about_omarchy and line != fast_omarchy_line(autos):
                 violations.append(
-                    f"generated page names Omarchy in Fast release without Omarchy evidence: {line.strip()!r}"
+                    f"generated page says of Omarchy in Fast release what the evidence does not show: {line.strip()!r}"
                 )
 
     # 3. Verification results section: summary and table Result column.
@@ -5136,7 +5110,6 @@ def run_release(
         gate=gate,
         measures=measures,
         arm64=arm64,
-        person_machines=person_machines_of(requirements, person),
     )
     if system_problems:
         raise ReleaseError(system_problems)

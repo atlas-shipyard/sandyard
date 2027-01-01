@@ -4473,7 +4473,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "## Systems\n\n"
             "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` 0.83.0, and pinned `pixi` 0.87.0).\n"
-            "- **Supported, but not tried for this release:** Omarchy, Debian 13 (desktop), Debian 13 (server), Ubuntu 26.04.\n"
+            "- **No automatic tests for this release on:** Arch, Omarchy, Debian 13 (desktop), Debian 13 (server), Ubuntu 26.04.\n"
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{self.commit[:12]}`.\n"
             "- **Automated checks run on:** Ubuntu 24.04.2 LTS (kernel `6.8.0-55-generic`) at `2026-12-14T06:00:00Z`.\n"
@@ -4666,7 +4666,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "## Systems\n\n"
             "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 "
             "(with `bubblewrap`, Git 2.43 or newer, `systemd --user`, pinned `nono` 0.83.0, and pinned `pixi` 0.87.0).\n"
-            "- **Supported, but not tried for this release:** Omarchy.\n"
+            "- **No automatic tests for this release on:** Omarchy.\n"
             f"- **Archive built on:** {build_os.pretty} (kernel `{build_os.kernel}`, `{build_os.arch}`), "
             f"reproduced byte-for-byte in two fresh checkouts of commit `{self.commit[:12]}`.\n"
             "- **Automated checks by system:**\n"
@@ -5139,7 +5139,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 path.write_text(json.dumps(payload), encoding="utf-8")
 
         # 1. Arch alone without Omarchy: says "Arch" alone, never "Arch / Omarchy" or Omarchy in results.
-        # Omarchy stays among the supported systems, and the next line says that it was not tried.
+        # Omarchy stays among the supported systems, and the next line says that it had no automatic tests.
         with mock.patch.dict(release_run.NOT_ON_DEBIAN, {self.COMMON_ROW: reason}):
             page_arch = self.page_of("out-arch-only", autos, sessions)
         self.assertNotIn("Arch / Omarchy", page_arch)
@@ -5147,8 +5147,8 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
             page_arch,
         )
-        not_tried = "- **Supported, but not tried for this release:** Omarchy.\n"
-        self.assertIn(f"and pinned `pixi` 0.87.0).\n{not_tried}", page_arch)
+        no_tests = "- **No automatic tests for this release on:** Omarchy.\n"
+        self.assertIn(f"and pinned `pixi` 0.87.0).\n{no_tests}", page_arch)
         self.assertEqual(page_arch.count("Omarchy"), 2)
         self.assertIn("  - **Arch:** Arch Linux, desktop,", page_arch)
         self.assertNotIn("  - **Omarchy:**", page_arch)
@@ -5180,7 +5180,7 @@ class MultiSystemReleaseTests(unittest.TestCase):
             "- **Supported systems:** 64-bit PC Linux (`x86_64`) on Arch, Omarchy, Debian 13 (desktop and server), Ubuntu 24.04 and Ubuntu 26.04 ",
             page_both,
         )
-        self.assertNotIn("not tried for this release", page_both)
+        self.assertNotIn("No automatic tests for this release", page_both)
         self.assertIn("  - **Arch:** Arch Linux, desktop,", page_both)
         self.assertIn("  - **Omarchy:** Omarchy, desktop,", page_both)
         self.assertIn(
@@ -5351,26 +5351,26 @@ class MultiSystemReleaseTests(unittest.TestCase):
                 parsed_sessions,
             ),
             (
-                "no word that Omarchy was not tried",
-                page_arch.replace(not_tried, "", 1),
+                "no word that Omarchy had no automatic tests",
+                page_arch.replace(no_tests, "", 1),
                 parsed_five,
                 parsed_sessions,
             ),
             (
-                "the word that Omarchy was not tried is not beside the supported systems",
-                page_arch.replace(not_tried, "", 1).replace("- **Person checks run on:**", f"{not_tried}- **Person checks run on:**", 1),
+                "the word that Omarchy had no automatic tests is not beside the supported systems",
+                page_arch.replace(no_tests, "", 1).replace("- **Person checks run on:**", f"{no_tests}- **Person checks run on:**", 1),
                 parsed_five,
                 parsed_sessions,
             ),
             (
-                "another system is named as not tried",
-                page_arch.replace(not_tried, not_tried.replace("Omarchy", "Arch"), 1),
+                "another system is named as without tests",
+                page_arch.replace(no_tests, no_tests.replace("Omarchy", "Arch"), 1),
                 parsed_five,
                 parsed_sessions,
             ),
             (
-                "Omarchy is called not tried although it ran",
-                page_both.replace("and pinned `pixi` 0.87.0).\n", f"and pinned `pixi` 0.87.0).\n{not_tried}", 1),
+                "Omarchy is called without tests although it ran",
+                page_both.replace("and pinned `pixi` 0.87.0).\n", f"and pinned `pixi` 0.87.0).\n{no_tests}", 1),
                 parsed_six,
                 parsed_sessions,
             ),
@@ -5469,20 +5469,43 @@ class MultiSystemReleaseTests(unittest.TestCase):
         self.assertIn("Omarchy", str(ctx.exception))
         self.assertFalse(out_tampered.exists())
 
-    def test_a_person_check_counts_as_a_try_of_its_system(self) -> None:
-        line = "- **Supported, but not tried for this release:** "
-        everything = "Arch, Omarchy, Debian 13 (desktop), Debian 13 (server), Ubuntu 24.04, Ubuntu 26.04"
-        self.assertEqual(release.not_tried_line([]), f"{line}{everything}.")
-        for machine, rest in (
-            ("Omarchy 3 on Arch Linux x86_64", everything.replace("Omarchy, ", "")),
-            ("Arch Linux x86_64", everything.replace("Arch, ", "")),
-            ("Debian 13 desktop", everything.replace("Debian 13 (desktop), ", "")),
-            ("Debian GNU/Linux 13 (trixie)", "Arch, Omarchy, Ubuntu 24.04, Ubuntu 26.04"),
-            ("Ubuntu 26.04 x86_64", everything.replace(", Ubuntu 26.04", "")),
-            ("a laptop on the search for words", everything),
-        ):
+    def test_the_computer_of_a_person_check_says_nothing_about_a_system(self) -> None:
+        autos, sessions = self.five_system_files()
+        no_tests = "- **No automatic tests for this release on:** Omarchy.\n"
+        for number, machine in enumerate(("Arch, not Omarchy", "Ubuntu 24.04 in a machine on Omarchy", "Omarchy")):
             with self.subTest(machine=machine):
-                self.assertEqual(release.not_tried_line([], person_machines=[machine]), f"{line}{rest}.")
+                person = self.base / f"person-machine-{number}.toml"
+                words = self.person.read_text(encoding="utf-8")
+                person.write_text(re.sub(r"(?m)^machine = .*$", f'machine = "{machine}"', words), encoding="utf-8")
+                with mock.patch.object(self, "person", person):
+                    page = self.page_of(f"out-person-machine-{number}", autos, sessions)
+                self.assertIn(f"and pinned `pixi` 0.87.0).\n{no_tests}", page)
+                self.assertIn(f"- **Person checks run on:** {machine}.\n", page)
+                # The two places with the words of the person. Nothing else may follow from them.
+                others = [
+                    line
+                    for line in page.splitlines()
+                    if "Omarchy" in line and not line.startswith("- **Person checks run on:**") and "Person check (" not in line
+                ]
+                self.assertEqual(len(others), 2, others)
+                self.assertTrue(others[0].startswith("- **Supported systems:** "))
+                self.assertEqual(others[1] + "\n", no_tests)
+
+    def test_only_a_checked_system_counts_as_tested(self) -> None:
+        autos, _sessions = self.five_system_files()
+        line = "- **No automatic tests for this release on:** "
+        everything = "Arch, Omarchy, Debian 13 (desktop), Debian 13 (server), Ubuntu 24.04, Ubuntu 26.04"
+        self.assertEqual(release.no_tests_line([]), f"{line}{everything}.")
+        parsed = [release.parse_auto_results(path) for path in autos]
+        self.assertEqual(release.no_tests_line(parsed), f"{line}Omarchy.")
+        for auto in parsed:
+            with self.subTest(system=auto.system):
+                # The same words without the checked field.
+                self.assertEqual(
+                    release.no_tests_line([release.replace(auto, os_id="", os_version_id="")]), f"{line}{everything}."
+                )
+        debian = next(auto for auto in parsed if auto.os_id == "debian")
+        self.assertEqual(release.no_tests_line([release.replace(debian, desktop_check="")]), f"{line}{everything}.")
 
     def test_every_page_names_the_same_supported_systems(self) -> None:
         def names(text: str) -> list[str]:
