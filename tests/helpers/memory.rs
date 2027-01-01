@@ -26,7 +26,7 @@ pub fn free_mib() -> (u64, u64) {
 }
 
 /// Reaping a holder does not tell us how much memory the next start will see.
-/// Allow 256 MiB for other activity, less than the 512 MiB margin in the budget test.
+/// Allow 256 MiB for other activity, less than the 1024 MiB margin in the budget test.
 #[track_caller]
 pub fn wait_for_memory(before: u64) {
     let end = Instant::now() + SOON;

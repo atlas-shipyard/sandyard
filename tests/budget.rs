@@ -723,7 +723,8 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     // yard from `usable` (the same figure `Free::of` checks).
     everything_is_written();
     let (_, usable) = free_mib();
-    let size = format!("{}M", usable - 512);
+    // Other programs and the disk move some hundred MiB meanwhile, so each side has a whole GiB.
+    let size = format!("{}M", usable - 1024);
     let start = || {
         let words = [
             "--memory",
@@ -741,7 +742,7 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     // Only now, so that the wait below is for the memory of the holder and not for that of the yard before.
     let (_, usable_before) = free_mib();
     let holder = Path::new("/dev/shm").join(format!("sandyard-test-{}", std::process::id()));
-    let holder = Filled::new(holder, 1024);
+    let holder = Filled::new(holder, 2048);
     let refused = start();
     drop(holder);
     let (code, out, err) = refused;
@@ -753,7 +754,8 @@ fn a_yard_does_not_start_when_the_computer_lacks_its_part() {
     // The control: the same amount as file cache, which the kernel can take back.
     wait_for_memory(usable_before);
     let (before, _) = free_mib();
-    let cache = Filled::new(owner.base.join("cache"), 1024);
+    let cache = Filled::new(owner.base.join("cache"), 2048);
+    everything_is_written();
     let (with_cache, _) = free_mib();
     println!("available: {before} MiB, with the cache {with_cache} MiB");
     let (code, out, err) = start();
