@@ -314,10 +314,10 @@ fn ask(text: &str, yes: bool) -> SandyardResult<()> {
         return Err(Refusal::new(RefusalKind::InvalidCommand, reason)
             .with_hint("In a script, use `sandyard prove --ten --yes`."));
     }
-    let _ = write!(err, "\nStart? Type \"yes\" to confirm: ");
-    let _ = err.flush();
     // SAFETY: takes a plain number. What was typed before the question is no answer to it.
     unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    let _ = write!(err, "\nStart? Type \"yes\" to confirm: ");
+    let _ = err.flush();
     let mut answer = String::new();
     let read = io::stdin().lock().read_line(&mut answer);
     match read.is_ok() && answer.trim() == "yes" {
