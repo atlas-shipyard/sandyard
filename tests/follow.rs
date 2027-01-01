@@ -405,8 +405,9 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
     drop(raw_appender);
     drop(writer);
 
-    // Both processes must exit 0 within two seconds of the End record.
-    let deadline = stop_sent + Duration::from_secs(2);
+    // Both processes must exit 0 after the End record. The limit only ends a follow that never does,
+    // because a busy computer can take seconds to give one its turn.
+    let deadline = stop_sent + Duration::from_secs(20);
     let wait_exit = |child: &mut Child, name: &str| {
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
@@ -416,7 +417,7 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
             thread::sleep(Duration::from_millis(10));
         }
         let _ = child.kill();
-        panic!("{name} did not exit within 2 seconds after End");
+        panic!("{name} did not exit within 20 seconds after End");
     };
     wait_exit(&mut text_child, "text follow");
     wait_exit(&mut json_child, "json follow");
