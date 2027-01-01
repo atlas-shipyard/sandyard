@@ -838,6 +838,32 @@ class NothingFound(unittest.TestCase):
             found += [(file, line) for line in hiding((parts.ROOT / file).read_text(encoding="utf-8"))]
         self.assertEqual(found, [], "use tests/ci/none.sh, or keep the exit code")
 
+    def test_the_packages_get_a_time_limit_and_one_second_try(self):
+        [step] = [one for one in STEPS if one["name"] == "Install the packages"]
+        self.assertEqual(step["run"].count("timeout -k 10 300 "), 1)
+        script = step["run"].replace("timeout -k 10 300 ", "timeout -k 1 1 ")
+
+        def tried(*ends):
+            """How often apt-get was asked to install, and whether the step was green. Each end is for one try."""
+            with tempfile.TemporaryDirectory() as folder:
+                programs = {"sudo": 'exec "$@"', "dpkg": "true", "dpkg-query": "true", "apt-get": f"""
+                    [ "$1" = install ] || exit 0
+                    echo >>{folder}/tries
+                    case $(sed -n "$(wc -l <{folder}/tries)p" {folder}/ends) in fine) ;; red) exit 100 ;; *) sleep 60 ;; esac"""}
+                for name, text in programs.items():
+                    file = Path(folder, name)
+                    file.write_text(f"#!/bin/bash\n{text}\n", encoding="utf-8")
+                    file.chmod(0o755)
+                Path(folder, "ends").write_text("".join(f"{end}\n" for end in ends), encoding="utf-8")
+                done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, env={"PATH": f"{folder}:/usr/bin:/bin"}, timeout=30)
+                return len(Path(folder, "tries").read_text(encoding="utf-8")), done.returncode == 0
+        self.assertEqual(tried("fine"), (1, True))
+        self.assertEqual(tried("hangs", "fine"), (2, True))
+        self.assertEqual(tried("red", "fine"), (2, True))
+        self.assertEqual(tried("red", "red", "fine"), (2, False))
+        self.assertEqual(tried("hangs", "hangs", "fine"), (2, False))
+
     def test_ci_keeps_source_lines_in_smaller_test_binaries(self):
         self.assertEqual(ENV.get("CARGO_PROFILE_TEST_DEBUG"), "line-tables-only")
 
