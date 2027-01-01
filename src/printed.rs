@@ -574,6 +574,44 @@ mod tests {
     fn a_switch_to_a_branch_beginning_with_a_dash_puts_it_after_the_end_of_options() {
         assert_eq!(git_switch("-x"), "git switch --no-overwrite-ignore -- -x");
         assert_eq!(git_switch("main"), "git switch --no-overwrite-ignore main");
+        // Git itself takes the printed line. The control: the old line without `--` is refused.
+        // A fork can keep the lock of another test's yard until exec.
+        let _guard = crate::yards::FORK_GUARD.read().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let git = |words: &[&str]| {
+            std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-C", dir.path().to_str().unwrap()])
+                .args(words)
+                .output()
+                .unwrap()
+        };
+        let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        assert!(
+            git(&[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat())
+                .status
+                .success()
+        );
+        assert!(
+            git(&["update-ref", "refs/heads/-x", "HEAD"])
+                .status
+                .success()
+        );
+        let line = in_project_path(dir.path(), || git_switch("-x"));
+        let words: Vec<_> = line.split_whitespace().collect();
+        assert_eq!(
+            words[..3],
+            ["git", "-C", dir.path().to_str().unwrap()],
+            "{line}"
+        );
+        let old = git(&["switch", "--no-overwrite-ignore", "-x"]);
+        assert!(!old.status.success(), "{old:?}");
+        let switched = git(&words[3..]);
+        assert!(switched.status.success(), "{switched:?}");
+        let head = git(&["symbolic-ref", "HEAD"]);
+        assert_eq!(String::from_utf8(head.stdout).unwrap(), "refs/heads/-x\n");
     }
 
     #[test]
