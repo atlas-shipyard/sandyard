@@ -467,6 +467,8 @@ fn memory_that_is_held_outside_comes_first() {
     let held = hold_memory(available - 620);
     let answers = late.answers();
     drop(held);
+    // The next test needs this memory, and some of it can come back after the program has ended.
+    wait_for_memory(usable_before);
     assert_eq!(words(&answers)[0], "invalid");
     assert_eq!(words(&answers)[1], "not tested");
     let why = &answers[0].1;
