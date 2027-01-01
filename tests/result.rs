@@ -1934,11 +1934,13 @@ impl Day {
                 .current_dir(&self.project);
             let branch = self.project.join(".git/refs/heads/main");
             let is_there = || fs::read_to_string(&branch).is_ok_and(|now| now.trim() == tip);
+            // Git moves the branch first, and removes this one only after that.
+            let lock = self.project.join(".git/HEAD.lock");
             let note = self.layout().copy_meta_file;
             let earlier = yards::read_copy_metadata(&note).unwrap().last_landing;
             assert!(earlier.is_some(), "a record to compare with");
             kill_landing(land, &note, |note| {
-                note.landing_started.is_some() && (!has_merged || is_there())
+                note.landing_started.is_some() && (!has_merged || is_there() && !lock.exists())
             });
             let note = yards::read_copy_metadata(&note).unwrap();
             if note.landing_started.is_none() {
@@ -1950,6 +1952,8 @@ impl Day {
                 );
                 return tip;
             } else {
+                // No Git is running, so this does what `land` says about a lock that is left.
+                let _ = fs::remove_file(&lock);
                 self.must(&["land"]);
                 self.is_not_known("another moment");
             }
