@@ -833,6 +833,17 @@ fn write_push_config(paths: &SandyardPaths, project_id: &str, grant_id: &str) {
     write_settings(paths, project_id, APP_ID, &[]);
 }
 
+/// Changes a file of the push settings or keys by hand, under the lock that Sandyard itself takes for that. A route
+/// looks at them four times a second while a request is open, and waits for this lock. Without it the look can
+/// meet a file that is empty or just replaced, and the request ends as if its permission were gone.
+fn change_store(paths: &SandyardPaths, change: impl FnOnce() -> io::Result<()>) {
+    let store = File::open(paths.yards_dir.with_file_name("push")).unwrap();
+    store.lock().unwrap();
+    let changed = change();
+    store.unlock().unwrap();
+    changed.unwrap();
+}
+
 /// The push settings alone, on for each yard but `off`. The number of the permission stays.
 fn write_settings(paths: &SandyardPaths, project_id: &str, app_id: u64, off: &[&str]) {
     let dir = paths.yards_dir.parent().unwrap().join("push/projects");
@@ -857,7 +868,9 @@ fn write_settings(paths: &SandyardPaths, project_id: &str, app_id: u64, off: &[&
         .unwrap();
     file.write_all(&serde_json::to_vec(&config).unwrap())
         .unwrap();
-    fs::rename(new, dir.join(format!("{project_id}.json"))).unwrap();
+    change_store(paths, || {
+        fs::rename(new, dir.join(format!("{project_id}.json")))
+    });
 }
 
 /// The route process of a run with the Git route of `yard-1`, and a proxy on this computer's
@@ -2635,7 +2648,8 @@ fn a_busy_chip_at_a_renewal_leaves_the_token_of_a_push_on_its_way_alone() {
     let secrets = paths.yards_dir.with_file_name("secrets");
     let key = secrets.join(format!("github-app.app.{APP_ID}"));
     let stored = fs::read(&key).unwrap();
-    fs::write(&key, "sandyard-secret-v1:systemd-creds\nbm90aGluZw==\n").unwrap();
+    let broken = "sandyard-secret-v1:systemd-creds\nbm90aGluZw==\n";
+    change_store(&paths, || fs::write(&key, broken));
     let (status, said) = guard.raw(&refs_request(), &[]);
     assert_eq!(status, 403, "{said}");
     assert!(said.contains("sandyard: refused: yard-busy"), "{said}");
@@ -2648,7 +2662,7 @@ fn a_busy_chip_at_a_renewal_leaves_the_token_of_a_push_on_its_way_alone() {
     assert_eq!(status, 200, "{said}");
     assert_eq!(fake.refs(OWNER_REPO)[reference], main);
     // The chip is free again, and the next request gets its new token.
-    fs::write(&key, stored).unwrap();
+    change_store(&paths, || fs::write(&key, stored));
     assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
     assert_eq!(fake.state.tokens().len(), 2);
 }
@@ -3334,9 +3348,9 @@ fn push_off_during_tls_handshake_stops_the_request() {
     let seen_before = fake.state.seen().len();
 
     // Remove the config right as the next TCP connection reaches the fake, before TLS completes.
-    let cfg_for_hook = cfg_path.clone();
+    let (cfg_for_hook, paths_for_hook) = (cfg_path.clone(), paths.clone());
     *fake.state.on_next_tls.lock().unwrap() = Some(Box::new(move || {
-        fs::remove_file(&cfg_for_hook).unwrap();
+        change_store(&paths_for_hook, || fs::remove_file(&cfg_for_hook));
     }));
 
     let (head, body) = (
@@ -3378,9 +3392,12 @@ fn push_off_while_minting_token_refuses_and_revokes() {
     let guard = Guard::start(&paths, &project_id);
     let cfg_path = push_cfg_path(&paths, &project_id);
 
-    let cfg_for_hook = cfg_path.clone();
+    let (cfg_for_hook, paths_for_hook) = (cfg_path.clone(), paths.clone());
     *fake.state.on_mint.lock().unwrap() = Some(Arc::new(move || {
-        let _ = fs::remove_file(&cfg_for_hook);
+        change_store(&paths_for_hook, || {
+            let _ = fs::remove_file(&cfg_for_hook);
+            Ok(())
+        });
     }));
 
     let req = format!(
@@ -3482,7 +3499,7 @@ fn push_off_mid_body_stops_content_length_and_chunked_pushes() {
         let whole: Vec<_> = seen[seen_before..].iter().map(|s| &*s.path).collect();
         assert_eq!(whole, [mint], "{branch}: the push is not whole yet");
 
-        fs::remove_file(&cfg_path).unwrap();
+        change_store(&paths, || fs::remove_file(&cfg_path));
 
         if chunked {
             write!(tcp, "{:x}\r\n", rest.len()).unwrap();
