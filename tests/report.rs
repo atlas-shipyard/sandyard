@@ -1189,8 +1189,17 @@ fn every_end_of_a_link_is_what_the_system_finds() {
     {
         let name = format!("l{n}");
         link(p, &name, if to == "itself" { &name } else { to });
-        // The control: this is what the system does with the same link.
-        assert_eq!(text_at(p, &name), read, "{to}");
+        // The control: this is what the system does with the same link. Linux before 7.4 can count the
+        // links of a way twice when it has to walk it again, for example because something was mounted
+        // meanwhile, and then it calls 40 links a loop. So a loop that is not expected is asked again.
+        let mut found = text_at(p, &name);
+        for _ in 0..100 {
+            if found == read || !found.starts_with("filesystem loop") {
+                break;
+            }
+            found = text_at(p, &name);
+        }
+        assert_eq!(found, read, "{to}");
         let head = commit(p, to.get(..60).unwrap_or(to));
         // Compared with the base alone, and only this link.
         let found = risk(&read_range(p, &base, &head), ExternalSymlink, &name);
