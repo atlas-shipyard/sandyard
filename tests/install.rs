@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use sandyard::check::check_supported_system;
+use sandyard::check::{ARM64_SUPPORTED, SystemFacts, check_system_with};
 use sandyard::conda::{
     PIXI_AARCH64_BINARY_SHA256, PIXI_ARCHIVE_NAME, PIXI_BINARY_SHA256, PIXI_REQUIRED_VERSION,
     PIXI_X86_64_BINARY_SHA256,
@@ -36,7 +36,6 @@ use sandyard::nono::{
     NONO_AARCH64_BINARY_SHA256, NONO_ARCHIVE_NAME, NONO_BINARY_SHA256, NONO_REQUIRED_VERSION,
     NONO_X86_64_BINARY_SHA256,
 };
-use sandyard::types::ProbeStatus;
 use sandyard::wall::open_root_dir;
 use tempfile::TempDir;
 
@@ -1447,6 +1446,14 @@ fn every_spelling_of_ubuntu_is_sent_to_setup() {
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let os_release = dir.path().join("os-release");
+    // The stand-ins above are those of a PC, so Sandyard is asked about a PC too. On Arm64 it accepts
+    // fewer systems, and tests/systems.tsv has those.
+    let pc = SystemFacts {
+        arch: "x86_64",
+        pointer_bits: 64,
+        page_size: 4096,
+        arm64_supported: ARM64_SUPPORTED,
+    };
     for text in [
         "ID=ubuntu\nVERSION_ID=24.04",
         "ID=\"ubuntu\"\nVERSION_ID=\"24.04\"",
@@ -1457,9 +1464,9 @@ fn every_spelling_of_ubuntu_is_sent_to_setup() {
         "ID=ubuntu\nVERSION_ID=22.04",
     ] {
         fs::write(&os_release, text).unwrap();
-        let (supported, accepted) = match check_supported_system(&os_release).status {
-            ProbeStatus::Pass { detail } => (true, detail.starts_with("ubuntu ")),
-            _ => (false, false),
+        let (supported, accepted) = match check_system_with(&os_release, pc) {
+            Ok(detail) => (true, detail.starts_with("ubuntu ")),
+            Err(_) => (false, false),
         };
         let sent = Command::new("/bin/sh")
             .arg("-c")
@@ -5211,7 +5218,7 @@ fn a_full_disk_leaves_the_old_version() {
         "remount,size=32m",
         disk.to_str().unwrap(),
     ]));
-    ok(home.install(home.base().join("zeros").join(ARCHIVE)));
+    ok(home.install(home.base().join("zeros").join(RELEASE_ARCHIVE)));
 }
 
 #[test]

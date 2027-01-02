@@ -4,7 +4,7 @@
 #
 # They run for each pull request to main, for a push to main, and when a person asks for a branch:
 # `gh workflow run parts.yml --ref BRANCH`. With `-f system=ubuntu-26.04` it runs on that release. Its answer
-# has a name of its own, so it never stands for the one of 24.04.
+# has a name of its own, so it never stands for the one of 24.04. arm64.yml calls them for a computer with Arm64.
 #
 # Anybody can open a pull request, and its code runs here before a person has read it. So it gets a token that can
 # only read, no secret and no cache. Keep the event `pull_request`. `pull_request_target` and `workflow_run` would
@@ -23,6 +23,12 @@ on:
         type: choice
         options: [ubuntu-24.04, ubuntu-26.04]
         default: ubuntu-24.04
+  workflow_call:
+    inputs:
+      system:
+        description: The name of GitHub's computer.
+        type: string
+        required: true
 
 permissions:
   contents: read

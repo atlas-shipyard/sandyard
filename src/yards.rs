@@ -4530,6 +4530,14 @@ pub(crate) mod tests {
         lock
     }
 
+    /// The calls with which a cleanup removes files and folders and makes a folder writable. Arm64 has
+    /// only the newer ones. There `unlinkat` removes both, and a wrong name would stop nothing.
+    pub(crate) const CLEANUP_CALLS: &[&str] = if cfg!(target_arch = "aarch64") {
+        &["unlinkat", "fchmodat"]
+    } else {
+        &["unlink", "rmdir", "chmod"]
+    };
+
     pub(crate) fn outside(root: &Path) -> PathBuf {
         let outside = root.join("outside");
         fs::create_dir(&outside).unwrap();
@@ -4614,7 +4622,7 @@ pub(crate) mod tests {
         let paths = SandyardPaths::with_base(&root);
         let outside = outside(&root);
         let mut kills = Vec::new();
-        for call in ["unlink", "rmdir", "chmod"] {
+        for call in CLEANUP_CALLS {
             for when in 1.. {
                 assert!(when < 50, "{call} never ends");
                 let run = RunId::new(format!("{call}-{when}")).unwrap();

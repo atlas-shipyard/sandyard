@@ -1,0 +1,31 @@
+# The parts of ci.yml on GitHub's computers with an Arm64 processor. Sandyard does not support Arm64 yet, and this
+# shows whether the protections and the tests hold there. The steps are only in ci.yml, and parts.yml runs them.
+#
+# It runs when a person asks for it, `gh workflow run arm64.yml --ref BRANCH`, and for a pull request to main that
+# changes how these checks run. As parts.yml, it gets a token that can only read, and no secret.
+name: CI on Arm64
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/arm64.yml
+      - .github/workflows/parts.yml
+      - .github/workflows/ci.yml
+      - tests/ci/parts.py
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    name: Arm64
+    # One job of parts.yml reads earlier runs, only for a push to main. It never runs here, but GitHub refuses the
+    # whole call without this right.
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/parts.yml
+    with:
+      system: ubuntu-24.04-arm

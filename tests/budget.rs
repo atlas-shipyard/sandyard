@@ -2,7 +2,10 @@
 mod helpers;
 use helpers::{
     failpoints::*,
-    memory::{everything_is_written, free_mib, outside_leaves, wait_for_memory},
+    memory::{
+        everything_is_written, free_mib, most_available, outside_leaves, stays_below,
+        wait_for_memory,
+    },
     owner::{Owner, end, shared_cpu_max, unit},
     terminal::Guard,
 };
@@ -785,12 +788,28 @@ fn a_yard_does_not_start_where_the_watch_would_soon_end_one() {
     let start = || end(&mut yard(&owner, "late", &[], "echo > ~/started; echo in"));
     everything_is_written();
     let (_, usable_before) = free_mib();
-    let outside = outside_leaves(line - 64);
-    let refused = start();
+    // Free memory moves by itself, sometimes by some hundred MiB. So this is a quarter below the line, and
+    // stays there for a while before the start. `a_start_needs_as_much_as_the_watch_leaves_to_the_computer`
+    // in src/budget.rs tries the line itself.
+    let leaves = line / 4 * 3;
+    let mut outside = outside_leaves(leaves);
+    let before = stays_below(leaves + 64, &mut outside);
+    let ((code, out, err), most) = most_available(start);
+    let holder = outside.0.try_wait().unwrap();
     drop(outside);
-    let (code, out, err) = refused;
-    assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""), "{err}");
+    // With `most` below the line, a start is a fault of Sandyard. With more, the computer did not keep still.
+    let numbers = format!(
+        "a start needs {line} MiB, available were {before} MiB before it and at most {most} MiB during it, \
+         the end of the program outside: {holder:?}"
+    );
+    println!("{numbers}");
+    let expected = (Some(REFUSAL_EXIT_CODE), "");
+    assert_eq!((code, &*out), expected, "{numbers}\n{err}");
     assert!(err.contains("refused: shared-limit-exceeded"), "{err}");
+    // Sandyard has read no more than there was.
+    let (_, read) = err.split_once("This computer has ").expect(&err);
+    let read = read.split(' ').find_map(|word| word.parse::<u64>().ok());
+    assert!(read.unwrap() <= most + 32, "{numbers}\n{err}");
     let words =
         format!("a start needs {line} MiB. With less, Sandyard may soon have to end a yard.");
     assert!(err.contains(&words), "{words}\n{err}");

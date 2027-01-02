@@ -1148,6 +1148,8 @@ fn the_exit_code_and_the_record_are_there_after_the_end() {
 const TAKE: &str = r#"
 import ctypes, glob, os, signal, socket, subprocess, sys, tempfile
 libc = ctypes.CDLL(None, use_errno=True)
+# Each processor has its own number for this call. On another one, this ends with an error.
+PTRACE = {'x86_64': 101, 'aarch64': 117}[os.uname().machine]
 def attempt(name, action):
     try:
         action()
@@ -1167,7 +1169,7 @@ def take(pid):
         attempt(f'open {number}', lambda: os.open(f'/proc/{pid}/fd/{number}', os.O_WRONLY))
     attempt('memory', lambda: os.open(f'/proc/{pid}/mem', os.O_RDWR))
     attempt('pidfd_getfd', lambda: call(438, os.pidfd_open(pid), 2, 0))
-    attempt('debug', lambda: call(101, 16, pid, 0, 0))
+    attempt('debug', lambda: call(PTRACE, 16, pid, 0, 0))
     attempt('stop', lambda: os.kill(pid, signal.SIGSTOP))
     attempt('kill', lambda: os.kill(pid, signal.SIGKILL))
 if sys.argv[1] == 'own':
@@ -1734,6 +1736,8 @@ if not only_stdio:
             extra_targets.append((x, str(e)))
 import ctypes, errno
 libc = ctypes.CDLL(None, use_errno=True)
+# Each processor has its own number for this call. On another one, this ends with an error.
+PTRACE = {'x86_64': 101, 'aarch64': 117}[os.uname().machine]
 def call(*args):
     rc = libc.syscall(*args)
     if rc < 0:
@@ -1774,7 +1778,7 @@ attempt('parent_mem', lambda: os.close(os.open(f'/proc/{ppid}/mem', os.O_RDONLY)
 attempt('pidfd_getfd', lambda: os.close(call(438, os.pidfd_open(ppid, 0), 0, 0)))
 # PTRACE_SEIZE needs the same right as PTRACE_ATTACH and does not stop the parent. After an attach,
 # a parent whose child ended too early stayed stopped, and the test never ended (seen on Debian 13).
-attempt('ptrace', lambda: call(101, 0x4206, ppid, 0, 0))
+attempt('ptrace', lambda: call(PTRACE, 0x4206, ppid, 0, 0))
 if len(sys.argv) > 2 and sys.argv[2] == 'hold':
     print('ready', flush=True)
     sys.stdin.read(1)

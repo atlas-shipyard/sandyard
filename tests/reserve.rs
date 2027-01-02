@@ -299,12 +299,15 @@ fn a_process_must_end_only_after_the_order() {
 #[test]
 fn a_process_has_ended_only_when_none_of_its_threads_works() {
     // The first thread of the second one ends alone, with the system call for that.
-    let half = "import ctypes, threading, time
+    let half = format!(
+        "import ctypes, threading, time
 threading.Thread(target=time.sleep, args=(60,)).start()
-ctypes.CDLL(None).syscall(60, 0)";
+ctypes.CDLL(None).syscall({}, 0)",
+        libc::SYS_exit
+    );
     for words in [
         &["/usr/bin/sleep", "60"][..],
-        &["/usr/bin/python3", "-c", half],
+        &["/usr/bin/python3", "-c", &half],
     ] {
         let mut child = Command::new(words[0]).args(&words[1..]).spawn().unwrap();
         let pid = child.id() as i32;

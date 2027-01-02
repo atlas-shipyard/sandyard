@@ -1606,8 +1606,10 @@ fn a_second_mount_of_the_home_is_no_project() {
     let program = Path::new(env!("CARGO_BIN_EXE_sandyard"));
     let run = |mounted: &Path, home: &Path| {
         let mut wall = Command::new("/usr/bin/bwrap");
+        // Every computer has the last file. On Arm64 Sandyard reads it before it looks at the project.
         let system = "--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
-             --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --clearenv";
+             --symlink usr/lib64 /lib64 --proc /proc --dev /dev --tmpfs /tmp --clearenv \
+             --ro-bind /etc/os-release /etc/os-release";
         wall.args(system.split_whitespace());
         wall.args(["--setenv", "HOME"]).arg(home);
         for (name, folder) in [
