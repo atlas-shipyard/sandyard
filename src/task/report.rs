@@ -433,6 +433,7 @@ pub(crate) fn build_report(
     outcome: &SandyardResult<RunOutcome>,
     outcome_from_log: bool,
     was_asked: bool,
+    asked_by_the_end: u64,
 ) -> TaskReport {
     let log_facts = match (&run, &yard) {
         (Some(run_id), Some(yard_id)) => read_verified_log(paths, run_id, yard_id),
@@ -460,8 +461,14 @@ pub(crate) fn build_report(
             start_facts: start_facts.clone(),
             stop_facts: stop_facts.clone(),
         };
-        offline::task_facts(paths, yard_id, &project.worktree_root, query)
-            .unwrap_or_else(|_| TaskWorkFacts::not_known())
+        offline::task_facts(
+            paths,
+            yard_id,
+            &project.worktree_root,
+            query,
+            asked_by_the_end,
+        )
+        .unwrap_or_else(|_| TaskWorkFacts::not_known())
     } else {
         TaskWorkFacts::not_known()
     };
@@ -749,6 +756,36 @@ pub(crate) fn extract_run_end(
     }
 }
 
+/// Whether a started run's log is missing (`blocked_connections` is `None`), so
+/// `blocked_connections_more` must be `true`. Returns `false` when the run never started
+/// (no run ID, pre-start refusal, `not-started`, or stopped before starting) or when the log
+/// was read (including a complete log with 0 blocked connections).
+pub(crate) fn missing_log_after_start(
+    has_run: bool,
+    has_start_marker: bool,
+    outcome: &SandyardResult<RunOutcome>,
+    was_asked: bool,
+    kind: RunEndKind,
+    log: &VerifiedLogFacts,
+) -> bool {
+    if !has_run || log.blocked_connections.is_some() || kind == RunEndKind::NotStarted {
+        return false;
+    }
+    match outcome {
+        Ok(RunOutcome::Refused(_)) => false,
+        Ok(RunOutcome::Finished(end))
+            if matches!(
+                end.reason,
+                EndReason::StartRefused | EndReason::CommandNotStarted
+            ) =>
+        {
+            false
+        }
+        Err(_) if was_asked && log.started_at.is_none() && !has_start_marker => false,
+        _ => true,
+    }
+}
+
 /// Pure assembly function so every combination of outcome, log, work facts, and comparison numbers
 /// can be verified directly in unit tests.
 #[allow(clippy::too_many_arguments)]
@@ -801,6 +838,15 @@ pub(crate) fn assemble_report(
         (Some(start), Some(stop)) => stop.unix_ms().checked_sub(start.unix_ms()),
         _ => None,
     };
+    let blocked_connections_more = log.blocked_connections_more
+        || missing_log_after_start(
+            run.is_some(),
+            start_commit.is_some(),
+            outcome,
+            was_asked,
+            kind,
+            log,
+        );
 
     TaskReport {
         yard,
@@ -817,7 +863,7 @@ pub(crate) fn assemble_report(
         files_changed,
         not_committed,
         blocked_connections: log.blocked_connections,
-        blocked_connections_more: log.blocked_connections_more,
+        blocked_connections_more,
         other_yards,
     }
 }
@@ -1876,6 +1922,180 @@ mod tests {
                 uncertain.not_committed
             ),
             (None, None, None)
+        );
+    }
+
+    #[test]
+    fn finished_task_and_test_with_missing_log_set_blocked_connections_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        crate::folders::ensure_private_dir(&paths.logs_dir).unwrap();
+
+        let yard = YardId::new("yard-1").unwrap();
+        let run = RunId::new("run-missing-log").unwrap();
+        let ok_end = Ok(run_end(EndReason::CommandExited, Some(0), None));
+
+        // 1. Controls: never-started runs (`not-started`, refused-as-stopped, refused-as-limit,
+        //    or no run ID) keep `blocked_connections_more: false` when no log file exists.
+        let missing_log = read_verified_log(&paths, &run, &yard);
+        for (run_opt, outcome) in [
+            (
+                None,
+                Err(Refusal::new(
+                    RefusalKind::NotAGitRepository,
+                    "no repository",
+                )),
+            ),
+            (
+                Some(run.clone()),
+                Ok(RunOutcome::Refused(Refusal::with_code(
+                    RefusalKind::InternalError,
+                    "stopped",
+                    "stopped before start",
+                ))),
+            ),
+            (
+                Some(run.clone()),
+                Ok(RunOutcome::Refused(Refusal::with_code(
+                    RefusalKind::DiskReserveLow,
+                    "disk-reserve-low",
+                    "low disk before start",
+                ))),
+            ),
+            (
+                Some(run.clone()),
+                Ok(run_end(EndReason::CommandNotStarted, None, None)),
+            ),
+        ] {
+            let task_r = assemble_report(
+                Some(yard.clone()),
+                run_opt.clone(),
+                None,
+                &outcome,
+                false,
+                false,
+                &missing_log,
+                StopSignal::Unavailable,
+                TaskWorkFacts::not_known(),
+                None,
+            );
+            assert!(
+                !task_r.blocked_connections_more,
+                "unstarted task must keep blocked_connections_more=false: {task_r:?}"
+            );
+            let (test_r, _, _) = crate::test::report::build_test_report(
+                &paths,
+                Some(yard.clone()),
+                run_opt,
+                None,
+                None,
+                &outcome,
+                false,
+                false,
+            );
+            assert!(
+                !test_r.blocked_connections_more,
+                "unstarted test must keep blocked_connections_more=false: {test_r:?}"
+            );
+        }
+
+        // 2. Control: a read, complete log with zero blocked connections keeps
+        //    `blocked_connections: Some(0)` and `blocked_connections_more: false`.
+        let clean_run = RunId::new("run-clean-empty-blocks").unwrap();
+        let mut writer = crate::log::open_run_log(&paths, &clean_run).unwrap();
+        crate::log::record_event(
+            &mut writer,
+            LogEvent::Start {
+                time: Timestamp::from_unix_ms(1_000),
+                run_id: clean_run.clone(),
+                yard: yard.clone(),
+                preset: None,
+                version: "0.10.0".into(),
+                allowed_servers: vec![],
+                limits: YardLimits::default(),
+                worktree_id: None,
+                shared_cpu_quota_percent: None,
+                rules_checksum: "0".repeat(64),
+            },
+        )
+        .unwrap();
+        crate::log::record_event(
+            &mut writer,
+            LogEvent::End {
+                time: Timestamp::from_unix_ms(2_000),
+                reason: EndReason::CommandExited,
+                memory_cause: None,
+                memory_unwritten: None,
+                exit_code: Some(0),
+                nono_audit: NonoAuditStatus::Intact,
+            },
+        )
+        .unwrap();
+        drop(writer);
+        let clean_log = read_verified_log(&paths, &clean_run, &yard);
+        let clean_task = assemble_report(
+            Some(yard.clone()),
+            Some(clean_run.clone()),
+            Some("1111111111111111111111111111111111111111"),
+            &ok_end,
+            false,
+            false,
+            &clean_log,
+            StopSignal::Unavailable,
+            work_with(Some(1), Some(1)),
+            None,
+        );
+        assert_eq!(clean_task.blocked_connections, Some(0));
+        assert!(!clean_task.blocked_connections_more);
+        let (clean_test, _, _) = crate::test::report::build_test_report(
+            &paths,
+            Some(yard.clone()),
+            Some(clean_run),
+            None,
+            None,
+            &ok_end,
+            false,
+            false,
+        );
+        assert_eq!(clean_test.blocked_connections, Some(0));
+        assert!(!clean_test.blocked_connections_more);
+
+        // 3. Finished `sandyard task` and `sandyard test --json` with a missing log file must set
+        //    `blocked_connections: None` and `blocked_connections_more: true`.
+        let task_report = assemble_report(
+            Some(yard.clone()),
+            Some(run.clone()),
+            Some("1111111111111111111111111111111111111111"),
+            &ok_end,
+            false,
+            false,
+            &missing_log,
+            StopSignal::Unavailable,
+            work_with(Some(1), Some(1)),
+            None,
+        );
+        assert_eq!(task_report.end, TaskEnd::WithCommits);
+        assert_eq!(task_report.blocked_connections, None);
+
+        let (test_report, _, _) = crate::test::report::build_test_report(
+            &paths,
+            Some(yard),
+            Some(run),
+            None,
+            None,
+            &ok_end,
+            false,
+            false,
+        );
+        assert_eq!(test_report.end, crate::test::report::TestEnd::ExitedZero);
+        assert_eq!(test_report.blocked_connections, None);
+
+        assert!(
+            task_report.blocked_connections_more && test_report.blocked_connections_more,
+            "missing log on finished run must set blocked_connections_more: true \
+             (task={}, test={})",
+            task_report.blocked_connections_more,
+            test_report.blocked_connections_more
         );
     }
 }

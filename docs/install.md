@@ -167,6 +167,19 @@ sandyard run --dry-run -- /usr/bin/true
 
 A preview shows the plan and reserves nothing (`/usr/bin/true` does nothing and exits `0`). The real start checks the protections and available resources again. To try it, run `sandyard run -- /usr/bin/true`. On success it exits `0` and leaves a stopped yard. Use `sandyard ls` to see its name.
 
+## Going back to 0.9
+
+Install 0.9 with `sh install.sh https://github.com/atlas-shipyard/sandyard/releases/download/v0.9.0/sandyard-x86_64-linux.tar.gz` (without an address, `install.sh` takes the latest release), and on Ubuntu run `sandyard setup`: until then no yard starts. 0.10 saves nothing that 0.9 does not know, so your yards, settings, logs and test records stay as they are. But you lose this:
+
+- **A key route of 0.9 does not refuse a method named in the query or an answer `206 Partial Content`, and it passes on the headers `Range` and `If-Range`.** 0.9 also puts a key in `Accept-Encoding`, `Range`, `If-Range` or `_http_method` when its binding names that header.
+- In a running live yard, 0.9's `allow` can open a server even while a stored key of this project, or of no project, is bound to it.
+- At the key prompt of `sandyard key add` and `sandyard model add` with `--key`, Ctrl-D after typed text stores that text as the key.
+- In 0.9, a file of another key with a second link stops `sandyard key revoke` and `sandyard key rm`.
+- 0.9 refuses a limit with a space before its unit, such as `memory = "6 GiB"`, and then starts no yard with these rules. Write `"6GiB"`, which both take.
+- 0.9's `prune` can offer a command that deletes an old copy that can hold the last copy of a delivery.
+- In an Oh My Pi yard, 0.9's `admit` does not check the files that the preset protects, such as `AGENTS.md`.
+- 0.9 has no `compare`.
+
 ## Going back to 0.8
 
 Install 0.8 with `sh install.sh https://github.com/atlas-shipyard/sandyard/releases/download/v0.8.0/sandyard-x86_64-linux.tar.gz` (without an address, `install.sh` takes the latest release), and on Ubuntu run `sandyard setup`: until then no yard starts. 0.9 saves nothing that 0.8 does not know, so your yards, settings, logs and test records stay as they are. But you lose this:
@@ -227,7 +240,7 @@ To delete a yard for good, do it before you remove Sandyard: in the folder of it
 
 ### Remove everything
 
-This destroys all work in your yards that you have not landed, and your stored keys, sign-ins, settings and logs. Nothing brings them back. First run `sandyard ls`. In the folder of each project that it names, preview each yard with `sandyard delete --dry-run --yard=NAME` before deleting it: `sandyard delete` without `--force` refuses while a yard has commits since its saved base, uncommitted tracked or untracked files, or a checkpoint, but it removes ignored files, files that you gave it with `sandyard admit` and that nobody changed there, the yard's home folder, and commits delivered by `sync` that no branch or tag of yours still holds. Save any ignored or admitted files, files in the yard's home, or delivered commits you still need first. Then run `sandyard delete --yard=NAME` (adding `--force` only after saving anything that made it refuse) until `sandyard ls` lists none. Then remove Sandyard with `sh install.sh --remove`, or on a computer that several people use with `sh install.sh --remove --keep-administrator-files`, and delete its three folders. If you have set `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` to absolute paths, the folders are there instead:
+This destroys all work in your yards that you have not landed, and your stored keys, sign-ins, settings and logs. Nothing brings them back. First run `sandyard ls`. In the folder of each project that it names, preview each yard with `sandyard delete --dry-run --yard=NAME` before deleting it: `sandyard delete` without `--force` refuses while a yard has commits that are not on your branch, uncommitted files, a checkpoint, a landed commit that your branches and tags no longer hold, or the last copy of a commit you gave the yard when your project no longer holds it or Git cannot tell. It removes ignored files, unchanged files from `sandyard admit`, the yard's home folder, and a delivered commit that your project's Git still holds. Save any ignored or admitted files, files in the yard's home, or delivered commits you still need first. Then run `sandyard delete --yard=NAME` (adding `--force` only after saving anything that made it refuse) until `sandyard ls` lists none. Then remove Sandyard with `sh install.sh --remove`, or on a computer that several people use with `sh install.sh --remove --keep-administrator-files`, and delete its three folders. If you have set `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` to absolute paths, the folders are there instead:
 
 ```sh
 rm -rf ~/.config/sandyard ~/.local/state/sandyard ~/.local/share/sandyard
@@ -239,4 +252,39 @@ If you added `~/.local/bin` only for Sandyard, remove the `PATH` line from `~/.b
 set -l i (contains -i ~/.local/bin $fish_user_paths); and set -e fish_user_paths[$i]
 ```
 
-If you switched linger on for Sandyard and need it for nothing else, run `loginctl disable-linger "$(id -u)"` without `sudo` in bash or zsh. A `sandyard prove` that was killed can leave `~/.local/lib/sandyard-prove` and `$XDG_RUNTIME_DIR/sandyard-prove`; delete them too. The services of the runs end with each run, and `sh install.sh --remove` takes away what `sandyard setup` installed. The keys were stored only in the folder `secrets` in `~/.local/share/sandyard`, so also revoke them where you got them, and delete the key of your GitHub App in its settings at GitHub.
+If you switched linger on for Sandyard and need it for nothing else, run `loginctl disable-linger "$(id -u)"` without `sudo` in bash or zsh. The keys were stored only in the folder `secrets` in `~/.local/share/sandyard`, so also revoke them where you got them, and delete the key of your GitHub App in its settings at GitHub.
+
+## Paths that Sandyard creates
+
+An absolute `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `XDG_STATE_HOME` replaces `~/.config`, `~/.local/share` or `~/.local/state`. A relative value counts as not set. `$XDG_RUNTIME_DIR` is usually `/run/user/UID`. Without an absolute `XDG_RUNTIME_DIR`, Sandyard puts its sockets in `~/.local/state/run/sandyard/`, or in `$XDG_STATE_HOME/run/sandyard/`.
+
+| Path | How to get rid of it |
+| --- | --- |
+| `~/.local/bin/sandyard` | `sh install.sh --remove` |
+| `~/.local/lib/sandyard/` | `sh install.sh --remove`. This holds each installed version, with `nono` and `pixi`. |
+| `~/.config/sandyard/` | Delete the folder after Sandyard is removed. It holds `config.toml`. |
+| `~/.local/state/sandyard/logs/` | Delete `~/.local/state/sandyard` after Sandyard is removed. The logs stay when a yard is deleted. |
+| `~/.local/share/sandyard/yards/` | `sandyard delete` for each yard, before you remove Sandyard. |
+| `~/.local/share/sandyard/reviews/` | Goes with the yard. Deleting `~/.local/share/sandyard` also removes work and keys that can lie in that folder. |
+| `~/.local/share/sandyard/secrets/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. Also revoke each key where you got it. |
+| `~/.local/share/sandyard/keys/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/models/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/push/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/approvals/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/denials/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/tests/` | A finished test removes its own folder. A leftover folder under `tests/` can hold work: delete only that leftover, or delete `~/.local/share/sandyard` after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/upgrade/` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `~/.local/share/sandyard/.checkpoint-number` | Delete `~/.local/share/sandyard` only after every yard is deleted and Sandyard is removed. Work, keys or reviews can lie in that folder. |
+| `$XDG_RUNTIME_DIR/sandyard/` | The run removes its sockets. An empty folder can stay until you have logged out everywhere, or until the computer restarts if linger is on. Without an absolute `XDG_RUNTIME_DIR`, the sockets lie in `~/.local/state/run/sandyard/` or `$XDG_STATE_HOME/run/sandyard/`. |
+| `/run/user/UID/sandyard-orders` | The same logout or restart. |
+| `/run/user/UID/sandyard-offline-1.lock` and `sandyard-offline-2.lock` | The same logout or restart. |
+| `/usr/lib/sandyard/` | On Ubuntu, `sh install.sh --remove` runs `sandyard setup --remove`. |
+| `/etc/apparmor.d/sandyard` | The same removal. |
+| `/etc/apparmor.d/.sandyard.old-*` and `/usr/lib/.sandyard.old-*` | `setup --remove` leaves them. Save needed backups first. Delete them yourself. They need `sudo`. |
+| `/etc/apparmor.d/.sandyard.setup` and `/usr/lib/.sandyard.setup` | Retry setup before deleting staging files. They can hold the only old rule. Save needed backups first. |
+| `/run/sandyard-setup.lock` | Goes when the computer restarts. |
+| `~/.local/lib/sandyard-prove/` | `sandyard prove` removes it. After a kill, allow four minutes for proof yards to stop. Rerun prove for cleanup. Inspect any refused folder before deleting it. |
+| `$XDG_RUNTIME_DIR/sandyard-prove/` | The same as the prove folder above. |
+| `~/.local/bin/yard-task` | Delete the file if you installed `yard-task`. |
+| `~/.config/yard-task/` | The `yard-task` script reads this. Delete the folder if you made settings there. |
+| `~/.local/state/yard-task/` | Finish pending tasks and save reports before deleting yard-task state. It holds recovery records too. |

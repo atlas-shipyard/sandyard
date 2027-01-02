@@ -215,7 +215,7 @@ With a key bound to `api.x.ai` (see [keys](keys.md)), Grok works through the key
 
 Start `sandyard run grok` in a terminal. When the yard has no sign-in yet and no key route, Sandyard prints that Grok Build shows a sign-in link that you can open on any computer, and that the agent can read the sign-in and the yard keeps it for next time. Grok Build has not been tried with a real account yet (only stand-ins were used). The sign-in file is `.grok/auth.json` in the home of the yard. It stays in the yard, and nothing is taken from your own home.
 
-Grok takes this sign-in before a key. So when a yard has both a sign-in and a key bound to `api.x.ai`, `sandyard run grok` refuses with `sign-in-and-key` before Grok starts, and says how to keep one of them: delete the sign-in file of the yard, or remove the key with `sandyard key rm NAME`.
+Grok takes this sign-in before a key. So when a yard has both a sign-in and a key bound to `api.x.ai`, `sandyard run grok` refuses with `sign-in-and-key` before Grok starts, and says how to keep one of them: delete the sign-in file of the yard, or end the grant of the key for this project with `sandyard key revoke NAME` (the key stays for your other projects), or start one run without the key with `--skip-key NAME`.
 
 ### Locked
 

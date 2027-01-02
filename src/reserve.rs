@@ -20,7 +20,8 @@ use std::{
 // Keep entry space for logs and cleanup even when every new file is empty.
 // Some filesystems (including btrfs) have no fixed inode pool.
 pub(crate) const MAKE_ROOM: &str = "Free space on this disk. For a shortage of bytes you can also \
-    lower disk_reserve in your rules. For a shortage of file entries, remove unneeded files.";
+    lower disk_reserve under [limits] in ~/.config/sandyard/config.toml or in the rules of the \
+    yard. For a shortage of file entries, remove unneeded files.";
 pub(crate) const FREE_FILES: &str =
     "Free file entries on this disk by removing files you no longer need.";
 pub(crate) const FREE_ENTRIES: u64 = 4096;
@@ -97,6 +98,15 @@ impl Trouble {
 }
 
 pub type OnTrouble = Box<dyn FnOnce(Trouble) + Send>;
+
+/// Whether the check of the disk failed because it measured too little room, and not because it
+/// could not measure or the monitor did not answer. Only [`Trouble::Low`] gives these hints.
+pub(crate) fn measured_low(probe: &ProbeReport) -> bool {
+    matches!(
+        &probe.status,
+        ProbeStatus::Fail { hint: Some(hint), .. } if hint == MAKE_ROOM || hint == FREE_FILES
+    )
+}
 
 fn unavailable(e: io::Error) -> Refusal {
     Refusal::new(
@@ -212,7 +222,7 @@ fn unseen(path: &Path) -> impl Fn(Refusal) -> Refusal + '_ {
 }
 
 /// Whether the trial monitor said what it must. It looks at the disk every few milliseconds.
-fn heard_low(heard: Result<Trouble, mpsc::RecvTimeoutError>) -> SandyardResult<()> {
+pub(crate) fn heard_low(heard: Result<Trouble, mpsc::RecvTimeoutError>) -> SandyardResult<()> {
     match heard {
         Ok(Trouble::Low { .. }) => Ok(()),
         Ok(other) => Err(other.refusal()),

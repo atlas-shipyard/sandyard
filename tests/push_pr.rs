@@ -1994,6 +1994,44 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
             "result-unknown-after-post",
             "HTTP 502",
         ),
+        // A request that timed out or was given up, as with `git push`, and an answer of the
+        // `2xx` kind other than `201`: nothing in them says what became of the pull request.
+        (
+            "http-408-after-post",
+            PullsBehavior::ErrorStatus {
+                status: "408 Request Timeout",
+                body: serde_json::to_vec(&json!({ "message": "timeout" })).unwrap(),
+            },
+            "result-unknown-after-post",
+            "HTTP 408",
+        ),
+        (
+            "http-499-after-post",
+            PullsBehavior::ErrorStatus {
+                status: "499 Client Closed Request",
+                body: Vec::new(),
+            },
+            "result-unknown-after-post",
+            "HTTP 499",
+        ),
+        (
+            "http-200-after-post",
+            PullsBehavior::ErrorStatus {
+                status: "200 OK",
+                body: serde_json::to_vec(&json!({ "number": 7 })).unwrap(),
+            },
+            "result-unknown-after-post",
+            "HTTP 200",
+        ),
+        (
+            "http-202-after-post",
+            PullsBehavior::ErrorStatus {
+                status: "202 Accepted",
+                body: Vec::new(),
+            },
+            "result-unknown-after-post",
+            "HTTP 202",
+        ),
         (
             "malformed-201",
             PullsBehavior::Malformed201,
@@ -2084,6 +2122,31 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
     assert!(
         !rendered.contains("opened") && !rendered.contains("result unknown"),
         "422 control log text: {rendered}"
+    );
+
+    // 4. Control: another refusal of the `4xx` kind (HTTP 403) stays a refusal too.
+    fx.github.clear_requests();
+    fx.github.set_pulls_behavior(PullsBehavior::ErrorStatus {
+        status: "403 Forbidden",
+        body: serde_json::to_vec(&json!({ "message": "Resource not accessible" })).unwrap(),
+    });
+    let (resp, events) = fx.send_raw(valid_http.as_bytes());
+    assert!(
+        resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n")
+            && resp.contains("sandyard: refused: github-error:")
+            && resp.contains("HTTP 403"),
+        "403 control: {resp}"
+    );
+    let rendered = render_log(&events);
+    assert!(
+        rendered.contains(
+            "pull   REFUSED: acme/widget, branch \"agent/yard-1/uncertain\". Why: github-error."
+        ),
+        "403 control log text: {rendered}"
+    );
+    assert!(
+        !rendered.contains("opened") && !rendered.contains("result unknown"),
+        "403 control log text: {rendered}"
     );
 }
 

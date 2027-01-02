@@ -23,7 +23,7 @@ use crate::rules::validate_server_target;
 use crate::task::report::{
     EXIT_COMMAND_FAILED, EXIT_EXITED_ZERO, EXIT_LIMIT, EXIT_NOT_KNOWN, EXIT_NOT_STARTED,
     EXIT_REPORT_WRITE_FAILED, EXIT_STOPPED, LimitKind, RunEndKind, StopSignal, VerifiedLogFacts,
-    extract_run_end, read_verified_log_with_events,
+    extract_run_end, missing_log_after_start, read_verified_log_with_events,
 };
 use crate::types::{
     ConnectionDecision, DEFAULT_LOG_NAME_MAX_CHARS, LogEvent, MemoryCause, Refusal, RunId,
@@ -244,6 +244,8 @@ pub(crate) fn assemble_test_report(
         (Some(start), Some(stop)) => stop.unix_ms().checked_sub(start.unix_ms()),
         _ => None,
     };
+    let blocked_connections_more = log.blocked_connections_more
+        || missing_log_after_start(run.is_some(), false, outcome, was_asked, kind, log);
     TestReport {
         yard,
         run,
@@ -258,7 +260,7 @@ pub(crate) fn assemble_test_report(
         ended_at: log.ended_at,
         duration_ms,
         blocked_connections: log.blocked_connections,
-        blocked_connections_more: log.blocked_connections_more,
+        blocked_connections_more,
         left_out: copy.map(|c| c.left_out),
         from_base: copy.and_then(|c| c.from_base.as_ref().map(FromBaseCounts::from)),
         worth,
@@ -279,7 +281,7 @@ fn memory_cause_words(cause: MemoryCause) -> &'static str {
 }
 
 /// How a test ended, as the end of a sentence. The review shows it again with the same words.
-pub(super) fn end_words(
+pub(crate) fn end_words(
     end: TestEnd,
     limit: Option<LimitKind>,
     memory_cause: Option<MemoryCause>,
@@ -333,7 +335,7 @@ fn format_named(out: &mut String, label: &str, named: &Named) {
 }
 
 /// What the owner has named with `--from-base`, on one line. The review shows it again in the same way.
-pub(super) fn quoted(names: &[String], count: u64) -> String {
+pub(crate) fn quoted(names: &[String], count: u64) -> String {
     let mut quoted: Vec<_> = (names.iter().take(PER_KIND))
         .map(|name| format!("\"{name}\""))
         .collect();

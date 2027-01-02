@@ -3357,6 +3357,20 @@ fn interactive_pty_aborts_on_ctrl_d_inside_paste() {
     check_pty_pastes([(OPEN_PASTE, PasteEnd::Type("\x04\x1b[201~"), CANCELLED)]);
 }
 
+/// Ctrl-D cancels at the key prompt also outside a paste: after typed text, after a whole paste,
+/// and alone, as it does at the prompt of `sandyard push on`. `sandyard model add --key` reads its
+/// key with the same prompt. The control at the end: Enter after the same text stores the key.
+#[test]
+fn interactive_pty_aborts_on_ctrl_d_outside_paste() {
+    check_pty_pastes([
+        ("xQ9t", PasteEnd::Type("\x04"), CANCELLED),
+        ("xQ9t\x04", PasteEnd::Type("mL7Z"), CANCELLED),
+        ("\x1b[200~xQ9t\x1b[201~", PasteEnd::Type("\x04"), CANCELLED),
+        ("\x04", PasteEnd::Type(""), CANCELLED),
+        ("xQ9t", PasteEnd::Type("\n"), "Stored key"),
+    ]);
+}
+
 #[test]
 fn interactive_pty_aborts_on_window_close_without_sighup() {
     check_pty_pastes([("xQ9t", PasteEnd::Close, CANCELLED)]);
@@ -6309,8 +6323,9 @@ fn records_for_different_servers_and_a_grant_without_a_secret_are_refused() {
         assert_eq!(
             grant_err.hint.unwrap_or_default(),
             format!(
-                "Run `sandyard key add nosec --project '{}/bob'\\''s repo' --host HOST --header \
-                 HEADER --path PREFIX` again, or remove it with `sandyard key rm nosec`.",
+                "Run `sandyard key add nosec --project '{}/bob'\\''s repo' --host api.example.com \
+                 --header x-api-key --method POST --path /v1/messages` again, or remove it with \
+                 `sandyard key rm nosec`.",
                 tmp.path().canonicalize().unwrap().display()
             )
         );
@@ -6328,6 +6343,251 @@ fn records_for_different_servers_and_a_grant_without_a_secret_are_refused() {
             load_stored_key(&paths, "nosec").unwrap().projects,
             Some(Vec::new())
         );
+    }
+}
+
+/// A file of another key with the wrong mode or a second link stops neither `key revoke` nor
+/// `key rm` of a key that is sound: both only take rights away. The file itself is still refused
+/// wherever a key is read or given new rights.
+#[test]
+fn another_keys_bad_file_blocks_neither_revoke_nor_rm() {
+    let tmp = target_tempdir();
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let repo_dir = tmp.path().join("repo");
+    let other_dir = tmp.path().join("other");
+    let _repo = init_git_project(&repo_dir);
+    let _other = init_git_project(&other_dir);
+    for damage in ["mode", "link"] {
+        let base = tmp.path().join(format!("bad-{damage}"));
+        mark_as_upgraded(&base);
+        let paths = paths_for_cli_base(&base);
+        for name in ["alpha", "beta", "gamma"] {
+            run_key_add_scoped_with(
+                &paths,
+                &sample_binding(name),
+                std::slice::from_ref(&repo_dir),
+                false,
+                &mut Cursor::new(format!("{name}-fake-secret\n").into_bytes()),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(&no_creds),
+                None,
+            )
+            .unwrap();
+        }
+        let sdir = secrets_dir_path(&paths).unwrap();
+        let beta = sdir.join("api-key.beta");
+        let extra_link = base.join("beta-backup");
+        match damage {
+            "mode" => fs::set_permissions(&beta, Permissions::from_mode(0o644)).unwrap(),
+            _ => fs::hard_link(&beta, &extra_link).unwrap(),
+        }
+        let expected = "expected private single-link regular file (0600)";
+
+        // The bad file is still refused where rights are given or every key is listed.
+        let listed = list_scoped(&paths, SecretScope::ApiKey).unwrap_err();
+        assert_eq!(listed.kind, RefusalKind::UnsafeFolder, "{damage}");
+        assert!(listed.message.contains(expected), "{damage}: {listed:?}");
+        let grant = run_key_grant_change_with(
+            &paths,
+            "alpha",
+            Some(&other_dir),
+            GrantChange::Grant,
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(grant.kind, RefusalKind::UnsafeFolder, "{damage}: {grant:?}");
+        let rm_beta = run_key_rm_with(&paths, "beta", &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            rm_beta.kind,
+            RefusalKind::UnsafeFolder,
+            "{damage}: {rm_beta:?}"
+        );
+        assert!(beta.exists(), "{damage}");
+
+        // Taking rights away from a sound key works all the same.
+        run_key_grant_change_with(
+            &paths,
+            "alpha",
+            Some(&repo_dir),
+            GrantChange::Revoke,
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{damage}: revoke refused: {e:?}"));
+        assert_eq!(
+            load_stored_key(&paths, "alpha").unwrap().projects,
+            Some(Vec::new()),
+            "{damage}"
+        );
+        run_key_rm_with(&paths, "gamma", &mut Vec::new())
+            .unwrap_or_else(|e| panic!("{damage}: rm refused: {e:?}"));
+        assert!(!sdir.join("api-key.gamma").exists(), "{damage}");
+        assert!(
+            !scoped_keys_dir_path(&paths)
+                .unwrap()
+                .join("gamma.json")
+                .exists(),
+            "{damage}"
+        );
+
+        // A folder of secrets that others can read still stops the removal of a sound key.
+        fs::set_permissions(&sdir, Permissions::from_mode(0o755)).unwrap();
+        let open_dir = run_key_rm_with(&paths, "alpha", &mut Vec::new()).unwrap_err();
+        assert_eq!(
+            open_dir.kind,
+            RefusalKind::UnsafeFolder,
+            "{damage}: {open_dir:?}"
+        );
+        assert!(sdir.join("api-key.alpha").exists(), "{damage}");
+        fs::set_permissions(&sdir, Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// A binding that an earlier version stored with a header that `key add` no longer takes, such as
+/// `Range`, stops neither `key ls` nor a start: the start goes on, and the key gives its request
+/// nothing. `key add` with another header repairs it and keeps its projects. The control: a key
+/// with an ordinary header is read the whole time.
+#[test]
+fn a_key_stored_with_a_header_that_is_no_longer_taken_stops_no_start() {
+    let tmp = target_tempdir();
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let proj_dir = tmp.path().join("repo");
+    let project = init_git_project(&proj_dir);
+    let other_dir = tmp.path().join("other");
+    let _other = init_git_project(&other_dir);
+    for header in ["Range", "If-Range", "Accept-Encoding", "_http_method"] {
+        let base = tmp.path().join(format!("old-{header}"));
+        mark_as_upgraded(&base);
+        let paths = paths_for_cli_base(&base);
+        let mut good = sample_binding("good");
+        good.host = "api.other.example.com".to_owned();
+        for binding in [sample_binding("old"), good.clone()] {
+            run_key_add_scoped_with(
+                &paths,
+                &binding,
+                std::slice::from_ref(&proj_dir),
+                false,
+                &mut Cursor::new(b"made-up-key-of-a-test\n".to_vec()),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(&no_creds),
+                None,
+            )
+            .unwrap();
+        }
+        // As the earlier version wrote it.
+        let record = scoped_keys_dir_path(&paths).unwrap().join("old.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        json["header"] = serde_json::Value::from(header);
+        fs::write(&record, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let mut listed = Vec::new();
+        run_key_ls_with(&paths, &mut listed)
+            .unwrap_or_else(|e| panic!("{header}: key ls refused: {e:?}"));
+        let listed = String::from_utf8(listed).unwrap();
+        assert!(
+            listed.contains(&format!(
+                "Key `old` is bound to the header `{header}`, which can no longer carry a key"
+            )) && listed.contains(
+                "sandyard key add old --host api.example.com --header HEADER --method POST \
+                 --path /v1/messages"
+            ),
+            "{header}: {listed}"
+        );
+        let json = run_cli_with_stdin(&base, &["key", "ls", "--json"], b"");
+        let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let states: Vec<_> = json["data"]["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| (k["name"].as_str().unwrap(), k["state"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            states,
+            [("good", "ready"), ("old", "header-not-taken")],
+            "{header}"
+        );
+
+        let rules = Rules {
+            allowed_servers: [&sample_binding("old"), &good]
+                .map(|b| AllowedServer {
+                    host: b.host.clone(),
+                    port: 443,
+                })
+                .to_vec(),
+            ..Rules::default()
+        };
+        let yard = YardId::new("old-header").unwrap();
+        let plan = plan_project_routes(&paths, &project, &yard, &rules, None, &[])
+            .unwrap_or_else(|e| panic!("{header}: the start was refused: {e:?}"));
+        assert!(
+            plan.variables.iter().any(|(n, _)| n == "SANDYARD_KEY_GOOD"),
+            "{header}"
+        );
+        let refused =
+            load_key_for_project_with_creds_bin(&paths, "old", &project.grant_id, &no_creds)
+                .unwrap_err();
+        assert_eq!(
+            refused.kind,
+            RefusalKind::InvalidRules,
+            "{header}: {refused:?}"
+        );
+        load_key_for_project_with_creds_bin(&paths, "good", &project.grant_id, &no_creds)
+            .unwrap_or_else(|e| panic!("{header}: control: {e:?}"));
+
+        // A grant is recorded, and says that it takes effect only after the repair. The control:
+        // the grant of the usable key says nothing of the kind.
+        let note = "No request gets key `old` until it is stored again with another header";
+        for (name, noted) in [("old", true), ("good", false)] {
+            let mut said = Vec::new();
+            run_key_grant_change_with(
+                &paths,
+                name,
+                Some(&other_dir),
+                GrantChange::Grant,
+                &mut said,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{header}: grant {name}: {e:?}"));
+            let said = String::from_utf8(said).unwrap();
+            assert!(said.contains("Granted project"), "{header}: {said}");
+            assert_eq!(
+                said.contains("No request gets key"),
+                noted,
+                "{header}: {said}"
+            );
+            if noted {
+                assert!(said.contains(note), "{header}: {said}");
+                assert!(
+                    said.contains(
+                        "sandyard key add old --host api.example.com --header HEADER --method \
+                         POST --path /v1/messages"
+                    ),
+                    "{header}: {said}"
+                );
+            }
+        }
+
+        // The repair that `key ls` names: the same key with another header, and its projects.
+        run_key_add_scoped_with(
+            &paths,
+            &sample_binding("old"),
+            &[],
+            false,
+            &mut Cursor::new(b"made-up-key-of-a-test\n".to_vec()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(&no_creds),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{header}: repair refused: {e:?}"));
+        let (binding, _) =
+            load_key_for_project_with_creds_bin(&paths, "old", &project.grant_id, &no_creds)
+                .unwrap();
+        assert_eq!(binding.header, "x-api-key", "{header}");
     }
 }
 
@@ -6972,14 +7232,16 @@ fn an_interrupted_key_without_its_secret_asks_for_a_project() {
             Some(REFUSAL_EXIT_CODE),
             "{args:?}: {text}"
         );
+        // With the limits of the record, so that the command keeps the key as narrow.
         assert!(
             text.contains(
-                "`sandyard key add k --project FOLDER --host HOST --header HEADER --path PREFIX` again"
+                "`sandyard key add k --project FOLDER --host api.one.example.com --header \
+                 x-api-key --path /v1/` again"
             ),
             "{args:?}: {text}"
         );
         assert!(
-            !text.contains("`sandyard key add k --host HOST`"),
+            !text.contains("`sandyard key add k --host"),
             "{args:?}: {text}"
         );
     }
@@ -7003,7 +7265,9 @@ fn an_interrupted_key_without_its_secret_asks_for_a_project() {
     let text = said(&out);
     assert_eq!(out.status.code(), Some(REFUSAL_EXIT_CODE), "{text}");
     assert!(
-        text.contains("`sandyard key add k --host HOST --header HEADER --path PREFIX` again"),
+        text.contains(
+            "`sandyard key add k --host api.one.example.com --header x-api-key --path /v1/` again"
+        ),
         "{text}"
     );
     let (ls, _) = lab.run(&["ls"], "", None);
@@ -7040,7 +7304,8 @@ fn key_ls_puts_removal_first_for_an_unassigned_key_with_an_empty_file() {
         commands,
         [
             "rm k",
-            "add k --project FOLDER --host HOST --header HEADER --path PREFIX --port PORT --method METHOD"
+            "add k --project FOLDER --host api.one.example.com --header x-api-key --method POST \
+             --path /v1/messages"
         ],
         "{text}"
     );
@@ -7067,7 +7332,8 @@ fn key_ls_puts_removal_first_for_an_unassigned_key_with_an_empty_file() {
             _ => word,
         })
         .collect();
-    let (added, _) = lab.run(&args, "made-up-two", None);
+    // The command keeps the server and the limits of the old binding.
+    let (added, _) = lab.run(&args, "made-up-one", None);
     assert!(added.status.success(), "{}", said(&added));
     assert_eq!(lab.usable("after the replacement"), "C");
 }
@@ -7169,7 +7435,8 @@ fn key_ls_reports_a_missing_header_or_payload_and_an_oversized_raw_key() {
         commands,
         [
             "rm k",
-            "add k --project FOLDER --host HOST --header HEADER --path PREFIX --port PORT --method METHOD"
+            "add k --project FOLDER --host api.one.example.com --header x-api-key --method POST \
+             --path /v1/messages"
         ],
         "{text}"
     );
@@ -7306,7 +7573,8 @@ fn key_ls_names_a_command_that_works_for_an_interrupted_key() {
         let listing = String::from_utf8(out.stdout).unwrap();
         assert!(
             listing.contains(
-                "sandyard key add k --project FOLDER --host HOST --header HEADER --path PREFIX"
+                "sandyard key add k --project FOLDER --host api.one.example.com --header \
+                 x-api-key --method POST --path /v1/messages"
             ),
             "{store}: {listing}"
         );
@@ -7638,7 +7906,7 @@ fn a_plain_key_in_a_store_that_encrypts_now_is_named_and_key_add_stores_it_encry
     assert_eq!(refused.kind, RefusalKind::UnsafeFolder, "{refused:?}");
     let hint = refused.hint.clone().unwrap_or_default();
     assert!(
-        hint.contains("`sandyard key add old --host HOST --header HEADER --path PREFIX` again"),
+        hint.contains("run the `sandyard key add` command that `sandyard key ls` prints for it"),
         "{refused:?}"
     );
     assert!(!format!("{refused:?}").contains(key), "{refused:?}");
@@ -7654,8 +7922,12 @@ fn a_plain_key_in_a_store_that_encrypts_now_is_named_and_key_add_stores_it_encry
     };
     assert!(line("old").contains("(not encrypted)"), "{listing}");
     assert!(!line("new").contains('('), "{listing}");
+    // With every limit of the binding: without `--method` the key would serve every method.
     assert!(
-        listing.contains("  sandyard key add old --host HOST --header HEADER --path PREFIX"),
+        listing.contains(
+            "  sandyard key add old --host api.example.com --header x-api-key --method POST --path \
+             /v1/messages\n"
+        ),
         "{listing}"
     );
     assert!(!listing.contains(key), "{listing}");
@@ -7859,7 +8131,10 @@ fn key_ls_gives_a_new_name_for_a_plain_key_that_cannot_be_rotated() {
     run_key_ls_with(&paths, &mut out).unwrap();
     let said = String::from_utf8(out).unwrap();
     assert!(
-        said.contains("sandyard key add usable --host HOST"),
+        said.contains(
+            "sandyard key add usable --host api.example.com --header x-api-key --method POST \
+             --path /v1/messages"
+        ),
         "{said}"
     );
     for name in ["demo_", "-demo"] {
@@ -7946,7 +8221,8 @@ fn key_ls_gives_one_command_that_works_for_a_plain_key_without_a_project() {
     assert_eq!(
         commands,
         [
-            "  sandyard key add old --project FOLDER --host HOST --header HEADER --path PREFIX",
+            "  sandyard key add old --project FOLDER --host api.example.com --header x-api-key \
+             --method POST --path /v1/messages",
             "  sandyard key rm old",
         ],
         "{listing}"
@@ -7959,7 +8235,10 @@ fn key_ls_gives_one_command_that_works_for_a_plain_key_without_a_project() {
     for option in words[4..].chunks(2) {
         match option {
             ["--project", "FOLDER"] => projects.push(folder.clone()),
-            ["--host", "HOST"] | ["--header", "HEADER"] | ["--path", "PREFIX"] => {}
+            ["--host", "api.example.com"]
+            | ["--header", "x-api-key"]
+            | ["--method", "POST"]
+            | ["--path", "/v1/messages"] => {}
             other => panic!("{other:?}"),
         }
     }
@@ -7990,6 +8269,531 @@ fn key_ls_gives_one_command_that_works_for_a_plain_key_without_a_project() {
 /// revoke --project` with that path takes the grant back; before that, the main checkout and every
 /// worktree share it. A folder that holds another repository now means that one first, and the
 /// grant of the earlier repository there goes only when the new one has none, with a note.
+/// OMP sends its key only in `Authorization`. A start of OMP with a key for its server bound to
+/// another header is refused while its routes are planned, as for Claude Code and Grok Build, so
+/// before a yard is made, and the refusal names the server, both headers and `--skip-key`. The
+/// controls: Codex takes the same key, and OMP starts with `--skip-key`.
+#[test]
+fn an_omp_key_in_another_header_is_refused_before_the_start() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("omp-header");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let project = init_git_project(&tmp.path().join("project"));
+    let binding = KeyBinding {
+        name: "openai".to_owned(),
+        host: "api.openai.com".to_owned(),
+        port: 443,
+        header: "x-api-key".to_owned(),
+        methods: vec!["POST".to_owned()],
+        paths: vec!["/v1/".to_owned()],
+    };
+    run_key_add_scoped_with(
+        &paths,
+        &binding,
+        std::slice::from_ref(&project.worktree_root),
+        false,
+        &mut Cursor::new(b"planted-fake-key-12345\n".to_vec()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&no_creds),
+        None,
+    )
+    .unwrap();
+    let yard = YardId::new("yard-1").unwrap();
+    let plan = |preset, skip: &[String]| {
+        plan_project_routes(
+            &paths,
+            &project,
+            &yard,
+            &Rules::default(),
+            Some(preset),
+            skip,
+        )
+    };
+    assert!(
+        plan(PresetKind::Codex, &[]).unwrap().preset_key.is_some(),
+        "the control"
+    );
+    let refused = plan(PresetKind::Omp, &[]).unwrap_err();
+    assert_eq!(refused.kind, RefusalKind::InvalidRules, "{refused:?}");
+    for word in ["OMP", "api.openai.com", "`x-api-key`", "`Authorization`"] {
+        assert!(refused.message.contains(word), "{word}: {refused:?}");
+    }
+    assert!(
+        refused
+            .hint
+            .unwrap_or_default()
+            .contains("--skip-key openai"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        plan(PresetKind::Omp, &["openai".to_owned()])
+            .unwrap()
+            .preset_key
+            .is_none()
+    );
+}
+
+/// A key of a project whose secret file is there but empty or cut off: `key ls` says to remove it
+/// first and gives the command that adds it again with its limits, `key grant` refuses, and
+/// `key add` refuses before it asks for the new key, with the same steps. The control: a sound key
+/// gets none of this.
+#[test]
+fn a_key_with_a_damaged_secret_file_is_refused_and_named_with_its_repair() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("damaged");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let (repo_a, repo_b) = (tmp.path().join("repo-a"), tmp.path().join("repo-b"));
+    init_git_project(&repo_a);
+    init_git_project(&repo_b);
+    let mut binding = sample_binding("k");
+    binding.port = 8443;
+    let add = |input: &[u8]| {
+        let asked = std::cell::Cell::new(false);
+        struct Asked<'a>(&'a std::cell::Cell<bool>, Cursor<Vec<u8>>);
+        impl Read for Asked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.set(true);
+                self.1.read(buf)
+            }
+        }
+        let mut stdin = Asked(&asked, Cursor::new(input.to_vec()));
+        let done = run_key_add_scoped_with(
+            &paths,
+            &binding,
+            std::slice::from_ref(&repo_a),
+            false,
+            &mut stdin,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(&no_creds),
+            None,
+        );
+        (done, asked.get())
+    };
+    let listed = || {
+        let mut out = Vec::new();
+        run_key_ls_with(&paths, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let grant = || {
+        run_key_grant_change_with(
+            &paths,
+            "k",
+            Some(&repo_b),
+            GrantChange::Grant,
+            &mut Vec::new(),
+            None,
+        )
+    };
+    assert!(add(b"planted-fake-key-12345\n").0.is_ok());
+    assert!(!listed().contains("empty or unusable"), "the control");
+
+    let file = secrets_dir_path(&paths).unwrap().join("api-key.k");
+    fs::write(&file, b"").unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    let repair = "sandyard key add k --project FOLDER --host api.example.com --port 8443 \
+                  --header x-api-key --method POST --path /v1/messages";
+
+    let listing = listed();
+    assert!(listing.contains("(missing secret)"), "{listing}");
+    assert!(listing.contains("  sandyard key rm k\n"), "{listing}");
+    assert!(listing.contains(&format!("  {repair}\n")), "{listing}");
+
+    let refused = grant().unwrap_err();
+    assert_eq!(refused.kind, RefusalKind::MissingProtection, "{refused:?}");
+    let hint = refused.hint.unwrap_or_default();
+    assert!(
+        hint.contains("`sandyard key rm k`") && hint.contains(repair),
+        "{hint}"
+    );
+    assert_eq!(
+        load_stored_key(&paths, "k")
+            .unwrap()
+            .projects
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (done, asked) = add(b"planted-fake-key-67890\n");
+    let refused = done.unwrap_err();
+    assert!(!asked, "the new key was asked for first");
+    assert_eq!(refused.kind, RefusalKind::MissingProtection, "{refused:?}");
+    assert!(
+        refused
+            .hint
+            .unwrap_or_default()
+            .contains("`sandyard key rm k`")
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"");
+
+    // A `key add` with other limits: the new key is added with what was typed, and the hint
+    // names the stored limits too.
+    let mut typed = sample_binding("k");
+    typed.port = 9443;
+    let refused = run_key_add_scoped_with(
+        &paths,
+        &typed,
+        std::slice::from_ref(&repo_a),
+        false,
+        &mut Cursor::new(b"planted-fake-key-67890\n".to_vec()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&no_creds),
+        None,
+    )
+    .unwrap_err();
+    let hint = refused.hint.unwrap_or_default();
+    let new = "sandyard key add k --project FOLDER --host api.example.com --port 9443 \
+               --header x-api-key --method POST --path /v1/messages";
+    assert!(hint.contains(new) && hint.contains(repair), "{hint}");
+
+    // A stored header that no binding takes now is printed as HEADER, a command that `key add`
+    // takes.
+    let record = scoped_keys_dir_path(&paths).unwrap().join("k.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    json["header"] = serde_json::Value::from("Range");
+    fs::write(&record, serde_json::to_vec(&json).unwrap()).unwrap();
+    let hint = grant().unwrap_err().hint.unwrap_or_default();
+    assert!(
+        hint.contains("--header HEADER") && !hint.contains("Range"),
+        "{hint}"
+    );
+}
+
+/// A `KeyLab`-free helper for the revoke tests below: a store with one key `k`, and the commands.
+struct Revokes {
+    tmp: tempfile::TempDir,
+    paths: SandyardPaths,
+    no_creds: PathBuf,
+}
+
+impl Revokes {
+    fn new() -> Self {
+        let tmp = target_tempdir();
+        let base = tmp.path().join("store");
+        mark_as_upgraded(&base);
+        let paths = paths_for_cli_base(&base);
+        let no_creds = tmp.path().join("no-systemd-creds");
+        Self {
+            tmp,
+            paths,
+            no_creds,
+        }
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        self.tmp.path().join(name)
+    }
+
+    fn add(&self, project: &Path) {
+        run_key_add_scoped_with(
+            &self.paths,
+            &sample_binding("k"),
+            &[project.to_path_buf()],
+            false,
+            &mut Cursor::new(b"planted-fake-key-12345\n".to_vec()),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(&self.no_creds),
+            None,
+        )
+        .unwrap();
+    }
+
+    fn change(&self, dir: &Path, change: GrantChange) -> sandyard::types::SandyardResult<String> {
+        let mut out = Vec::new();
+        run_key_grant_change_with(&self.paths, "k", Some(dir), change, &mut out, None)
+            .map(|()| String::from_utf8(out).unwrap())
+    }
+
+    fn folders(&self) -> Vec<PathBuf> {
+        let grants = load_stored_key(&self.paths, "k").unwrap().projects.unwrap();
+        grants.into_iter().map(|g| g.folder).collect()
+    }
+
+    fn worktree(&self, main: &Path, dir: &Path, branch: &str) {
+        let (dir, at) = (dir.to_str().unwrap(), main);
+        run_isolated_git(at, &["worktree", "add", "-q", "-b", branch, dir]);
+    }
+
+    fn unlink_worktree(&self, main: &Path, dir: &Path) {
+        run_isolated_git(main, &["worktree", "remove", dir.to_str().unwrap()]);
+    }
+}
+
+/// `key revoke` takes `..` only at the beginning of a relative path, where the folder in which
+/// the command runs is known without links. `..` after a name is refused, and nothing ends, also
+/// where the place behind it was moved or cannot be read. The controls: `..` at the beginning,
+/// `.` and a last slash work, and so does a gone path without `..`.
+#[test]
+fn key_revoke_takes_dots_only_at_the_beginning_of_a_relative_path() {
+    let lab = Revokes::new();
+    let base = lab.dir("store");
+    let (b, other_b) = (lab.dir("b"), lab.dir("other/b"));
+    init_git_project(&b);
+    init_git_project(&other_b);
+    fs::create_dir_all(lab.dir("other/sub")).unwrap();
+    fs::create_dir_all(lab.dir("other/box")).unwrap();
+    symlink(lab.dir("other/sub"), lab.dir("link")).unwrap();
+    lab.add(&b);
+    lab.change(&other_b, GrantChange::Grant).unwrap();
+    let before = lab.folders();
+    let refused = |path: &Path| {
+        let refused = lab.change(path, GrantChange::Revoke).unwrap_err();
+        assert_eq!(
+            refused.kind,
+            RefusalKind::InvalidCommand,
+            "{path:?}: {refused:?}"
+        );
+        assert_eq!(
+            refused.message,
+            "Nothing was revoked. Use `..` only at the start of a relative path."
+        );
+        assert_eq!(lab.folders(), before, "{path:?}");
+    };
+    refused(&lab.dir("link/../b"));
+    // The place behind the link was moved, or a folder on the way cannot be read.
+    fs::rename(&other_b, lab.dir("other-b-moved")).unwrap();
+    refused(&lab.dir("link/../b"));
+    fs::rename(lab.dir("other-b-moved"), &other_b).unwrap();
+    fs::set_permissions(lab.dir("other/box"), Permissions::from_mode(0o000)).unwrap();
+    refused(&lab.dir("link/../box/b"));
+    fs::set_permissions(lab.dir("other/box"), Permissions::from_mode(0o700)).unwrap();
+    for spelled in ["a/../b", "./a/../b"] {
+        refused(Path::new(spelled));
+    }
+    refused(&lab.dir("x/../b"));
+    // Also where the place behind it is the place of its spelling.
+    refused(&lab.dir("other/sub/../b"));
+
+    // The controls: `..` at the beginning of a relative path, with `.` and a last slash.
+    let here = lab.dir("other/sub");
+    let out = run_cli_in_cwd(
+        &base,
+        &here,
+        &["key", "revoke", "k", "--project", "../b/./"],
+        b"",
+    );
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(lab.folders(), std::slice::from_ref(&b));
+    fs::remove_dir_all(&b).unwrap();
+    lab.change(&b, GrantChange::Revoke).unwrap();
+    assert!(lab.folders().is_empty());
+}
+
+/// The sentences about what a command ends look at the grants as they will be when it is typed,
+/// and name each folder once. Two grants with one main folder: a refusal says that its command for
+/// that folder ends both, and the revoke of that folder ends both and names it once. A grant that
+/// has just ended is named by no later command.
+#[test]
+fn key_revoke_names_what_each_command_ends_as_the_grants_will_stand() {
+    let lab = Revokes::new();
+    let (a, b, w) = (lab.dir("A"), lab.dir("B"), lab.dir("W"));
+    // A grant of A from its worktree W, then the same for B, in turn.
+    init_git_project(&a);
+    init_git_project(&b);
+    lab.worktree(&a, &w, "wa");
+    lab.add(&w);
+    lab.unlink_worktree(&a, &w);
+    lab.worktree(&b, &w, "wb");
+    lab.change(&w, GrantChange::Grant).unwrap();
+    lab.unlink_worktree(&b, &w);
+    // A is replaced by a new repository, which is granted too: two grants with main folder A.
+    fs::remove_dir_all(&a).unwrap();
+    init_git_project(&a);
+    lab.change(&a, GrantChange::Grant).unwrap();
+    assert_eq!(lab.folders().len(), 3, "the control");
+
+    let refused = lab.change(&w, GrantChange::Revoke).unwrap_err();
+    let hint = refused.hint.clone().unwrap_or_default();
+    let (shown_a, shown_b) = (a.display().to_string(), b.display().to_string());
+    assert!(
+        hint.contains(&format!(
+            "`sandyard key revoke k --project {shown_a}`, which ends 2 grants"
+        )),
+        "{hint}"
+    );
+    assert_eq!(refused.message.matches(&shown_a).count(), 1, "{refused:?}");
+    assert!(refused.message.contains(&shown_b), "{refused:?}");
+    assert_eq!(lab.folders().len(), 3);
+
+    let said = lab.change(&a, GrantChange::Revoke).unwrap();
+    assert_eq!(said.matches(&shown_a).count(), 1, "{said}");
+    assert_eq!(lab.folders(), std::slice::from_ref(&b));
+
+    // Grant G has the path P as a worktree; B2 has P as its main folder. G's folder then holds a
+    // worktree of B2. Revoking P ends B2, and the command named for G does not say that it ends
+    // B2 again.
+    let lab = Revokes::new();
+    let (g, p) = (lab.dir("G"), lab.dir("P"));
+    init_git_project(&g);
+    lab.worktree(&g, &p, "wg");
+    lab.add(&p);
+    lab.unlink_worktree(&g, &p);
+    init_git_project(&p);
+    lab.change(&p, GrantChange::Grant).unwrap();
+    fs::remove_dir_all(&g).unwrap();
+    lab.worktree(&p, &g, "wp");
+    let said = lab.change(&p, GrantChange::Revoke).unwrap();
+    assert_eq!(lab.folders(), std::slice::from_ref(&g), "{said}");
+    let shown_g = g.display().to_string();
+    assert!(
+        said.contains(&format!("`sandyard key revoke k --project {shown_g}`")),
+        "{said}"
+    );
+    assert!(
+        !said.contains("ends 2 grants") && !said.contains("also ends"),
+        "{said}"
+    );
+
+    // A grant of which no folder is left, neither its main folder nor its worktree, ends by the
+    // path of its former worktree.
+    let lab = Revokes::new();
+    let (h, v) = (lab.dir("H"), lab.dir("V"));
+    init_git_project(&h);
+    lab.worktree(&h, &v, "wh");
+    lab.add(&v);
+    fs::remove_dir_all(&v).unwrap();
+    fs::remove_dir_all(&h).unwrap();
+    let said = lab.change(&v, GrantChange::Revoke).unwrap();
+    assert!(lab.folders().is_empty(), "{said}");
+}
+
+/// `key revoke --project PATH` looks at every grant that the path fits: as the main folder of a
+/// project, or as one of its worktrees. Those whose main folder is or was the path end. Every other
+/// one stays, and the answer names it with the command that ends it, and says when that command
+/// ends another grant too. When no grant has the path as its main folder and more than one has it
+/// as a worktree, nothing changes, and the refusal names them all.
+#[test]
+fn key_revoke_ends_the_grants_of_the_path_and_names_every_other_that_fits() {
+    let tmp = target_tempdir();
+    let base = tmp.path().join("revoke-fits");
+    mark_as_upgraded(&base);
+    let paths = paths_for_cli_base(&base);
+    let no_creds = tmp.path().join("no-systemd-creds");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_d = tmp.path().join("repo-d");
+    let shared = tmp.path().join("shared");
+    let other = tmp.path().join("other");
+    init_git_project(&repo_a);
+    init_git_project(&repo_d);
+    let worktree = |main: &Path, dir: &Path, branch: &str, add: bool| {
+        let args: Vec<&str> = match add {
+            true => vec!["worktree", "add", "-q", "-b", branch, dir.to_str().unwrap()],
+            false => vec!["worktree", "remove", dir.to_str().unwrap()],
+        };
+        run_isolated_git(main, &args);
+    };
+    let grants = || load_stored_key(&paths, "k").unwrap().projects.unwrap();
+    let change = |dir: &Path, change: GrantChange| {
+        let mut out = Vec::new();
+        run_key_grant_change_with(&paths, "k", Some(dir), change, &mut out, None)
+            .map(|()| String::from_utf8(out).unwrap())
+    };
+
+    // Repo A is granted from its worktree `shared`, which then becomes a repository of its own, B.
+    worktree(&repo_a, &shared, "wt-a", true);
+    run_key_add_scoped_with(
+        &paths,
+        &sample_binding("k"),
+        std::slice::from_ref(&shared),
+        false,
+        &mut Cursor::new(b"planted-fake-key-12345\n".to_vec()),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        Some(&no_creds),
+        None,
+    )
+    .unwrap();
+    worktree(&repo_a, &shared, "", false);
+    init_git_project(&shared);
+    change(&shared, GrantChange::Grant).unwrap();
+    assert_eq!(grants().len(), 2, "the control");
+
+    // B goes, and an ungranted C takes its place. Only B ends, and A is named with its command.
+    fs::remove_dir_all(&shared).unwrap();
+    init_git_project(&shared);
+    let said = change(&shared, GrantChange::Revoke).unwrap();
+    let left = grants();
+    assert_eq!(left.len(), 1, "{said}");
+    assert_eq!(left[0].folder, repo_a, "{said}");
+    let a = repo_a.display();
+    assert!(
+        said.contains(&format!("`sandyard key revoke k --project {a}`")),
+        "{said}"
+    );
+    // The folder may hold another project now: the grant is named by its record.
+    assert!(
+        said.contains(&format!(
+            "A grant for key k remains on record for main folder {a}. To revoke that too: \
+             `sandyard key revoke k --project {a}`."
+        )),
+        "{said}"
+    );
+    assert!(!said.contains("still has access"), "{said}");
+    assert!(!said.contains("which ends"), "{said}");
+    assert!(
+        said.contains("That grant was of a repository that is no longer at"),
+        "{said}"
+    );
+
+    // A second grant whose main folder is that of A: the command for A says that it ends both.
+    fs::remove_dir_all(&shared).unwrap();
+    change(&repo_a, GrantChange::Grant).ok();
+    let moved = tmp.path().join("repo-a-old");
+    fs::rename(&repo_a, &moved).unwrap();
+    init_git_project(&repo_a);
+    change(&repo_a, GrantChange::Grant).unwrap();
+    worktree(&repo_a, &shared, "wt-e", true);
+    change(&shared, GrantChange::Grant).unwrap();
+    worktree(&repo_a, &shared, "", false);
+    init_git_project(&shared);
+    change(&shared, GrantChange::Grant).unwrap();
+    let said = change(&shared, GrantChange::Revoke).unwrap();
+    assert!(
+        said.contains(&format!(
+            "`sandyard key revoke k --project {a}`, which ends 2 grants, of {a}."
+        )),
+        "{said}"
+    );
+    assert_eq!(said.matches(&a.to_string()).count(), 3, "{said}");
+    assert_eq!(grants().len(), 2, "{said}");
+    fs::remove_dir_all(&shared).unwrap();
+    fs::remove_dir_all(&moved).unwrap();
+
+    // Two grants have `other` only as a worktree: nothing changes, and both are named.
+    change(&repo_a, GrantChange::Revoke).unwrap();
+    assert!(grants().is_empty());
+    worktree(&repo_a, &other, "wt-a2", true);
+    change(&other, GrantChange::Grant).unwrap();
+    worktree(&repo_a, &other, "", false);
+    worktree(&repo_d, &other, "wt-d", true);
+    change(&other, GrantChange::Grant).unwrap();
+    worktree(&repo_d, &other, "", false);
+    let before = grants();
+    assert_eq!(before.len(), 2);
+    let refused = change(&other, GrantChange::Revoke).unwrap_err();
+    assert_eq!(refused.kind, RefusalKind::InvalidCommand, "{refused:?}");
+    for dir in [&repo_a, &repo_d] {
+        assert!(
+            refused.message.contains(&dir.display().to_string()),
+            "{refused:?}"
+        );
+    }
+    assert!(
+        refused.message.contains("Nothing was revoked"),
+        "{refused:?}"
+    );
+    assert_eq!(grants(), before);
+}
+
 #[test]
 fn a_grant_from_a_linked_worktree_is_revoked_by_its_path_after_it_is_gone() {
     let tmp = target_tempdir();
@@ -8123,7 +8927,8 @@ fn a_grant_from_a_linked_worktree_is_revoked_by_its_path_after_it_is_gone() {
             .len(),
         2
     );
-    // The new grant is gone after publication. Repeating the revoke would remove the old one.
+    // Both had this path as their main folder, so both grants are gone after publication, and
+    // repeating the revoke takes nothing more.
     let err = run_key_grant_change_with(
         &paths,
         "both",
@@ -8134,38 +8939,29 @@ fn a_grant_from_a_linked_worktree_is_revoked_by_its_path_after_it_is_gone() {
     )
     .unwrap_err();
     assert!(err.message.contains("already in effect"), "{err}");
-    let hint = err.hint.unwrap();
     assert!(
-        hint.contains("sandyard key ls") && !hint.contains("sandyard key revoke"),
-        "{hint}"
+        load_stored_key(&paths, "both")
+            .unwrap()
+            .projects
+            .unwrap()
+            .is_empty()
     );
-    let left = load_stored_key(&paths, "both").unwrap().projects.unwrap();
-    assert_eq!(left.len(), 1);
-    assert!(!left[0].is_project(&replaced) && left[0].names_path(&main_dir));
 
+    // The repository there has no grant, and the path finds the earlier one, with a note.
     run_key_grant_change_with(
         &paths,
         "both",
-        Some(&main_dir),
+        Some(&moved),
         GrantChange::Grant,
         &mut Vec::new(),
         None,
     )
     .unwrap();
-    let said_now = revoke("both", &main_dir);
-    assert!(!said_now.contains("no longer at"), "{said_now}");
+    fs::remove_dir_all(&moved).unwrap();
     let left = load_stored_key(&paths, "both").unwrap().projects.unwrap();
-    assert_eq!(left.len(), 1);
-    assert!(!left[0].is_project(&replaced) && left[0].names_path(&main_dir));
-    // Now the repository there has none, and the path finds the earlier one, with a note.
-    let said_now = revoke("both", &main_dir);
-    assert!(
-        said_now.contains(&format!(
-            "That grant was of a repository that is no longer at `{}`.",
-            main_dir.display()
-        )),
-        "{said_now}"
-    );
+    assert!(!left[0].is_project(&replaced) && left[0].names_path(&moved));
+    let said_now = revoke("both", &moved);
+    assert!(!said_now.contains("no longer at"), "{said_now}");
     assert!(
         load_stored_key(&paths, "both")
             .unwrap()

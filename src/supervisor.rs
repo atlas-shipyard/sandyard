@@ -1980,7 +1980,7 @@ impl Supervisor<'_> {
                 refuse_program_in_the_project(preset, program.as_ref(), &tool_dirs, &owner)?;
             }
             // The wall mounts outer folders first. Keep the owner's search order in the rules.
-            tool_dirs.sort_by(|a, b| a.path().cmp(b.path()));
+            crate::wall::in_mount_order(&mut tool_dirs);
             (
                 tool_dirs,
                 read_only.iter().map(open).collect::<SandyardResult<_>>()?,
@@ -2429,8 +2429,17 @@ impl Supervisor<'_> {
                         busy.clone()
                     }
                     Err(e)
-                        if [CLOSED_FOR_MODEL, ONLY_A_ROUTE, NOT_LIVE, NOT_ON_THIS_LIST]
-                            .contains(&&*e.code) =>
+                        if [
+                            CLOSED_FOR_MODEL,
+                            ONLY_A_ROUTE,
+                            NOT_LIVE,
+                            NOT_ON_THIS_LIST,
+                            OPENS_A_KEY,
+                            KEY_WITHOUT_PROJECT,
+                            KEYS_BUSY,
+                            KEYS_UNREADABLE,
+                        ]
+                        .contains(&&*e.code) =>
                     {
                         Some(e.message)
                     }
@@ -3060,20 +3069,41 @@ impl Supervisor<'_> {
                 ),
             );
         }
-        let keys = hold_key_metadata(paths, wait()).map_err(unsure(
+        let keys = self.refuse_a_key_of(&server, wait())?;
+        Ok(MayOpen {
+            server,
+            exclusions,
+            keys,
+            deadline,
+        })
+    }
+
+    /// Refuses to open `server` directly while a stored key that a new start would use, or a key of
+    /// no project yet, is bound to it. Key bindings that cannot be read refuse too. The hold on the
+    /// bindings that it returns keeps them as they were read until the server is open.
+    fn refuse_a_key_of(&self, server: &AllowedServer, wait: Duration) -> SandyardResult<KeysHold> {
+        let closed = |code: &str, message: String| {
+            Err(Refusal::with_code(
+                RefusalKind::InvalidCommand,
+                code,
+                message,
+            ))
+        };
+        let paths = &self.spec.paths;
+        let keys = hold_key_metadata(paths, wait).map_err(unsure(
             KEYS_BUSY,
             KEYS_UNREADABLE,
             "key bindings",
-            &server,
+            server,
         ))?;
         let stored = keys.stored_keys().map_err(unsure(
             KEYS_BUSY,
             KEYS_UNREADABLE,
             "key bindings",
-            &server,
+            server,
         ))?;
         let (grant_id, skip) = (&self.spec.project.grant_id, &self.spec.access.skip_keys);
-        match key_of_server(&stored, grant_id, skip, &server) {
+        match key_of_server(&stored, grant_id, skip, server) {
             Some(KeyOfServer::Granted(name)) => closed(
                 OPENS_A_KEY,
                 format!(
@@ -3086,12 +3116,7 @@ impl Supervisor<'_> {
                     "The key `{name}` is bound to {server} and belongs to no project yet, so it stays closed in this run."
                 ),
             ),
-            None => Ok(MayOpen {
-                server,
-                exclusions,
-                keys,
-                deadline,
-            }),
+            None => Ok(keys),
         }
     }
 
@@ -3157,6 +3182,21 @@ impl Supervisor<'_> {
                 format!("{server} is not on the list of this yard, so it stays closed here."),
             ));
         }
+        // A server that this run does not reach yet does not open while a key is bound to it, as
+        // with `allow --until-stop`: the key is used through its route from the next start. One
+        // that the run reaches already stays as it is.
+        // One that `allow --until-stop` opened is open until the run ends, as `allow` then says.
+        let is_open = self
+            .spec
+            .effective_rules
+            .rules
+            .allowed_servers
+            .contains(&server)
+            || self.journal.until_stop_servers.contains(&server);
+        let _keys = match is_open {
+            true => None,
+            false => Some(self.refuse_a_key_of(&server, ALLOW_LOCK_WAIT)?),
+        };
         // From here on, an error leaves the filter, the list or the log in an unknown state, so
         // the run ends.
         let ends_the_run = |e: Refusal| Refusal {
@@ -10489,6 +10529,97 @@ mod tests {
                 &VerifiedLogFacts::default(),
             );
             assert_eq!(report.end, expected_end);
+        }
+    }
+
+    /// `allow` in a `--live` yard does not open a server that a stored key of this project, or a
+    /// key of no project yet, is bound to, as `allow --until-stop` does not. When the key bindings
+    /// cannot be read, the server stays closed and the answer says why. The controls: a server
+    /// without a key opens, and a server that this run reaches already stays as it is.
+    #[test]
+    fn allow_live_does_not_open_a_server_that_a_stored_key_is_bound_to() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let mut after = |_| Ok(());
+        let (mut s, _launcher) = live_supervisor(dir.path(), &mut after);
+        let paths = s.spec.paths.clone();
+        ensure_private_dir(paths.config_file.parent().unwrap()).unwrap();
+        write_private(
+            &paths.config_file,
+            "allowed_servers = [\"free.example\", \"keyed.example\", \"unassigned.example\", \
+             \"open.example\"]\n",
+        );
+        s.spec
+            .effective_rules
+            .rules
+            .allowed_servers
+            .push(server("open.example"));
+
+        let keys = crate::keys::keys_dir_path(&paths).unwrap();
+        let scoped = keys.join("scoped");
+        ensure_private_dir(&scoped).unwrap();
+        let own = s.spec.project.grant_id.clone();
+        for (name, host) in [("partner", "keyed.example"), ("opened", "open.example")] {
+            let record = serde_json::json!({
+                "name": name,
+                "host": host,
+                "port": 443,
+                "methods": ["POST"],
+                "paths": ["/v1/orders"],
+                "header": "Authorization",
+                "projects": [{"id": own, "folder": "/project"}]
+            });
+            write_private(&scoped.join(format!("{name}.json")), &record.to_string());
+        }
+        let unassigned_record = serde_json::json!({
+            "name": "legacy",
+            "host": "unassigned.example",
+            "port": 443,
+            "methods": ["POST"],
+            "paths": ["/v1/orders"],
+            "header": "Authorization"
+        });
+        write_private(&keys.join("legacy.json"), &unassigned_record.to_string());
+
+        // The controls: a listed server without a key opens, and one that is open stays so.
+        s.allow_live(&server("free.example"), None).unwrap();
+        s.allow_live(&server("open.example"), None).unwrap();
+
+        let code = |s: &mut Supervisor<'_>, host: &str| {
+            let refused = s.allow_live(&server(host), None).unwrap_err();
+            assert!(refused.message.contains("stays closed"), "{refused:?}");
+            refused.code
+        };
+        assert_eq!(code(&mut s, "keyed.example"), OPENS_A_KEY);
+        assert_eq!(code(&mut s, "unassigned.example"), KEY_WITHOUT_PROJECT);
+        // A server that `allow --until-stop` has opened is open until the yard stops, also when a
+        // key is bound to it since: `allow` says so, and does not say that it stays closed.
+        s.journal.servers.push(server("keyed.example"));
+        s.journal.until_stop_servers.push(server("keyed.example"));
+        s.allow_live(&server("keyed.example"), None).unwrap();
+        s.journal
+            .servers
+            .retain(|other| *other != server("keyed.example"));
+        s.journal.until_stop_servers.clear();
+        s.spec
+            .effective_rules
+            .rules
+            .allowed_servers
+            .retain(|other| *other != server("keyed.example"));
+        // Key bindings that cannot be read keep the server closed.
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(code(&mut s, "keyed.example"), KEYS_UNREADABLE);
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+        for host in ["keyed.example", "unassigned.example"] {
+            assert!(
+                !s.spec
+                    .effective_rules
+                    .rules
+                    .allowed_servers
+                    .contains(&server(host)),
+                "{host}"
+            );
         }
     }
 }

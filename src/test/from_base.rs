@@ -430,6 +430,8 @@ pub(super) struct Taken {
     /// Everything that is no folder, with its place on the disk in bytes.
     pub(super) files: HashMap<Vec<u8>, u64>,
     pub(super) folders: HashMap<Vec<u8>, u64>,
+    /// The folders on the way to the places that Git makes, where there was none or something else.
+    pub(super) made: Names,
 }
 
 /// Empties each of the places. `ours` are the names that Sandyard itself puts into each copy. They go too,
@@ -448,7 +450,14 @@ pub(super) fn take_away(
             let mut shown = PathBuf::from(std::ffi::OsStr::from_bytes(way));
             let name = PathBuf::from(shown.file_name().ok_or_else(|| refuse("No name."))?);
             let entry = match open_in_root(&dir, &name) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                // Git writes the rest there.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if !ways.is_empty() {
+                        taken.made.insert(way.into());
+                    }
+                    may_write(&dir)?;
+                    break;
+                }
                 entry => entry.map_err(|e| wrong_place(&shown, &e.to_string()))?,
             };
             let info = entry.metadata().map_err(error)?;
@@ -461,17 +470,26 @@ pub(super) fn take_away(
                 continue;
             }
             taken.count(&entry, &info, &mut shown, 0, ours)?;
-            // The agent can have taken away the right to write there.
-            let mode = dir.metadata().map_err(error)?.mode();
-            if mode & 0o300 != 0o300 {
-                let mode = Permissions::from_mode(mode & 0o7777 | 0o700);
-                fs::set_permissions(pinned(&dir), mode).map_err(error)?;
+            if !ways.is_empty() {
+                taken.made.insert(way.into());
             }
+            may_write(&dir)?;
             remove_child(&dir, &name).map_err(|e| wrong_place(&shown, &e.message))?;
             break;
         }
     }
     Ok(taken)
+}
+
+/// The agent can have taken away the right to write in a folder of the duplicate. `dir` is one that
+/// [`open_in_root`] has opened there, so no link leads out of it.
+fn may_write(dir: &File) -> SandyardResult<()> {
+    let mode = dir.metadata().map_err(error)?.mode();
+    if mode & 0o300 != 0o300 {
+        let mode = Permissions::from_mode(mode & 0o7777 | 0o700);
+        fs::set_permissions(pinned(dir), mode).map_err(error)?;
+    }
+    Ok(())
 }
 
 impl Taken {
@@ -1162,6 +1180,128 @@ mod tests {
                 refusal.message.contains("not in this project"),
                 "{word}: {refusal}"
             );
+        }
+    }
+
+    /// Git makes a folder on the way to a file of the base, where the agent had none or something else. Only
+    /// the owner's file lies in it, and whatever else is there is seen, also in a folder that came along.
+    #[test]
+    fn nothing_in_a_folder_made_for_the_base_goes_unseen() {
+        type Setup = fn(&Path);
+        let cases: [(&str, &str, Setup, &str); 5] = [
+            ("no folder", "/tests\n", |_| {}, "tests/planted"),
+            (
+                "an ignored file",
+                "/tests\n",
+                |copy| write(copy.join("tests"), "ignored\n"),
+                "tests/planted",
+            ),
+            (
+                "an ignored link",
+                "/tests\n",
+                |copy| symlink("src", copy.join("tests")).unwrap(),
+                "tests/planted",
+            ),
+            (
+                "an ignored folder without the way",
+                "/tests\n",
+                |copy| write(copy.join("tests/cache"), "cached\n"),
+                "tests/unit/planted",
+            ),
+            (
+                "a folder that hides itself, without the way",
+                "/other\n",
+                |copy| {
+                    write(copy.join("tests/.gitignore"), "*\n");
+                    write(copy.join("tests/cache"), "cached\n");
+                },
+                "tests/unit/planted",
+            ),
+        ];
+        for (what, ignore, setup, planted) in cases {
+            let case = case();
+            let copy = case.copy();
+            fs::remove_dir_all(copy.join("tests")).unwrap();
+            write(copy.join(".gitignore"), ignore);
+            commit(copy);
+            setup(copy);
+            // The control: without anything planted, the owner's file comes back, and what came along
+            // stays beside it.
+            let (from, duplicate) = made(&case, &["tests/unit/a"]);
+            assert_eq!(list(&from.back), ["tests/unit/a"], "{what}");
+            assert_eq!(
+                fs::read(duplicate.join("tests/unit/a")).unwrap(),
+                b"a\n",
+                "{what}"
+            );
+            if copy.join("tests/cache").exists() {
+                assert_eq!(
+                    fs::read(duplicate.join("tests/cache")).unwrap(),
+                    b"cached\n"
+                );
+            }
+            let _ = fs::remove_dir_all(folder(&case));
+            let result = make_with(&case, &[b"tests/unit/a".to_vec()], &mut |step| {
+                if step == Step::FromBase {
+                    write(duplicate.join(planted), "planted\n");
+                }
+                Ok(())
+            });
+            let refusal = result.expect_err(what);
+            assert_eq!(refusal.kind, RefusalKind::UnsafeFolder, "{what}: {refusal}");
+            assert!(refusal.message.contains(planted), "{what}: {refusal}");
+        }
+    }
+
+    /// A folder of the agent without the right to write is on the way to a file of the base that the agent
+    /// has deleted. It gets the right in the duplicate only, and neither in the yard nor behind a link.
+    #[test]
+    fn a_folder_without_the_right_to_write_on_the_way_to_a_deleted_file_is_no_obstacle() {
+        let case = case();
+        let copy = case.copy();
+        fs::remove_dir_all(copy.join("tests")).unwrap();
+        write(copy.join(".gitignore"), "/tests/\n");
+        commit(copy);
+        write(copy.join("tests/unit/cache.bin"), "cached\n");
+        let away = tempfile::tempdir().unwrap();
+        let outside = away.path().join("outside");
+        write(outside.join("kept"), "kept\n");
+        let locked = Permissions::from_mode(0o555);
+        let cases: [(&str, &str, &[&str]); 3] = [
+            ("the last folder", "tests/unit", &["tests/unit/a"]),
+            (
+                "a folder before a missing one",
+                "tests",
+                &["tests/unit/deep/b"],
+            ),
+            ("a link to a folder", "tests/unit", &["tests/unit/a"]),
+        ];
+        for (what, at, paths) in cases {
+            let _ = fs::set_permissions(copy.join("tests"), Permissions::from_mode(0o755));
+            if what == "a folder before a missing one" {
+                fs::remove_dir_all(copy.join("tests/unit")).unwrap();
+            }
+            if what == "a link to a folder" {
+                let _ = fs::remove_dir_all(copy.join("tests/unit"));
+                symlink(&outside, copy.join("tests/unit")).unwrap();
+                fs::set_permissions(&outside, locked.clone()).unwrap();
+            }
+            // The control: the yard's copy cannot take the file.
+            let place = copy.join(at);
+            fs::set_permissions(&place, locked.clone()).unwrap();
+            let error = fs::write(place.join("probe"), "x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{what}");
+
+            let result = make(&case, paths);
+            let mode = fs::metadata(&place).unwrap().permissions().mode() & 0o7777;
+            fs::set_permissions(&place, Permissions::from_mode(0o755)).unwrap();
+            let test = result.unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(list(&test.from_base.unwrap().back), *paths, "{what}");
+            assert_eq!(
+                mode, 0o555,
+                "{what}: the yard's copy and the folder behind the link keep their rights"
+            );
+            assert_eq!(fs::read(outside.join("kept")).unwrap(), b"kept\n", "{what}");
         }
     }
 }

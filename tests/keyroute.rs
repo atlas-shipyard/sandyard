@@ -255,6 +255,9 @@ enum Answer {
     /// 200, and only the end of the connection ends the answer. With `false` the server stops
     /// without closing TLS.
     UntilTheEnd(bool),
+    /// 206, with the credential that it got from its fifth character on, as a part of an answer
+    /// would have it.
+    Partial,
 }
 
 #[derive(Default)]
@@ -383,6 +386,18 @@ fn respond(answer: &Answer, request: &[u8]) -> Vec<u8> {
             head
         }
         Answer::BadStatus => b"HTTP/1.1 2OO OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        Answer::Partial => {
+            let got = header_of(request, "x-api-key").unwrap_or_default();
+            let part = got.get(5..).unwrap_or_default();
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-{}/{}\r\n\
+                 Content-Length: {}\r\n\r\n{part}",
+                got.len().saturating_sub(1),
+                got.len(),
+                part.len()
+            )
+            .into_bytes()
+        }
         Answer::UntilTheEnd(_) => b"HTTP/1.1 200 OK\r\n\r\ndata: one\n\n".to_vec(),
         Answer::KeyInName(capitals) => {
             let got = header_of(request, "x-api-key").unwrap_or_default();
@@ -2462,6 +2477,145 @@ fn every_other_credential_is_removed() {
     assert_eq!(answered.refused().as_deref(), Some("key-placeholder"));
     assert_eq!(setup.good.requests().len(), before);
     setup.assert_clean(&routes.events(), &[&mine, &attacker]);
+}
+
+/// A key bound to `POST` does not serve another method that a query parameter or a header names
+/// for the server, as some web frameworks take `_method=DELETE` for a `DELETE`. Such a query is
+/// refused as another method would be, and such a header is taken out. Other query parameters and
+/// headers, such as `method` or `anthropic-version`, go on to the server as before.
+#[test]
+fn a_method_named_in_the_query_or_a_header_is_not_served() {
+    let setup = Setup::new();
+    let plan = setup.both("yard-1");
+    let mine = variable(&plan, "SANDYARD_KEY_MODEL");
+    let mut routes = Routes::start(&plan, "20261216-000000-k02m");
+    let model = route_name("model");
+    let key = [("x-api-key", mine.as_str())];
+
+    // The control: an ordinary query and the bound method go through, the query unchanged.
+    let answered = routes.ask(
+        &model,
+        &post(&model, "/v1/messages?method=a&beta=true", &key, "{}"),
+    );
+    assert_eq!(answered.status, 200, "{}", answered.head);
+    let got = setup.good.requests().pop().unwrap();
+    let text = String::from_utf8_lossy(&got);
+    assert!(
+        text.starts_with("POST /v1/messages?method=a&beta=true HTTP/1.1\r\n"),
+        "{text}"
+    );
+
+    for query in [
+        "_method=DELETE",
+        "beta=true&_method=DELETE",
+        "beta=true;_METHOD=PUT",
+        "%5Fmethod=DELETE",
+        "_http_method=DELETE",
+        "x-http-method-override=DELETE",
+        "X-HTTP-Method=PATCH",
+        "x-method-override=DELETE",
+        "_method",
+    ] {
+        let before = setup.good.requests().len();
+        let request = post(&model, &format!("/v1/messages?{query}"), &key, "{}");
+        let answered = routes.ask(&model, &request);
+        assert_eq!(answered.refused().as_deref(), Some("key-method"), "{query}");
+        assert_eq!(setup.good.requests().len(), before, "{query} was sent");
+    }
+
+    // The same five names as in the query, each twice and in small and mixed letters.
+    let names = [
+        "_method",
+        "_http_method",
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
+    ];
+    let mixed = [
+        "_Method",
+        "_HTTP_Method",
+        "X-HTTP-Method-Override",
+        "X-Http-Method",
+        "X-METHOD-OVERRIDE",
+    ];
+    let mut headers = vec![("x-api-key", mine.as_str())];
+    for name in names.iter().chain(&mixed) {
+        headers.push((name, "DELETE"));
+    }
+    headers.push(("anthropic-version", "2023-06-01"));
+    let answered = routes.ask(&model, &post(&model, "/v1/messages", &headers, "{}"));
+    assert_eq!(answered.status, 200, "{}", answered.head);
+    let got = setup.good.requests().pop().unwrap();
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.starts_with("POST /v1/messages HTTP/1.1\r\n"), "{text}");
+    for gone in names {
+        assert_eq!(header_of(&got, gone), None, "{gone}: {text}");
+    }
+    assert_eq!(
+        header_of(&got, "anthropic-version"),
+        Some("2023-06-01".to_owned())
+    );
+    // None of the five can be the header of a binding either.
+    for name in names.iter().chain(&mixed) {
+        let refused = sandyard::keys::validate_key_binding(&binding(
+            "method",
+            HOST,
+            name,
+            &["POST"],
+            &["/v1/messages"],
+        ))
+        .unwrap_err();
+        assert_eq!(refused.kind, RefusalKind::InvalidRules, "{name}");
+    }
+    setup.assert_clean(&routes.events(), &[&mine]);
+}
+
+/// A key route masks the key in the whole answer, and the end of an answer is masked only from a
+/// beginning of the key on. A part of an answer that starts in the middle of the key would pass
+/// unmasked, so `Range` and `If-Range` never reach the server. Other headers of the same request,
+/// such as `Accept`, go on as before.
+#[test]
+fn range_and_if_range_are_not_passed_on() {
+    let setup = Setup::new();
+    let plan = setup.both("yard-1");
+    let mine = variable(&plan, "SANDYARD_KEY_MODEL");
+    let mut routes = Routes::start(&plan, "20261216-000000-k02r");
+    let model = route_name("model");
+    let headers = [
+        ("x-api-key", mine.as_str()),
+        ("Range", "bytes=5-"),
+        ("If-Range", "\"made-up\""),
+        ("RANGE", "bytes=-3"),
+        ("Accept", "text/plain"),
+    ];
+    let answered = routes.ask(&model, &post(&model, "/v1/messages", &headers, "{}"));
+    assert_eq!(answered.status, 200, "{}", answered.head);
+    let got = setup.good.requests().pop().unwrap();
+    let text = String::from_utf8_lossy(&got);
+    for gone in ["range", "if-range"] {
+        assert_eq!(header_of(&got, gone), None, "{gone}: {text}");
+    }
+    // The control: a header of the same request that is not about a part goes on.
+    assert_eq!(header_of(&got, "accept"), Some("text/plain".to_owned()));
+
+    // A server that sends a part all the same gets no answer through: the part could begin inside
+    // the key. The control: the server did put a part of the key there.
+    let part = &setup.model_key[5..];
+    let sent = respond(
+        &Answer::Partial,
+        format!("x\r\nx-api-key: {}\r\n\r\n", setup.model_key).as_bytes(),
+    );
+    assert!(holds(&sent, part.as_bytes()));
+    setup.good.answer(Answer::Partial);
+    let answered = routes.ask(&model, &post(&model, "/v1/messages", &headers, "{}"));
+    assert_eq!(answered.status, 502, "{}", answered.head);
+    assert_eq!(answered.unknown().as_deref(), Some("key-answer"));
+    assert!(
+        !holds(&answered.raw, part.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&answered.raw)
+    );
+    setup.assert_clean(&routes.events(), &[&mine]);
 }
 
 /// A request that is refused before the route has read its end, here a body longer than the

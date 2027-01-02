@@ -146,19 +146,42 @@ fn linked(root: &Path, marker: File) -> SandyardResult<File> {
             "Sandyard does not support the worktrees of a bare repository.",
         ));
     }
-    let git = anchor(common)?;
-    owned(&git.metadata().map_err(error)?)?;
-    let dir = child(&git, path.strip_prefix(common).map_err(refuse)?).map_err(error)?;
-    owned(&dir.metadata().map_err(error)?)?;
+    // Links may exist only in the folders above the repository (for example a moved projects
+    // folder behind a symlink), matching `discover`'s `canonicalize(cwd)`. `.git` itself,
+    // `.git/worktrees`, `.git/worktrees/<name>`, and the records stay strictly `RESOLVE_NO_SYMLINKS`.
+    let repo_above = common.parent().ok_or_else(invalid)?;
+    let repo = fs::canonicalize(repo_above)
+        .map_err(error)
+        .map_err(at(common))?;
+    let repo_dir = anchor(&repo)?;
+    let git = child(&repo_dir, Path::new(".git"))
+        .map_err(error)
+        .map_err(at(common))?;
+    let git_meta = git.metadata().map_err(error)?;
+    if !git_meta.is_dir() {
+        return Err(invalid());
+    }
+    owned(&git_meta)?;
+    let rel = path.strip_prefix(common).map_err(refuse)?;
+    let dir = child(&git, rel).map_err(error)?;
+    let dir_meta = dir.metadata().map_err(error)?;
+    if !dir_meta.is_dir() {
+        return Err(invalid());
+    }
+    owned(&dir_meta)?;
     if record(git_entry(&dir, "commondir", false)?)? != b"../.." {
         return Err(invalid());
     }
-    let back = path.join(OsStr::from_bytes(&record(git_entry(
+    let dir_path = repo.join(".git").join(rel);
+    let back = dir_path.join(OsStr::from_bytes(&record(git_entry(
         &dir, "gitdir", false,
     )?)?));
+    let back_parent = back
+        .parent()
+        .and_then(|parent| fs::canonicalize(parent).ok())
+        .ok_or_else(invalid)?;
     if !back.ends_with(".git")
-        || inode(&anchor(back.parent().ok_or_else(invalid)?).map_err(|_| invalid())?)?
-            != inode(&anchor(root)?)?
+        || inode(&anchor(&back_parent).map_err(|_| invalid())?)? != inode(&anchor(root)?)?
     {
         return Err(invalid());
     }
@@ -867,9 +890,51 @@ pub(crate) fn recorded_root(paths: &SandyardPaths, yard: &YardId) -> Option<Path
     root.map(PathBuf::from)
 }
 
+/// The project of the yard of `run`, with its folder, when this can be proven: the yard of that
+/// name, also while it is being made, records this run as the one that runs, or as the last one
+/// that ended while no later start can be missing from its record, and the repository that it
+/// records is still at its folder. A new yard of the same
+/// name records only its own runs. Otherwise why nobody can say, for a sentence after "because".
+pub(crate) fn proven_project(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    run: &RunId,
+) -> Result<(ProjectIdentity, PathBuf), &'static str> {
+    const GONE: &str = "its yard is gone or cannot be read";
+    let root = anchor(&resolved(paths).map_err(|_| GONE)?.yards_dir).map_err(|_| GONE)?;
+    let first = format!(".tmp-{yard}");
+    let dir = [yard.as_str(), first.as_str()]
+        .into_iter()
+        .find_map(|name| child(&root, Path::new(name)).ok())
+        .ok_or(GONE)?;
+    let info = identity(&dir).map_err(|_| GONE)?;
+    // A run that the record names as running is the yard's own. A recorded last stop counts while no
+    // later start can have come that the record does not name.
+    let history = history(&dir).ok();
+    let record = history.as_ref().and_then(|h| h.record.as_ref());
+    let running = record.and_then(|r| r.running.as_ref()) == Some(run);
+    let last = history.as_ref().is_some_and(|h| !h.may_lack_a_run)
+        && record.and_then(|r| r.running.as_ref()).is_none()
+        && record
+            .and_then(|r| r.stopped.as_ref())
+            .map(|stop| &stop.run)
+            == Some(run);
+    if !running && !last {
+        return Err("its yard does not record this run as its latest one");
+    }
+    let common = PathBuf::from(&info.project);
+    let folder = common.parent().map(Path::to_path_buf);
+    let project = folder.as_deref().map(identify_project);
+    match (folder, project) {
+        (Some(folder), Some(Ok(project))) if info.is_for(&project) => Ok((project, folder)),
+        _ => Err("its project is no longer in the folder that the yard records"),
+    }
+}
+
 /// Like [`identify_project`], for a command that the owner can also use when the project is gone:
 /// then nobody can stand in it any more, and the name of the yard is enough. Only a recorded path
-/// that does not exist counts as gone.
+/// that does not exist counts as gone, also below an ordinary file that has taken the place of a
+/// folder. What the yard still holds is asked afterwards, as for every project.
 pub(crate) fn identify_project_of(
     paths: &SandyardPaths,
     cwd: &Path,
@@ -893,7 +958,8 @@ pub(crate) fn identify_project_of(
     };
     // A path that is no text was recorded with this sign in it, so it says nothing.
     let is_gone = !info.project.contains(char::REPLACEMENT_CHARACTER)
-        && matches!(common.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        && matches!(common.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound
+            || e.raw_os_error() == Some(libc::ENOTDIR));
     match (here, common.parent()) {
         (_, Some(root)) if is_gone => Ok(ProjectIdentity {
             project_id: info.project_id.clone(),
@@ -1248,9 +1314,9 @@ struct Identity {
     needs: Option<u32>,
 }
 
-/// This Sandyard can work with every yard that needs no more than this version: 9 is 0.9, and 1002
+/// This Sandyard can work with every yard that needs no more than this version: 10 is 0.10, and 1002
 /// would be 1.2.
-const KNOWN: u32 = 9;
+const KNOWN: u32 = 10;
 /// The code of the refusal of every other yard.
 pub(crate) const NEEDS_NEWER: &str = "newer-version-needed";
 
@@ -2515,6 +2581,10 @@ pub(crate) fn held_without_these_runs(paths: &SandyardPaths, runs: &[RunId]) -> 
         let lock = File::open(pinned(&lock)).map_err(error)?;
         lock.take(200).read_to_string(&mut run).map_err(error)?;
         Ok(!runs.iter().any(|asked| asked.as_str() == run) && dir_is_locked(&dir)?)
+    };
+    // The way to the home folder may lead over a link, and below it nothing is followed.
+    let Ok(paths) = resolved(paths) else {
+        return 0;
     };
     let Ok(Some(root)) = optional_anchor(&paths.yards_dir) else {
         return 0;
@@ -5387,5 +5457,183 @@ pub(crate) mod tests {
         for stale in ["--force", "--instance", "-demo"] {
             assert!(!proj_hint.contains(stale), "{stale} in {proj_hint}");
         }
+    }
+
+    #[test]
+    fn linked_worktree_behind_symlinked_parent_folder_is_identified() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(target).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let projects = root.join("projects");
+        let real = root.join("real");
+        fs::create_dir_all(&projects).unwrap();
+        fs::create_dir_all(&real).unwrap();
+
+        let main = projects.join("main");
+        let wt = projects.join("wt");
+        let git = |cwd: &Path, args: &[&str]| {
+            use crate::handover::fixtures::{git_program, test_git};
+            let _guard = FORK_GUARD.read().unwrap();
+            let out = test_git::git_command_with(cwd, &git_program())
+                .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&projects, &["init", "-q", "main"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(
+            &main,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+        );
+
+        // Move the projects folder and leave a symlink at the old path.
+        let moved = real.join("projects");
+        fs::rename(&projects, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &projects).unwrap();
+
+        // Positive controls: the main repo is identified and plain git resolves the worktree.
+        let main_id = identify_project(&projects.join("main")).unwrap();
+        let rev_common = git(
+            &projects.join("wt"),
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
+        assert_eq!(Path::new(rev_common.trim()), main_id.git_common_dir);
+
+        // The linked worktree succeeds via both the symlinked and canonical paths, and `record_place` agrees.
+        let wt_id = identify_project(&projects.join("wt")).unwrap();
+        assert_eq!(wt_id.project_id, main_id.project_id);
+        assert_eq!(wt_id.git_common_dir, main_id.git_common_dir);
+        let wt_real_id = identify_project(&moved.join("wt")).unwrap();
+        assert_eq!(wt_real_id, wt_id);
+        let place = crate::safe_git::record_place(&wt_id).unwrap();
+        assert_eq!(place.common_dir, main_id.git_common_dir);
+
+        // Security controls: a symlink at `.git`, `.git/worktrees`, `.git/worktrees/wt`, or
+        // inside the worktree's records MUST stay refused.
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Symlink at `.git/worktrees/wt/HEAD` (record file).
+        let wt_dir = moved.join("main/.git/worktrees/wt");
+        let orig_head = fs::read(wt_dir.join("HEAD")).unwrap();
+        fs::write(outside.join("HEAD"), &orig_head).unwrap();
+        fs::remove_file(wt_dir.join("HEAD")).unwrap();
+        std::os::unix::fs::symlink(outside.join("HEAD"), wt_dir.join("HEAD")).unwrap();
+        assert_eq!(
+            identify_project(&moved.join("wt")).unwrap_err().kind,
+            RefusalKind::UnsafeFolder
+        );
+        fs::remove_file(wt_dir.join("HEAD")).unwrap();
+        fs::write(wt_dir.join("HEAD"), &orig_head).unwrap();
+
+        // 2. Symlink at `.git/worktrees/wt`.
+        let moved_wt_dir = outside.join("wt-record");
+        fs::rename(&wt_dir, &moved_wt_dir).unwrap();
+        std::os::unix::fs::symlink(&moved_wt_dir, &wt_dir).unwrap();
+        assert_eq!(
+            identify_project(&moved.join("wt")).unwrap_err().kind,
+            RefusalKind::UnsafeFolder
+        );
+        fs::remove_file(&wt_dir).unwrap();
+        fs::rename(&moved_wt_dir, &wt_dir).unwrap();
+
+        // 3. Symlink at `.git/worktrees`.
+        let worktrees = moved.join("main/.git/worktrees");
+        let moved_worktrees = outside.join("worktrees");
+        fs::rename(&worktrees, &moved_worktrees).unwrap();
+        std::os::unix::fs::symlink(&moved_worktrees, &worktrees).unwrap();
+        assert_eq!(
+            identify_project(&moved.join("wt")).unwrap_err().kind,
+            RefusalKind::UnsafeFolder
+        );
+        fs::remove_file(&worktrees).unwrap();
+        fs::rename(&moved_worktrees, &worktrees).unwrap();
+
+        // 4. Symlink at `main/.git`.
+        let dot_git = moved.join("main/.git");
+        let moved_dot_git = outside.join("dot-git");
+        fs::rename(&dot_git, &moved_dot_git).unwrap();
+        std::os::unix::fs::symlink(&moved_dot_git, &dot_git).unwrap();
+        assert_eq!(
+            identify_project(&moved.join("wt")).unwrap_err().kind,
+            RefusalKind::UnsafeFolder
+        );
+        fs::remove_file(&dot_git).unwrap();
+        fs::rename(&moved_dot_git, &dot_git).unwrap();
+
+        // Restored worktree succeeds again.
+        assert_eq!(identify_project(&moved.join("wt")).unwrap(), wt_id);
+    }
+
+    /// The recorded project is gone when nothing is at its path, or an ordinary file: then its `.git`
+    /// cannot be there either, and `delete --yard` goes on where the owner stands. An empty folder, as
+    /// a disk that is not mounted leaves, counts as gone here too: the look of `delete` still asks for
+    /// what the copies hold, see `delete::tests::a_project_that_is_not_there_keeps_a_landing`. The
+    /// control: another project in its place is no project of the yard.
+    #[test]
+    fn a_project_whose_place_holds_a_file_is_gone() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&root);
+        let shop = root.join("shop");
+        let git = |args: &[&str]| crate::update::tests::git(&shop, args);
+        fs::create_dir(&shop).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        let project = identify_project(&shop).unwrap();
+        let yard = YardId::new("demo").unwrap();
+        let (stage, lock) = acquire_yard(&paths, &project, None, Some(&yard)).unwrap();
+        finalize_staging_yard(&stage).unwrap();
+        drop(lock);
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let gone = |what: &str| {
+            let found = identify_project_of(&paths, &elsewhere, Some(&yard))
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(found.git_common_dir, shop.join(".git"));
+            assert!(found.grant_id.is_empty());
+        };
+        fs::remove_dir_all(&shop).unwrap();
+        gone("nothing");
+        fs::create_dir(&shop).unwrap();
+        gone("an empty folder");
+        fs::remove_dir(&shop).unwrap();
+        fs::write(&shop, "a note").unwrap();
+        gone("a file");
+        fs::remove_file(&shop).unwrap();
+        fs::create_dir(&shop).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        let e = identify_project_of(&paths, &shop, Some(&yard)).unwrap_err();
+        assert!(e.message.contains("and this is another one"), "{e:?}");
+    }
+    /// A start holds its yard before its run can be asked, and `allow --global` counts it. That
+    /// holds also when the home folder is reached over a link. The control: the same yards without it.
+    #[test]
+    fn a_held_yard_is_counted_behind_a_linked_home() {
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (real, link) = (root.join("real"), root.join("link"));
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let project = ProjectIdentity {
+            project_id: "project".into(),
+            grant_id: String::new(),
+            project_name: "shop".into(),
+            git_common_dir: root.join("shop/.git"),
+            worktree_root: root.join("shop"),
+            worktree_id: "tree".into(),
+            invoked_in_subdir: None,
+        };
+        let yard = YardId::new("demo").unwrap();
+        let real = SandyardPaths::with_base(&real);
+        let (stage, _lock) = acquire_yard(&real, &project, None, Some(&yard)).unwrap();
+        finalize_staging_yard(&stage).unwrap();
+        assert_eq!(held_without_these_runs(&real, &[]), 1);
+        assert_eq!(
+            held_without_these_runs(&SandyardPaths::with_base(&link), &[]),
+            1
+        );
     }
 }

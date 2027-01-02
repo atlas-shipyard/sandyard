@@ -3120,30 +3120,32 @@ fn another_place_is_refused() {
         }
         let said = case.refused(&[reason, "\"main\""]);
         assert_eq!(
-            said.contains("Go back with `git switch --no-overwrite-ignore main`"),
+            said.contains("Go back with `git switch --no-overwrite-ignore --no-guess main`"),
             *reason != moved
         );
     }
 }
 
 /// `git switch main` would make a new branch from the one of the remote, and the commits of the agent
-/// would not fit onto it.
+/// would not fit onto it. Which branch is the right one, only the owner knows, so `land` prints no
+/// command that makes or renames a branch. It names the commit where the yard last saw the branch.
 #[test]
 fn a_renamed_branch_gets_its_old_name_back() {
     let case = Case::new(AGENT_FILE);
     let owner = |words: &[&str]| case.project.must(&case.project.owner, words);
     owner(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     owner(&["branch", "-m", "new-name's"]);
+    let last_seen = format!(
+        "The saved base of the yard on it is the commit {}.",
+        case.base
+    );
     let said = case.refused(&[
         "There is no branch \"main\" any more.",
         "you are on the branch",
+        &last_seen,
+        "rename it back",
     ]);
-    // Without `-c`, Git would make a branch from the one of the remote.
-    let again = format!("`git switch --no-overwrite-ignore -c main {}`", case.base);
-    assert!(said.contains(&again), "{said}");
-    assert_eq!(said.matches("git switch").count(), 1, "{said}");
-    let way = r"`git branch -m 'new-name'\''s' main`";
-    assert!(said.contains(way), "{said}");
+    assert!(!said.contains("`git "), "{said}");
     owner(&["branch", "-m", "new-name's", "main"]);
     case.lands();
 
@@ -3151,7 +3153,8 @@ fn a_renamed_branch_gets_its_old_name_back() {
     let owner = |words: &[&str]| case.project.must(&case.project.owner, words);
     owner(&["branch", "-m", "other-name"]);
     owner(&["checkout", "-q", "--detach"]);
-    case.refused(&["you are on no branch", "`git branch -m NEW main`"]);
+    let said = case.refused(&["you are on no branch", "rename it back"]);
+    assert!(!said.contains("`git "), "{said}");
 }
 
 /// The owner names the project and stands in another repository. Each Git command of the refusal works on
@@ -3187,13 +3190,28 @@ fn the_way_back_leads_to_the_project_that_was_named() {
         assert_eq!(branch(there).trim_end(), "main", "{line}");
         assert_eq!(state(), before, "{line}");
     };
+    // For a branch that is gone it names no command, only the commit where the yard last saw it.
+    let gone = || {
+        let output = case.command(&here).arg("--project").arg(there).output();
+        let said = text(&output.unwrap().stderr);
+        assert!(
+            said.contains("There is no branch \"main\" any more."),
+            "{said}"
+        );
+        assert!(
+            said.contains(&case.base) && !said.contains("`git "),
+            "{said}"
+        );
+    };
     must(there, &["checkout", "-q", "other"]);
     follow("Go back with ");
     must(there, &["branch", "-m", "renamed"]);
-    follow("give it its old name back with ");
+    gone();
+    must(there, &["branch", "-m", "renamed", "main"]);
     must(there, &["checkout", "-q", "other"]);
     must(there, &["branch", "-q", "-D", "main"]);
-    follow("make it again with ");
+    gone();
+    must(there, &["switch", "-q", "-c", "main", &case.base]);
     case.lands();
 }
 
@@ -3213,15 +3231,55 @@ fn a_branch_in_another_worktree_is_named() {
     ]);
     owner(&["checkout", "-q", "--detach"]);
     let hint = "Another worktree of your project is on that branch now.";
-    let said = case.refused(&["Go back with `git switch --no-overwrite-ignore main`"]);
+    let said = case.refused(&["Go back with `git switch --no-overwrite-ignore --no-guess main`"]);
     assert!(!said.contains(hint), "{said}");
     case.project.must(&linked, &["checkout", "-q", "main"]);
     let switch = ["switch", "-q", "main"].map(Into::into);
     assert!(!case.git(&switch).status.success(), "the control");
-    case.refused(&[hint, "Go back with `git switch --no-overwrite-ignore main`"]);
+    case.refused(&[
+        hint,
+        "Go back with `git switch --no-overwrite-ignore --no-guess main`",
+    ]);
     case.project.must(&linked, &["checkout", "-q", "side"]);
     assert!(case.git(&switch).status.success());
     case.lands();
+}
+
+/// A tag named `refs/heads/main` makes the short name ambiguous to Git, packed or not. The branch is still
+/// there, in a second worktree, and the message says so and names no branch as gone. A branch whose name only
+/// begins with the name, as `main/x`, is no such branch: the control is that `main` alone is gone then.
+#[test]
+fn a_tag_with_the_name_of_the_branch_does_not_make_the_branch_gone() {
+    for packed in [false, true] {
+        let case = Case::new(AGENT_FILE);
+        let linked = case.project.root.join("linked");
+        let owner = |words: &[&str]| case.project.must(&case.project.owner, words);
+        owner(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ]);
+        owner(&["checkout", "-q", "--detach"]);
+        case.project.must(&linked, &["checkout", "-q", "main"]);
+        owner(&["tag", "refs/heads/main", "HEAD"]);
+        if packed {
+            owner(&["pack-refs", "--all"]);
+        }
+        let said = case.refused(&["Another worktree of your project is on that branch now."]);
+        assert!(
+            !said.contains("There is no branch"),
+            "packed {packed}: {said}"
+        );
+        owner(&["tag", "-d", "refs/heads/main"]);
+        case.project.must(&linked, &["checkout", "-q", "side"]);
+        owner(&["checkout", "-q", "main"]);
+        owner(&["checkout", "-q", "--detach"]);
+        owner(&["branch", "-q", "-m", "main", "main/x"]);
+        case.refused(&["There is no branch \"main\" any more."]);
+    }
 }
 
 /// The command of the message brings a worktree back to the place where its yard knows it, whatever the owner

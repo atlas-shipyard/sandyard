@@ -460,6 +460,11 @@ pub(crate) fn read(layout: &YardLayout) -> SandyardResult<Option<Record>> {
     }
 }
 
+fn shown(names: &[String]) -> Vec<String> {
+    let names = names.iter().map(|name| Shown::again(name));
+    names.map(|name| name.as_str().to_owned()).collect()
+}
+
 impl Last {
     /// The lines for a person. The command and the warning always stand beside the end.
     pub(crate) fn text(&self) -> String {
@@ -483,12 +488,20 @@ impl Last {
             record.run
         );
         if let Some(from) = &record.from_base {
-            let names: Vec<_> = (from.names.iter())
-                .map(|name| Shown::again(name).as_str().to_owned())
-                .collect();
+            let names = shown(&from.names);
             out += &format!("  From your base commit: {}\n", quoted(&names, from.count));
         }
         out + &format!("  {}\n", warning(record.from_base.is_some()))
+    }
+
+    /// The first `most` files that came from the owner's base commit, and how many there were.
+    pub(crate) fn names_from_base(&self, most: usize) -> Option<(Vec<String>, u64)> {
+        let Self::Tested(record) = self else {
+            return None;
+        };
+        let from = record.from_base.as_ref()?;
+        let names = &from.names[..from.names.len().min(most)];
+        Some((shown(names), from.count))
     }
 
     /// The same for `--json`, or nothing (`null`) if it does not count. Only `diff` gives the command.
@@ -568,6 +581,7 @@ pub(crate) fn there<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::handover::fixtures::TrapProject;
     use crate::result::tests::Case;
     use crate::test::copy::{Hidden, LeftOut};
     use crate::test::from_base::FromBase;
@@ -578,9 +592,13 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     fn copy(case: &Case) -> TestCopy {
+        copy_of(&case.git, &case.layout)
+    }
+
+    fn copy_of(git: &TrapProject, layout: &YardLayout) -> TestCopy {
         TestCopy {
-            commit: case.git.head(&case.layout.copy_dir),
-            base: case.git.head(&case.git.owner),
+            commit: git.head(&layout.copy_dir),
+            base: git.head(&git.owner),
             commits: 1,
             commits_elsewhere: 0,
             changed_ignores: Some(0),
@@ -590,7 +608,7 @@ pub(crate) mod tests {
             packages: vec![],
             skipped: vec![],
             from_base: None,
-            facts: Facts::of(&case.layout).unwrap(),
+            facts: Facts::of(layout).unwrap(),
         }
     }
 
@@ -613,6 +631,27 @@ pub(crate) mod tests {
             ended_at: Some(Timestamp::from_unix_ms(9_000)),
             ..TestReport::not_started(None, None)
         }
+    }
+
+    /// A test of one of several yards, which ended with this exit code. These files came from the base.
+    pub(crate) fn of_yard(
+        git: &TrapProject,
+        (layout, lock): (&YardLayout, &YardLock),
+        words: &[&str],
+        code: i32,
+        from_base: &[&str],
+    ) {
+        let mut copy = copy_of(git, layout);
+        let files: Vec<_> = from_base.iter().map(|file| file.to_string()).collect();
+        copy.from_base = (!files.is_empty()).then(|| same_files(files));
+        let words: Vec<_> = words.iter().map(|word| word.to_string()).collect();
+        let run = RunId::new("test-1").unwrap();
+        let pending = begin(layout, lock, &copy, &worth_of(&copy), &run, &words).unwrap();
+        let end = match code {
+            0 => TestEnd::ExitedZero,
+            _ => TestEnd::CommandFailed,
+        };
+        pending.end(&ended(end, Some(code))).unwrap();
     }
 
     /// A test of what the copy has now, which ended with exit code 0.

@@ -759,10 +759,15 @@ fn require(report: CheckReport) -> SandyardResult<CheckReport> {
         }
         false => "Run `sandyard check` for the full list.",
     };
-    Err(missing(format!(
-        "These checks of this computer failed: {names}. {reason}"
-    ))
-    .with_hint(next))
+    let message = format!("These checks of this computer failed: {names}. {reason}");
+    // A full disk alone has its own code, as for the same stop while a yard runs.
+    let refusal = match failed[..] {
+        [ProbeKind::DiskReserve] if probe.is_some_and(crate::reserve::measured_low) => {
+            Refusal::new(RefusalKind::DiskReserveLow, message)
+        }
+        _ => missing(message),
+    };
+    Err(refusal.with_hint(next))
 }
 
 fn line(probe: &ProbeReport) -> String {
@@ -1371,7 +1376,7 @@ mod tests {
             let mut checks = passing();
             checks.probes[index] = report(kind, Err(missing("removed")));
             let refusal = start(checks, &marker).unwrap_err();
-            assert_eq!(refusal.kind, RefusalKind::MissingProtection);
+            assert_eq!(refusal.kind, RefusalKind::MissingProtection, "{kind}");
             assert_eq!(
                 refusal.message.split_once(". ").unwrap().0,
                 format!("These checks of this computer failed: {kind}")
@@ -1826,5 +1831,72 @@ mod tests {
         );
         assert_eq!(help, Some(crate::socket_wall::BLOCKED_HELP));
         dir.close().unwrap();
+    }
+
+    #[test]
+    /// A start that only the disk reserve stops says `disk-reserve-low`, as the refusals page
+    /// promises, and names where the reserve is set. The control: with another failed check too,
+    /// the code stays `missing-protection`.
+    fn a_start_stopped_by_the_disk_reserve_alone_says_so_and_names_the_setting() {
+        let low_disk = || {
+            let mut checks = passing();
+            let disk = checks
+                .probes
+                .iter_mut()
+                .find(|p| p.kind == ProbeKind::DiskReserve)
+                .unwrap();
+            let refusal = crate::reserve::Trouble::Low {
+                bytes: 1 << 30,
+                entries: 100_000,
+                reserve: 5 << 30,
+            }
+            .refusal();
+            *disk = report(ProbeKind::DiskReserve, Err(refusal));
+            checks
+        };
+        let err = require(low_disk()).unwrap_err();
+        let full = format!("{}\n{}", err.message, err.hint.as_deref().unwrap_or(""));
+        assert_eq!(err.kind, RefusalKind::DiskReserveLow, "{full}");
+        assert!(
+            full.contains("disk_reserve under [limits] in ~/.config/sandyard/config.toml"),
+            "{full}"
+        );
+        // Where the disk could not be measured, or the monitor did not answer in time, nothing
+        // says that it is full.
+        for (what, refusal) in [
+            (
+                "an error",
+                crate::reserve::Trouble::Unreadable(libc::EIO).refusal(),
+            ),
+            (
+                "a timeout",
+                crate::reserve::heard_low(Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+                    .unwrap_err(),
+            ),
+        ] {
+            let mut checks = passing();
+            let disk = checks
+                .probes
+                .iter_mut()
+                .find(|p| p.kind == ProbeKind::DiskReserve)
+                .unwrap();
+            *disk = report(ProbeKind::DiskReserve, Err(refusal));
+            let err = require(checks).unwrap_err();
+            assert_eq!(err.kind, RefusalKind::MissingProtection, "{what}: {err:?}");
+        }
+        let mut both = low_disk();
+        let other = both
+            .probes
+            .iter_mut()
+            .find(|p| p.kind != ProbeKind::DiskReserve)
+            .unwrap();
+        *other = report(
+            other.kind,
+            Err(Refusal::new(RefusalKind::MissingProtection, "off")),
+        );
+        assert_eq!(
+            require(both).unwrap_err().kind,
+            RefusalKind::MissingProtection
+        );
     }
 }

@@ -175,14 +175,30 @@ impl Owner {
             .collect()
     }
 
+    #[track_caller]
     pub fn end_in_log(&self, run: &str) -> (EndReason, Option<i32>) {
+        let (end, stays) = self.end_and_why_it_stays(run);
+        assert_eq!(stays, None, "{run}");
+        end
+    }
+
+    /// The same for a throwaway yard. When it stays, one more line after the end says why.
+    #[track_caller]
+    pub fn end_and_why_it_stays(&self, run: &str) -> ((EndReason, Option<i32>), Option<String>) {
         let path = self.paths().logs_dir.join(format!("{run}.jsonl"));
         let log = read_run_log(&path).unwrap();
         assert_eq!(log.problems, [""; 0]);
-        match log.events.last() {
+        let (last, stays) = match log.events.split_last() {
+            Some((LogEvent::Retained { detail, .. }, before)) => {
+                (before.last(), Some(detail.clone()))
+            }
+            Some((last, _)) => (Some(last), None),
+            None => (None, None),
+        };
+        match last {
             Some(LogEvent::End {
                 reason, exit_code, ..
-            }) => (*reason, *exit_code),
+            }) => ((*reason, *exit_code), stays),
             other => panic!("{run}: {other:?}"),
         }
     }

@@ -35,7 +35,10 @@ use crate::rules::{
     write_allowed_server_full,
 };
 use crate::run::texts::{self, AllowedNow, Written};
-use crate::supervisor::{CLOSED_FOR_MODEL, NOT_LIVE, NOT_ON_THIS_LIST, ONLY_A_ROUTE, running};
+use crate::supervisor::{
+    CLOSED_FOR_MODEL, KEY_WITHOUT_PROJECT, NOT_LIVE, NOT_ON_THIS_LIST, ONLY_A_ROUTE, OPENS_A_KEY,
+    running,
+};
 use crate::terminal::{wait, watch};
 use crate::types::{
     AllowedServer, CheckedDir, DEFAULT_LOG_NAME_MAX_CHARS, Refusal, RefusalKind, RunId,
@@ -1474,14 +1477,17 @@ pub(crate) fn write_open_route_notes(
                 server.host
             )
         } else if let Some(y) = yard {
+            // Only this yard, and in the project that the owner named.
             format!(
-                "Note: pushing is on for yard {y}; it keeps pushing through {} until you run `sandyard push off`.",
-                server.host
+                "Note: pushing is on for yard {y}; it keeps pushing through {} until you run `{}`.",
+                server.host,
+                printed::here_for("sandyard push off", y)
             )
         } else {
             format!(
-                "Note: pushing is on for this project; yards keep pushing through {} until you run `sandyard push off`.",
-                server.host
+                "Note: pushing is on for this project; yards keep pushing through {} until you run `{}`.",
+                server.host,
+                printed::in_project("sandyard push off")
             )
         };
         let _ = writeln!(out, "{line}");
@@ -1748,7 +1754,7 @@ enum AllowAnswer {
     NextStart,
     /// The list of this `--live` run does not include the name.
     OwnList,
-    /// A key route or pushing closes the direct way for this whole run.
+    /// A key, a key route or pushing closes the direct way for this whole run.
     OnlyRoute,
     /// A model server run keeps this preset's cloud or sign-in server closed.
     ModelClosed,
@@ -1778,7 +1784,10 @@ fn notify_allow_run(
         Ok(ControlResponse::Refused { refusal }) if refusal.code == NOT_ON_THIS_LIST => {
             Ok(AllowAnswer::OwnList)
         }
-        Ok(ControlResponse::Refused { refusal }) if refusal.code == ONLY_A_ROUTE => {
+        // A stored key keeps the direct way closed for this run, as its route would.
+        Ok(ControlResponse::Refused { refusal })
+            if [ONLY_A_ROUTE, OPENS_A_KEY, KEY_WITHOUT_PROJECT].contains(&&*refusal.code) =>
+        {
             Ok(AllowAnswer::OnlyRoute)
         }
         Ok(ControlResponse::Refused { refusal }) if refusal.code == CLOSED_FOR_MODEL => {
@@ -1825,6 +1834,9 @@ pub fn run_allow_command(
 ) -> SandyardResult<()> {
     let outcome = write_allowed_server_full(paths, target, project, yard, global)?;
     let server = outcome.server;
+    if let Some(note) = crate::hints::never_reached_note(&server) {
+        eprintln!("{note}");
+    }
     let mut now = AllowedNow::default();
     let mut remaining_projects = 0usize;
     let mut unreadable = Vec::new();
@@ -2271,7 +2283,8 @@ mod tests {
         };
         let mut out = Vec::new();
         write_open_route_notes(&server, Some(&yard), false, &routes, &mut out);
-        printed::check_dash_commands(&String::from_utf8(out).unwrap(), 1);
+        // The key and the yard named `-demo`.
+        printed::check_dash_commands(&String::from_utf8(out).unwrap(), 2);
     }
 
     #[test]
@@ -2298,7 +2311,7 @@ mod tests {
                 err.message,
                 format!(
                     "{first}\nWhether it is open now could not be confirmed in: run c (timeout).\n\
-                    In 1 running yard shop.example:443 stays closed for direct connections while it runs, because of a key route or pushing."
+                    In 1 running yard shop.example:443 stays closed for direct connections while it runs, because of a key, a key route or pushing."
                 )
             );
             let hint = err.hint.unwrap();
@@ -2367,7 +2380,7 @@ mod tests {
             err.message,
             "The exclusion of shop.example:443 is taken back.\n\
              Whether it is open now could not be confirmed in: yard b (timeout).\n\
-             In 1 running yard shop.example:443 stays closed for direct connections while it runs, because of a key route or pushing."
+             In 1 running yard shop.example:443 stays closed for direct connections while it runs, because of a key, a key route or pushing."
         );
         let hint = err.hint.unwrap();
         assert!(
@@ -2566,7 +2579,7 @@ mod tests {
         let id = identify_project(&project).unwrap();
         let (stage, lock) = acquire_yard(&paths, &id, None, None).unwrap();
         let yard = finalize_staging_yard(&stage).unwrap();
-        drop(lock);
+        crate::yards::tests::release(lock);
 
         run_allow_command(&paths, "shop.example", false, Some(&project), None).unwrap();
         run_allow_command(&paths, "keep.example", true, None, None).unwrap();
@@ -2601,7 +2614,7 @@ mod tests {
         let id = identify_project(&project).unwrap();
         let (stage, lock) = acquire_yard(&paths, &id, None, None).unwrap();
         let layout = finalize_staging_yard(&stage).unwrap();
-        drop(lock);
+        crate::yards::tests::release(lock);
         let server = "docs.example";
         let yard = &layout.yard_id;
         for (global, root, target) in [
@@ -3134,6 +3147,46 @@ mod tests {
                 "{host}: {text_global:?}"
             );
         }
+    }
+
+    /// `deny --project FOLDER` and `deny --yard NAME` name the same project and yard in the command that
+    /// switches pushing off. Without them, the command would switch it off in the project of the folder
+    /// where the owner stands, or for every yard of the project. The control: the key command beside it.
+    #[test]
+    fn the_push_note_of_deny_names_the_project_and_the_yard() {
+        let dir =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let paths = SandyardPaths::with_base(dir.path());
+        let project_id = "ab".repeat(32);
+        write_test_push_project(&paths, &project_id, true);
+        let server = AllowedServer {
+            host: "github.com".to_owned(),
+            port: 443,
+        };
+        let note = |yard: Option<&YardId>| {
+            let routes = OpenServerRoutes {
+                key_names: Ok(vec!["gh".into()]),
+                push_open: true,
+            };
+            let mut out = Vec::new();
+            write_open_route_notes(&server, yard, false, &routes, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        printed::set(printed::Place::default());
+        printed::set_project(Some(Path::new("/work/proj-b")));
+        let (project, yard) = (note(None), note(Some(&YardId::new("-demo").unwrap())));
+        printed::set(printed::Place::default());
+        assert!(
+            project.contains("`sandyard key revoke --project /work/proj-b -- gh`"),
+            "{project}"
+        );
+        assert!(
+            project.contains("until you run `sandyard push off --project /work/proj-b`."),
+            "{project}"
+        );
+        let off = "until you run `sandyard push off --project /work/proj-b --yard=-demo`.";
+        assert!(yard.contains(off), "{yard}");
+        printed::check_dash_commands(&yard, 1);
     }
 
     #[test]

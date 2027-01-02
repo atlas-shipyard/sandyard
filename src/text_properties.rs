@@ -53,6 +53,7 @@ fn generated_sizes_and_times_keep_their_exact_units() {
             inputs.case((n, unit));
             let value = n * scale;
             assert_eq!(parse(&format!(" 0{n}{unit}\t")), Ok(value));
+            assert_eq!(parse(&format!("{n} {unit}")), Ok(value));
             // The labels for people use a space, and spell B as "bytes".
             let label = if size {
                 shown_bytes(value)
@@ -68,7 +69,8 @@ fn generated_sizes_and_times_keep_their_exact_units() {
             "-1",
             "1.5",
             "",
-            "1 ",
+            "1\t",
+            "1 1 ",
             &(u128::from(last) + 1).to_string(),
         ] {
             inputs.case((n, unit));

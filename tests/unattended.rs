@@ -328,18 +328,48 @@ fn an_interactive_run_whose_output_cannot_be_written_is_stopped_and_says_why() {
 #[test]
 fn a_command_that_ended_before_its_output_failed_does_not_end_the_launcher_with_0() {
     let Some(owner) = Owner::new() else { return };
+    let shown = end_before_the_output_fails(&owner, &[]);
+    assert!(!shown.contains("stays"), "{shown}");
+}
+
+/// With `--rm` the yard stays as well, because a part of the output is lost. The words name that, and
+/// not an end that nobody knows: the line above has said the exit code.
+#[test]
+fn a_throwaway_yard_whose_output_failed_stays_for_the_lost_output() {
+    let Some(owner) = Owner::new() else { return };
+    let shown = end_before_the_output_fails(&owner, &["--rm"]);
+    let yard = owner
+        .yards()
+        .into_iter()
+        .find(|name| !name.starts_with('.'));
+    let yard = yard.expect("the yard of --rm stays");
+    let said = format!(
+        "The yard {yard} stays, because of this: the connection to the run was lost, or a part of \
+         its output."
+    );
+    assert!(shown.contains(&said), "{shown}");
+    assert!(!shown.contains("not clear"), "{shown}");
+}
+
+/// Runs a command that writes more than a pipe holds and ends with 0, then closes the pipe of its
+/// output. Returns what the window has shown from the failed write on.
+fn end_before_the_output_fails(owner: &Owner, options: &[&str]) -> String {
     let mut window = Window::new(30, 200);
     // More than the pipe to the test holds, and less than the way before it, so the command ends.
     let script = "import os, sys
 sys.stdout.write('x' * 100000)
 sys.stdout.flush()
 open(os.environ['HOME'] + '/ended', 'w')";
-    let mut command = owner.run(&["--", "/usr/bin/python3", "-c", script]);
+    let words = [options, &["--", "/usr/bin/python3", "-c", script]].concat();
+    let mut command = owner.run(&words);
     let (reader, writer) = std::io::pipe().unwrap();
     let mut launcher = window.start_with(&mut command, [None, Some(writer.into()), None]);
-    let ended = owner.home("yard-1").join("ended");
-    until("the command has written", PATIENCE, || ended.exists());
-    let run = the_run(&owner);
+    // With `--rm` the yard has its first name for a while.
+    until("the command has written", PATIENCE, || {
+        let mut yards = owner.yards().into_iter();
+        yards.any(|name| owner.home(&name).join("ended").exists())
+    });
+    let run = the_run(owner);
     let gone = |(_, line): &(i32, String)| !line.starts_with("/usr/bin/python3 -c");
     until("the command has ended", PATIENCE, || {
         processes(&unit(&run)).iter().all(gone)
@@ -348,11 +378,17 @@ open(os.environ['HOME'] + '/ended', 'w')";
     std::thread::sleep(Duration::from_secs(2));
     drop(reader);
     window.read_to("cannot be written here. Could not show the output: Broken pipe");
-    let shown = window.read_to("The command has ended with the exit code 0.");
+    let mut shown = window.read_to("The command has ended with the exit code 0.");
     assert!(!shown.contains("stopped"), "{shown}");
     assert_eq!(launcher.end().code(), Some(REFUSAL_EXIT_CODE));
-    assert_eq!(owner.end_in_log(&run), (EndReason::CommandExited, Some(0)));
+    while window.look(0) {}
+    shown += &window.shown();
+    let (end, stays) = owner.end_and_why_it_stays(&run);
+    assert_eq!(end, (EndReason::CommandExited, Some(0)));
+    let lost = "the connection to the run was lost, or a part of its output";
+    assert_eq!(stays.as_deref(), options.contains(&"--rm").then_some(lost));
     owner.nothing_is_left();
+    shown
 }
 
 /// For how many seconds this process has run.

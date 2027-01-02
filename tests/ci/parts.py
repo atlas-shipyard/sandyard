@@ -31,10 +31,10 @@ YARDS = "All tests of the supervisor"
 FILES = {
     "prove": "prove prove_ten own_folders sockets test_closed test_record",
     "memory": "memory_reasons shortage offline_queue reserve budget live_sync model_route unattended complete run_preview",
-    "tasks": "task orca orca_script update siblings waiting",
+    "tasks": "task orca orca_script siblings waiting compare",
 }
 REST = "yards"
-TAIL = "tasks"  # the single tests behind the test files, with the real agents
+TAIL = "tasks"  # the tests behind the test files: tests/update.rs, and the single tests with the real agents
 PARTS = ("checks", "walls", *FILES, REST)
 YARD_PARTS = (*FILES, REST)
 # A push to main takes this system, so only a run on it can stand for one.
@@ -70,9 +70,14 @@ LOOKS = ("Check formatting", "Run clippy", "Check that every release requirement
 SPOILS = (SETUP, "Installing and removing", "The start without Bubblewrap", "Check with the normal rule and a rule that grants too much")
 
 COMMAND = re.compile(r"^cargo test --no-fail-fast((?: --test \w+)+) -- ", re.M)
+COMMAND_BLOCK = re.compile(
+    r"^cargo test --no-fail-fast((?: --test \w+)+) -- (?:[^\n]*\\\n)*[^\n]*\n"
+    r"bash tests/ci/none\.sh grep SKIPPED [^\n]+\n",
+    re.M,
+)
 SKIPPED = "bash tests/ci/none.sh grep SKIPPED target/log\n"
 TAIL_ENDS = "bash tests/ci/none.sh systemctl --user list-units --all"
-TESTS = re.compile(r"\bcargo test\b(?!.*--no-run)|\bpython3 .*\btest_\w+\.py\b|\brehearse\.py\b")
+TESTS = re.compile(r"\bcargo test\b(?!.*--no-run)|\bpython3 .*\b(?:test_\w+|run_(?:cargo|python)_tests)\.py\b|\brehearse\.py\b")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 # The test machines copy the files without .git, then make one commit of their own with this author.
 THROWAWAY_EMAIL = "ci@example.invalid"
@@ -102,14 +107,23 @@ def the_job(text):
 
 def divided(run, part):
     """The step YARDS with the test files of this part, and with its tail in one part."""
-    found = COMMAND.findall(run)
-    require(len(found) == 1, f"the test files of {YARDS!r}")
-    files = found[0].split()[1::2]
+    blocks = list(COMMAND_BLOCK.finditer(run))
+    require(len(blocks) >= 1 and len(blocks) == len(COMMAND.findall(run)), f"the test files of {YARDS!r}")
+    files = [file for match in blocks for file in match.group(1).split()[1::2]]
     named = [file for words in FILES.values() for file in words.split()]
     require(len(set(files)) == len(files), "a test file stands twice in one command")
     require(len(set(named)) == len(named) and set(named) <= set(files), "a file of FILES is not there, or twice")
-    mine = [f for f in files if f in FILES[part].split()] if part in FILES else [f for f in files if f not in named]
-    run = run.replace(found[0], "".join(f" --test {file}" for file in mine), 1)
+    wanted = set(FILES[part].split()) if part in FILES else set(files) - set(named)
+    pieces, pos = [], 0
+    for match in blocks:
+        pieces.append(run[pos:match.start()])
+        block_files = match.group(1).split()[1::2]
+        mine = [f for f in block_files if f in wanted]
+        if mine:
+            pieces.append(match.group(0).replace(match.group(1), "".join(f" --test {f}" for f in mine), 1))
+        pos = match.end()
+    pieces.append(run[pos:])
+    run = "".join(pieces)
     head, mark, tail = run.partition(SKIPPED)
     at = tail.find("\n" + TAIL_ENDS) + 1
     require(mark and at > 0 and TESTS.search(tail[:at]) and not TESTS.search(tail[at:]), f"the end of {YARDS!r}")
@@ -371,8 +385,8 @@ def main(words):
         for part, its in parts.items():
             print(f"{part}:")
             for step in its:
-                files = COMMAND.search(step.get("run", "")) if step["name"] == YARDS else None
-                print(f"  {step['name']}" + (f":{files[1].replace(' --test', '')}" if files else ""))
+                files = "".join(COMMAND.findall(step.get("run", ""))) if step["name"] == YARDS else ""
+                print(f"  {step['name']}" + (f":{files.replace(' --test', '')}" if files else ""))
         return 0
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("A part installs and removes programs with sudo. It runs only on GitHub or a throwaway machine.")

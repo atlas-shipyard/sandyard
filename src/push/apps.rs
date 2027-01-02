@@ -380,10 +380,107 @@ fn validate_project_id_hex(project_id: &str) -> SandyardResult<()> {
     Ok(())
 }
 
+/// Where the project and its yards are not known, the hint names no whole command: one without
+/// `--yard` switches pushing on for every yard, also where it is off.
+const NAME_THE_YARD: &str = "Use `--yard NAME` to enable an existing yard. Other yard settings \
+    are preserved only with the same App and repository, a current grant and readable settings. \
+    Omitting `--yard` enables every yard in this project.";
+
 fn repair_app_hint(app_id: u64) -> String {
     format!(
-        "Run `sandyard push on --app-id {app_id} --key-file FILE` outside the yard to repair GitHub App {app_id}."
+        "Outside the yard, run `sandyard push on` with `--app-id {app_id}` and `--key-file FILE` \
+         in a project you want to grant. If the stored key is empty or damaged, add \
+         `--replace-key`. This replaces the key for every project using this App. {NAME_THE_YARD}"
     )
+}
+
+/// For a record that cannot be read: `push on` with a key file puts it aside, and the new record
+/// grants only that project.
+fn damaged_record_hint(app_id: u64) -> String {
+    format!(
+        "Outside the yard, run `sandyard push on` with `--app-id {app_id}` and `--key-file FILE` \
+         in the project you want to grant. The new record grants only this project. With \
+         `--yard NAME` only that yard has pushing on. Without it every yard of this project does."
+    )
+}
+
+/// For a key of the App that was stored before this computer could encrypt: `push on` with Enter
+/// stores the same key encrypted, see `docs/pushing.md`.
+fn store_again_hint(app_id: u64) -> String {
+    format!(
+        "The stored key is not encrypted. Set it up again with `sandyard push on` outside the \
+         yard, in a project with a grant for this App, with `--app-id {app_id}`, and press Enter \
+         at the question for the key file: it stores the key that Sandyard has, encrypted. \
+         {NAME_THE_YARD}"
+    )
+}
+
+/// How a key of an App that no start uses is stored again.
+#[derive(Clone, Copy)]
+enum Repair {
+    /// It is missing or empty: from the key file.
+    KeyFile,
+    /// It is cut off: from the key file, in place of what cannot be compared with it.
+    ReplaceKey,
+    /// It is not encrypted: the same key again, encrypted, with Enter at the question.
+    Enter,
+}
+
+/// The `push on` that stores the key of `app_id` again for `project`, as pushing is on now: with
+/// the yard where pushing is on only for some yards, and what leaving it out does.
+fn repair_for_project(
+    app_id: u64,
+    project: &ProjectIdentity,
+    cfg: &ProjectPushConfig,
+    yard: &YardId,
+    is_new: bool,
+    how: Repair,
+) -> String {
+    let folder = crate::printed::name_option("--project", &project.worktree_root);
+    // Without `--yard`, `push on` switches pushing on for every yard and clears the yards where
+    // it is off. `--yard` takes only a yard that is there and whose name can start a branch, so
+    // a new one, or one with another name, is not named.
+    let without = " Without `--yard`, pushing is switched on for every yard of the project, also \
+                   where it is off now.";
+    let preview = is_new || !super::github::fits_branch_name(yard.as_str());
+    let (yard, without) = match (cfg.all_yards && cfg.disabled_yards.is_empty(), preview) {
+        (true, _) => (String::new(), String::new()),
+        (false, false) => (
+            format!(" {}", crate::printed::yard_option(yard)),
+            without.into(),
+        ),
+        (false, true) => (
+            " --yard NAME".to_owned(),
+            format!(
+                " For NAME, choose an existing yard whose name allows pushing. If pushing is off \
+                 there, this turns it on. If none qualifies, use another project and yard set up \
+                 for this App if you have one, changing both `--project` and `--yard`.{without}"
+            ),
+        ),
+    };
+    match how {
+        Repair::KeyFile => format!(
+            "Run `sandyard push on --app-id {app_id} --key-file FILE {folder}{yard}` outside \
+             the yard.{without}"
+        ),
+        Repair::ReplaceKey => format!(
+            "Run `sandyard push on --app-id {app_id} --key-file FILE --replace-key {folder}{yard}` \
+             outside the yard. The new key replaces the stored one for every project that uses \
+             this App.{without}"
+        ),
+        Repair::Enter => format!(
+            "Run `sandyard push on --app-id {app_id} {folder}{yard}` outside the yard and press \
+             Enter at the question for the key file: it stores the key that Sandyard has, \
+             encrypted, without a key file.{without}"
+        ),
+    }
+}
+
+/// Whether the key `name` of an App is a plain file in a store that encrypts by now. Reads only
+/// the headers of the files.
+fn is_plain_in_encrypting_store(paths: &SandyardPaths, name: &str) -> bool {
+    crate::secrets::list_scoped_snapshot(paths, SecretScope::GitHubApp)
+        .is_ok_and(|found| found.plain.iter().any(|plain| plain == name))
 }
 
 fn no_app(app_id: u64) -> Refusal {
@@ -624,9 +721,9 @@ fn load_record(paths: &SandyardPaths, app_id: u64) -> SandyardResult<Record> {
     Ok(
         match parsed.and_then(|rec| rec.validate(app_id).map(|()| rec)) {
             Ok(rec) => Record::Good(rec),
-            Err(e) => {
-                Record::Damaged(at(&apps.path.join(&name))(e).with_hint(repair_app_hint(app_id)))
-            }
+            Err(e) => Record::Damaged(
+                at(&apps.path.join(&name))(e).with_hint(damaged_record_hint(app_id)),
+            ),
         },
     )
 }
@@ -875,7 +972,20 @@ fn load_app_key_inner(
 ) -> SandyardResult<SecretBytes> {
     make_process_non_dumpable()?;
     check_nonzero_app_id(app_id)?;
-    let with_hint = |e: Refusal| e.with_hint(repair_app_hint(app_id));
+    // Which key the record names is read only below, and the store that encrypts by now is known
+    // only then, so the hint for a plain key is chosen from what is on disk when it is refused.
+    // Enter is named only where it reuses the key: where Enter itself was refused, it is not.
+    let with_hint = |e: Refusal| {
+        let plain = !raw_in_pinned
+            && read_record(paths, app_id)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| is_plain_in_encrypting_store(paths, &rec.key_name()));
+        match plain {
+            true => e.with_hint(store_again_hint(app_id)),
+            false => e.with_hint(repair_app_hint(app_id)),
+        }
+    };
     let now = Instant::now();
     let (_, key) = read_key_unlocked(
         creds_bin,
@@ -957,7 +1067,32 @@ pub(crate) fn push_target_for_start(
     let Some(grant) = rec.grant(&project.grant_id) else {
         return Ok(None);
     };
-    require_key(paths, &rec)?;
+    let app_id = rec.app_id;
+    let repair = |how| repair_for_project(app_id, project, &cfg, yard, is_new, how);
+    // As the start reads the key: one that is missing or cut off, or that is not encrypted
+    // although the store encrypts by now, is used by no start. No byte of the key is read here.
+    let name = rec.key_name();
+    // An empty file is there, and counts as cut: `push on` would compare it with the key file.
+    if !secret_exists_scoped(paths, SecretScope::GitHubApp, &name)? {
+        return Err(missing(format!(
+            "Stored private key for GitHub App {app_id} is missing."
+        ))
+        .with_hint(repair(Repair::KeyFile)));
+    }
+    if !crate::secrets::secret_has_envelope_scoped(paths, SecretScope::GitHubApp, &name)? {
+        return Err(missing(format!(
+            "Stored private key for GitHub App {app_id} is empty, cut off or no key file of \
+             Sandyard."
+        ))
+        .with_hint(repair(Repair::ReplaceKey)));
+    }
+    if is_plain_in_encrypting_store(paths, &name) {
+        return Err(missing(format!(
+            "Stored private key for GitHub App {app_id} is not encrypted, and this computer \
+             encrypts keys by now, so no start uses it."
+        ))
+        .with_hint(repair(Repair::Enter)));
+    }
     Ok(Some(PushTarget::new(cfg, grant, yard)))
 }
 
@@ -2009,6 +2144,22 @@ pub fn forget_yard(
 
 /// `push grant` and `push revoke` for the project in `project_dir`. A revoke also works for a
 /// folder that is gone, and with a damaged record: then it takes away the project's settings.
+/// `.` and `..` taken away by the words of the path alone, as the recorded folders were cleaned.
+fn lexically_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn change_app_grant(
     paths: &SandyardPaths,
     app_id: u64,
@@ -2023,6 +2174,19 @@ pub fn change_app_grant(
             "Project path cannot be empty.",
         ));
     }
+    // A revoke compares recorded folders, which are absolute and clean. So the path becomes one such
+    // path once, by its words alone, and that one is used everywhere below.
+    let cleaned;
+    let project_dir = match change {
+        GrantChange::Grant => project_dir,
+        GrantChange::Revoke => {
+            crate::keys::refuse_dots_after_a_name(project_dir)?;
+            cleaned = lexically_clean(&std::path::absolute(project_dir).map_err(|e| {
+                Refusal::new(RefusalKind::InvalidCommand, format!("Project path: {e}."))
+            })?);
+            &cleaned
+        }
+    };
     let identity = match change {
         GrantChange::Grant => Some(identify_project_to_use(paths, project_dir)?),
         GrantChange::Revoke => identify_project(project_dir).ok(),
@@ -2108,40 +2272,179 @@ pub fn change_app_grant(
         return Ok(Some(number));
     }
 
-    let by_folder = |g: &AppGrant| {
+    // One rule. A grant fits the path when the path is or was its main folder or one of its worktrees,
+    // or when it is the grant of the repository that is at the path now. Those whose main folder is or
+    // was the path end. Every other one is named, with the command that ends it. Only without such a
+    // main folder does one other end alone, and with more than one nobody knows which is meant.
+    let live_main = identity
+        .as_ref()
+        .and_then(|id| GrantedProject::from_identity(id).ok())
+        .is_some_and(|now| now.has_main_folder(project_dir));
+    let is_live = |g: &AppGrant| {
+        identity
+            .as_ref()
+            .is_some_and(|id| !id.grant_id.is_empty() && g.project.id == id.grant_id)
+    };
+    let fits = |g: &AppGrant| {
         g.project.names_path(project_dir)
             || identity
                 .as_ref()
                 .is_some_and(|id| g.project.names_path(&id.worktree_root))
+            || is_live(g)
     };
-    // A folder that holds a repository means that one first. Only when it has no grant does the
-    // path find the grant of an earlier repository there, and the command says so.
-    let live = identity
-        .as_ref()
-        .and_then(|id| rec.grant_index(&id.grant_id));
-    let index = live.or_else(|| rec.grants.iter().position(by_folder));
-    if let Some(index) = index {
-        let removed = rec.grants.remove(index);
-        write_record(paths, &rec, "revoke-record")?;
-        let other = remove_config_of_app(paths, &removed.project_id, app_id, "revoke-settings")?;
-        let _ = write!(
-            stdout,
-            "GitHub App {app_id}: revoked access for project {label}. "
-        );
-        if let Some(other) = other {
-            let _ = writeln!(stdout, "Pushing with GitHub App {other} is unchanged.");
-        } else {
-            let _ = writeln!(
-                stdout,
-                "Running yards of this project using this App stop pushing, also a push on its way, and need a new start to push again."
-            );
+    let is_main =
+        |g: &AppGrant| g.project.has_main_folder(project_dir) || (live_main && is_live(g));
+    let fitting: Vec<usize> = (0..rec.grants.len())
+        .filter(|&i| fits(&rec.grants[i]))
+        .collect();
+    let mains: Vec<usize> = fitting
+        .iter()
+        .copied()
+        .filter(|&i| is_main(&rec.grants[i]))
+        .collect();
+    // The command that ends one grant by the folder that it records, which works also when the
+    // folder is gone: a grant always has the main folder that it records.
+    let ending = |g: &AppGrant| {
+        format!(
+            "`sandyard push revoke --app-id {app_id} {}`",
+            crate::printed::name_option("--project", &g.project.folder)
+        )
+    };
+    // That command ends every grant whose main folder is or was that folder, so it says which others.
+    let live_at = |folder: &Path| {
+        identify_project(folder)
+            .ok()
+            .filter(|id| {
+                GrantedProject::from_identity(id).is_ok_and(|now| now.has_main_folder(folder))
+            })
+            .map(|id| id.grant_id)
+    };
+    let also = |i: usize, ended: &[usize]| {
+        let folder = &rec.grants[i].project.folder;
+        let now = live_at(folder);
+        let others: Vec<String> = (0..rec.grants.len())
+            .filter(|j| *j != i && !ended.contains(j))
+            .filter(|&j| {
+                let o = &rec.grants[j];
+                o.project.has_main_folder(folder) || now.as_deref() == Some(o.project.id.as_str())
+            })
+            .map(|j| rec.grants[j].project.display_for_ls())
+            .collect();
+        match others.is_empty() {
+            true => String::new(),
+            false => format!(
+                "; that command also ends the grant of project {}, whose main folder is or was the same",
+                others.join(" and of project ")
+            ),
         }
-        if live.is_none() && identity.is_some() {
+    };
+    let command_of =
+        |i: usize, ended: &[usize]| format!("{}{}", ending(&rec.grants[i]), also(i, ended));
+    // A grant keeps a bounded list of worktrees. One with a full list may have been used from a folder
+    // that it does not record: when that folder is gone, or lies beside its folders, it is named too.
+    let near = |g: &AppGrant| {
+        let parent = project_dir.parent();
+        std::iter::once(&g.project.folder)
+            .chain(&g.project.worktrees)
+            .any(|path| path.parent() == parent)
+    };
+    let maybe: Vec<usize> = (0..rec.grants.len())
+        .filter(|i| !fitting.contains(i))
+        .filter(|&i| {
+            let g = &rec.grants[i];
+            g.project.worktrees.len() >= crate::yards::MAX_GRANT_WORKTREES
+                && (identity.is_none() || near(g))
+        })
+        .collect();
+    let maybe_lines = |ended: &[usize]| -> Vec<String> {
+        maybe
+            .iter()
+            .map(|&i| {
+                format!(
+                    "Project {} may also have been used from this folder, because its list of worktrees is full and Sandyard cannot tell. To end its grant: {}.",
+                    rec.grants[i].project.display_for_ls(),
+                    command_of(i, ended)
+                )
+            })
+            .collect()
+    };
+    let ended: Vec<usize> = match (mains.is_empty(), fitting.len()) {
+        (false, _) => mains,
+        (true, 1) => fitting.clone(),
+        (true, 0) => Vec::new(),
+        (true, _) => {
+            let named: Vec<_> = fitting
+                .iter()
+                .map(|&i| {
+                    format!(
+                        "{} {}",
+                        rec.grants[i].project.display_for_ls(),
+                        command_of(i, &[])
+                    )
+                })
+                .collect();
+            let mut message = format!(
+                "{} was a folder of more than one project with a grant for GitHub App {app_id}, and the main folder of none of them: {}. Nothing was revoked.",
+                fmt_path(project_dir),
+                named.join("; ")
+            );
+            for line in maybe_lines(&[]) {
+                message = format!("{message} {line}");
+            }
+            return Err(Refusal::new(RefusalKind::InvalidCommand, message)
+                .with_hint("To end the grant of one of them, run the command after its folder."));
+        }
+    };
+    if !ended.is_empty() {
+        let mut kept: Vec<String> = fitting
+            .iter()
+            .filter(|i| !ended.contains(i))
+            .map(|&i| {
+                format!(
+                    "Project {} keeps its grant for GitHub App {app_id}, because `{}` was only a worktree of it. To end it: {}.",
+                    rec.grants[i].project.display_for_ls(),
+                    fmt_path(project_dir),
+                    command_of(i, &ended)
+                )
+            })
+            .collect();
+        kept.extend(maybe_lines(&ended));
+        // Only then did the repository that is there now have no grant.
+        let had_live = fitting.iter().any(|&i| is_live(&rec.grants[i]));
+        let mut removed = Vec::new();
+        for &i in ended.iter().rev() {
+            removed.push(rec.grants.remove(i));
+        }
+        removed.reverse();
+        write_record(paths, &rec, "revoke-record")?;
+        for grant in &removed {
+            let other = remove_config_of_app(paths, &grant.project_id, app_id, "revoke-settings")?;
+            let shown = match is_live(grant) && live_main {
+                true => label.clone(),
+                false => grant.project.display_for_ls(),
+            };
+            let _ = write!(
+                stdout,
+                "GitHub App {app_id}: revoked access for project {shown}. "
+            );
+            if let Some(other) = other {
+                let _ = writeln!(stdout, "Pushing with GitHub App {other} is unchanged.");
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Running yards of this project using this App stop pushing, also a push on its way, and need a new start to push again."
+                );
+            }
+        }
+        if !had_live && identity.is_some() {
             let _ = writeln!(
                 stdout,
                 "That grant was of a repository that is no longer at `{}`. The repository there now had no grant for GitHub App {app_id}.",
                 fmt_path(project_dir)
             );
+        }
+        for line in kept {
+            let _ = writeln!(stdout, "{line}");
         }
         return Ok(None);
     }
@@ -2153,17 +2456,28 @@ pub fn change_app_grant(
         .iter()
         .map(|g| g.project.display_for_ls())
         .collect();
+    // Without a repository there, nobody can say that it had no access.
+    let said = match identity.is_none() {
+        true => format!("GitHub App {app_id}: No recorded folder matched. Nothing was revoked."),
+        false => {
+            // Push settings that an earlier revoke left can be gone now, so no word says that nothing changed.
+            format!("GitHub App {app_id}: project {label} already had no access.")
+        }
+    };
     let _ = match folders.is_empty() {
         true => writeln!(
             stdout,
-            "GitHub App {app_id}: project {label} already had no access (nothing changed); no projects currently have a grant for this App."
+            "{said} No projects currently have a grant for this App."
         ),
         false => writeln!(
             stdout,
-            "GitHub App {app_id}: project {label} already had no access (nothing changed). Folders with access to this App: {}.",
+            "{said} Folders with access to this App: {}.",
             folders.join(", ")
         ),
     };
+    for line in maybe_lines(&[]) {
+        let _ = writeln!(stdout, "{line}");
+    }
     Ok(None)
 }
 
@@ -2951,5 +3265,871 @@ mod tests {
             push_target_for_project(&paths, &project, &yard).unwrap(),
             None
         );
+    }
+
+    /// A path can have been a worktree of one repository and the main folder of another, and both can have a
+    /// grant. A revoke by that path ends the grant of the repository whose main folder it was, also when that
+    /// one is gone, and keeps the other. When the path was only a worktree of two repositories, it refuses and
+    /// revokes nothing. The control: a path that was a worktree of one repository finds its grant.
+    #[test]
+    fn a_revoke_by_a_reused_path_ends_the_grant_that_the_owner_named() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let no_creds = Some(Path::new("/nonexistent/systemd-creds"));
+        store_app_for_test(&paths, 100, Some(b"planted-key"), no_creds, &[]).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::handover::fixtures::limited_git()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let repository = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+            git(
+                dir,
+                &[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat(),
+            );
+        };
+        let worktree = |repo: &Path, at: &Path, branch: &str| {
+            git(
+                repo,
+                &["worktree", "add", "-q", "-b", branch, at.to_str().unwrap()],
+            );
+        };
+        let unlink = |repo: &Path, at: &Path| {
+            git(
+                repo,
+                &["worktree", "remove", "--force", at.to_str().unwrap()],
+            );
+        };
+        let change = |at: &Path, change| {
+            let mut out = Vec::new();
+            let done = change_app_grant(&paths, 100, at, change, &mut out);
+            (done.map(|_| ()), String::from_utf8(out).unwrap())
+        };
+        let granted = || {
+            let rec = load_scoped_app_record(&paths, 100).unwrap().unwrap();
+            let mut ids: Vec<_> = rec.grants.iter().map(|g| g.project.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let (a, c) = (base.join("a"), base.join("c"));
+        let shared = base.join("shared");
+        repository(&a);
+        repository(&c);
+        let id_a = identify_project(&a).unwrap().grant_id;
+        let id_c = identify_project(&c).unwrap().grant_id;
+
+        // The control.
+        worktree(&a, &shared, "one");
+        change(&shared, GrantChange::Grant).0.unwrap();
+        unlink(&a, &shared);
+        let (done, said) = change(&shared, GrantChange::Revoke);
+        done.unwrap();
+        assert_eq!(granted(), Vec::<String>::new(), "{said}");
+        assert!(said.contains(&a.display().to_string()), "{said}");
+
+        // A worktree of `a` first, then the main folder of `b`, which is gone now.
+        worktree(&a, &shared, "two");
+        change(&shared, GrantChange::Grant).0.unwrap();
+        unlink(&a, &shared);
+        repository(&shared);
+        let id_b = identify_project(&shared).unwrap().grant_id;
+        change(&shared, GrantChange::Grant).0.unwrap();
+        fs::remove_dir_all(&shared).unwrap();
+        let (done, said) = change(&shared, GrantChange::Revoke);
+        done.unwrap();
+        assert_eq!(granted(), vec![id_a.clone()], "{said}");
+        assert!(!granted().contains(&id_b));
+        assert!(
+            said.contains(&a.display().to_string()),
+            "the grant that stays: {said}"
+        );
+
+        // Only a worktree of `a` and of `c`: nobody but the owner knows which one is meant.
+        worktree(&c, &shared, "three");
+        change(&shared, GrantChange::Grant).0.unwrap();
+        unlink(&c, &shared);
+        let mut both = vec![id_a.clone(), id_c.clone()];
+        both.sort();
+        assert_eq!(granted(), both);
+        let (done, said) = change(&shared, GrantChange::Revoke);
+        let refused = done.unwrap_err();
+        assert!(
+            refused.message.contains("more than one project"),
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.contains(&a.display().to_string()),
+            "{refused:?}"
+        );
+        assert!(
+            refused.message.contains(&c.display().to_string()),
+            "{refused:?}"
+        );
+        assert!(said.is_empty(), "{said}");
+        assert_eq!(granted(), both);
+    }
+
+    /// One rule: every grant that fits the path, in any way, is taken. Those whose main folder is or was the path
+    /// end. Each other one is named as still allowed, with the command that ends it, and that command works
+    /// also when its folder is gone. Without such a main folder and with more than one other, nothing ends
+    /// and all are named.
+    #[test]
+    fn a_revoke_ends_each_grant_of_the_main_folder_and_names_every_other() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let no_creds = Some(Path::new("/nonexistent/systemd-creds"));
+        store_app_for_test(&paths, 100, Some(b"planted-key"), no_creds, &[]).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::handover::fixtures::limited_git()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let repository = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+            git(
+                dir,
+                &[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat(),
+            );
+            identify_project(dir).unwrap().grant_id
+        };
+        let worktree = |repo: &Path, at: &Path, branch: &str| {
+            git(
+                repo,
+                &["worktree", "add", "-q", "-b", branch, at.to_str().unwrap()],
+            );
+        };
+        let unlink = |repo: &Path, at: &Path| {
+            git(
+                repo,
+                &["worktree", "remove", "--force", at.to_str().unwrap()],
+            );
+        };
+        let change = |at: &Path, change| {
+            let mut out = Vec::new();
+            let done = change_app_grant(&paths, 100, at, change, &mut out);
+            (done.map(|_| ()), String::from_utf8(out).unwrap())
+        };
+        let granted = || {
+            let rec = load_scoped_app_record(&paths, 100).unwrap().unwrap();
+            let mut ids: Vec<_> = rec.grants.iter().map(|g| g.project.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let sorted = |mut ids: Vec<String>| {
+            ids.sort();
+            ids
+        };
+        // The command for a folder, as the output must print it.
+        let command = |folder: &Path| {
+            format!(
+                "`sandyard push revoke --app-id 100 {}`",
+                crate::printed::name_option("--project", folder)
+            )
+        };
+        // Runs a printed command by its folder.
+        let run = |said: &str, folder: &Path| {
+            assert!(said.contains(&command(folder)), "{said}");
+            change(folder, GrantChange::Revoke)
+        };
+        let w = base.join("w");
+
+        // The case of the reading: a worktree of `a` at W, then a worktree of `c` at W, both granted.
+        let (a, c) = (base.join("a"), base.join("c"));
+        let id_a = repository(&a);
+        let id_c = repository(&c);
+        worktree(&a, &w, "one");
+        change(&w, GrantChange::Grant).0.unwrap();
+        unlink(&a, &w);
+        worktree(&c, &w, "two");
+        change(&w, GrantChange::Grant).0.unwrap();
+        let both = sorted(vec![id_a.clone(), id_c.clone()]);
+        let (done, said) = change(&w, GrantChange::Revoke);
+        let refused = done.unwrap_err();
+        assert!(said.is_empty(), "{said}");
+        assert_eq!(granted(), both, "nothing ends");
+        let all = format!(
+            "{} {}",
+            refused.message,
+            refused.hint.clone().unwrap_or_default()
+        );
+        assert!(
+            all.contains(&command(&a)) && all.contains(&command(&c)),
+            "{all}"
+        );
+        // A printed command works also when the folder is gone.
+        unlink(&c, &w);
+        fs::remove_dir_all(&a).unwrap();
+        let (done, said) = run(&all, &a);
+        done.unwrap();
+        assert_eq!(granted(), vec![id_c.clone()], "{said}");
+        let (done, said) = run(&all, &c);
+        done.unwrap();
+        assert!(granted().is_empty(), "{said}");
+
+        // Two main checkouts at X, both moved away: both end.
+        let x = base.join("x");
+        let first = repository(&x);
+        change(&x, GrantChange::Grant).0.unwrap();
+        fs::rename(&x, base.join("x1")).unwrap();
+        let second = repository(&x);
+        change(&x, GrantChange::Grant).0.unwrap();
+        fs::rename(&x, base.join("x2")).unwrap();
+        assert_eq!(granted(), sorted(vec![first, second]));
+        let (done, said) = change(&x, GrantChange::Revoke);
+        done.unwrap();
+        assert!(granted().is_empty(), "{said}");
+        assert!(!said.contains("only a worktree"), "{said}");
+
+        // The main folder of `b` before, a granted worktree of `d` now: `b` ends, `d` is named with its command.
+        let (b, d) = (base.join("b"), base.join("d"));
+        repository(&b);
+        change(&b, GrantChange::Grant).0.unwrap();
+        fs::rename(&b, base.join("b-moved")).unwrap();
+        let id_d = repository(&d);
+        worktree(&d, &b, "three");
+        change(&b, GrantChange::Grant).0.unwrap();
+        let (done, said) = change(&b, GrantChange::Revoke);
+        done.unwrap();
+        assert_eq!(granted(), vec![id_d.clone()], "{said}");
+        assert!(said.contains(&command(&d)), "the grant that stays: {said}");
+        // `d` is the repository at that folder now, and it has a grant: no sentence may say otherwise.
+        assert!(!said.contains("had no grant"), "{said}");
+        let (done, said) = change(&d, GrantChange::Revoke);
+        done.unwrap();
+        assert!(granted().is_empty(), "{said}");
+        unlink(&d, &b);
+
+        // A printed command that would end another grant too says so in the same line: the main folder of `e`
+        // holds the granted repository `r` now.
+        let (e, p) = (base.join("e"), base.join("p"));
+        repository(&e);
+        worktree(&e, &p, "four");
+        change(&p, GrantChange::Grant).0.unwrap();
+        unlink(&e, &p);
+        repository(&p);
+        change(&p, GrantChange::Grant).0.unwrap();
+        fs::remove_dir_all(&p).unwrap();
+        fs::rename(&e, base.join("e-moved")).unwrap();
+        let id_r = repository(&e);
+        change(&e, GrantChange::Grant).0.unwrap();
+        let (done, said) = change(&p, GrantChange::Revoke);
+        done.unwrap();
+        let line = said
+            .lines()
+            .find(|line| line.contains(&command(&e)))
+            .expect(&said);
+        assert!(line.contains("also ends the grant of project"), "{line}");
+        assert!(granted().contains(&id_r));
+        let (done, said) = run(&said, &e);
+        done.unwrap();
+        assert!(granted().is_empty(), "{said}");
+    }
+
+    /// A grant keeps at most 16 worktrees. One with a full list may have been used from a folder that it does
+    /// not record, so a revoke of a folder near it names it with its command, also when it ends another grant,
+    /// and also when nothing fits. The control: a grant whose list is not full and that does not fit is not
+    /// named.
+    #[test]
+    fn a_grant_with_a_full_list_of_worktrees_is_named_as_maybe_used_from_the_folder() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let no_creds = Some(Path::new("/nonexistent/systemd-creds"));
+        store_app_for_test(&paths, 100, Some(b"planted-key"), no_creds, &[]).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::handover::fixtures::limited_git()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let repository = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+            git(
+                dir,
+                &[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat(),
+            );
+        };
+        let change = |at: &Path, change| {
+            let mut out = Vec::new();
+            let done = change_app_grant(&paths, 100, at, change, &mut out);
+            (done.map(|_| ()), String::from_utf8(out).unwrap())
+        };
+        let (g, other, w) = (base.join("g"), base.join("other"), base.join("w"));
+        repository(&g);
+        repository(&other);
+        change(&other, GrantChange::Grant).0.unwrap();
+        for i in 0..crate::yards::MAX_GRANT_WORKTREES {
+            let at = base.join(format!("g-{i}"));
+            git(
+                &g,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("b{i}"),
+                    at.to_str().unwrap(),
+                ],
+            );
+            change(&at, GrantChange::Grant).0.unwrap();
+        }
+        // `w` was the main folder of a gone repository.
+        repository(&w);
+        change(&w, GrantChange::Grant).0.unwrap();
+        fs::remove_dir_all(&w).unwrap();
+        let maybe = "may also have been used from this folder";
+        let command = format!(
+            "`sandyard push revoke --app-id 100 {}`",
+            crate::printed::name_option("--project", &g)
+        );
+        // Also a folder that no grant knows.
+        let never = base.join("never");
+        for at in [&w, &never] {
+            let (done, said) = change(at, GrantChange::Revoke);
+            done.unwrap();
+            let line = said.lines().find(|line| line.contains(maybe)).expect(&said);
+            assert!(line.contains(&command), "{line}");
+            let other = format!("Project {} may", other.display());
+            assert!(!said.contains(&other), "the control: {said}");
+        }
+    }
+
+    /// A revoke by a relative spelling of a folder, as `.`, `..`, a trailing slash or `a/../b`, is the
+    /// revoke by that folder: the same grants end and the same words are said. A folder that no grant
+    /// knows and that is gone says that no recorded folder matched.
+    #[test]
+    fn a_revoke_by_a_relative_path_is_the_revoke_by_the_absolute_path() {
+        let _alone = crate::yards::FORK_GUARD
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::handover::fixtures::limited_git()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let repository = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+            git(
+                dir,
+                &[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat(),
+            );
+        };
+        // The same case for each spelling, in a store of its own: a worktree of `a` at `w`, then the main
+        // folder of a gone repository at `w`.
+        let case = |n: usize, spelled: &dyn Fn(&Path, &str) -> PathBuf| -> (String, String) {
+            let home = base.join(format!("case-{n}"));
+            let paths = SandyardPaths::with_base(&home);
+            let no_creds = Some(Path::new("/nonexistent/systemd-creds"));
+            store_app_for_test(&paths, 100, Some(b"planted-key"), no_creds, &[]).unwrap();
+            let change = |at: &Path, change| {
+                let mut out = Vec::new();
+                let done = change_app_grant(&paths, 100, at, change, &mut out);
+                (done.map(|_| ()), String::from_utf8(out).unwrap())
+            };
+            let (a, w) = (home.join("a"), home.join("w"));
+            repository(&a);
+            git(
+                &a,
+                &["worktree", "add", "-q", "-b", "one", w.to_str().unwrap()],
+            );
+            change(&w, GrantChange::Grant).0.unwrap();
+            git(&a, &["worktree", "remove", "--force", w.to_str().unwrap()]);
+            repository(&w);
+            change(&w, GrantChange::Grant).0.unwrap();
+            fs::remove_dir_all(&w).unwrap();
+            let (done, said) = change(&spelled(&home, "w"), GrantChange::Revoke);
+            done.unwrap();
+            let (done, none) = change(&spelled(&home, "never"), GrantChange::Revoke);
+            done.unwrap();
+            let strip = |text: &str| text.replace(&home.display().to_string(), "HOME");
+            (strip(&said), strip(&none))
+        };
+        let here = std::env::current_dir().unwrap();
+        let relative = |home: &Path, name: &str| home.strip_prefix(&here).unwrap().join(name);
+        let absolute = case(0, &|home, name| home.join(name));
+        assert!(
+            absolute.0.contains("Project HOME/a keeps its grant"),
+            "{}",
+            absolute.0
+        );
+        assert!(
+            absolute
+                .1
+                .contains("No recorded folder matched. Nothing was revoked."),
+            "{}",
+            absolute.1
+        );
+        assert!(
+            !absolute.1.contains("already had no access"),
+            "{}",
+            absolute.1
+        );
+        type Spelling<'a> = &'a dyn Fn(&Path, &str) -> PathBuf;
+        let spellings: [Spelling; 4] = [
+            &|home, name| relative(home, name),
+            &|home, name| PathBuf::from(format!("{}/", relative(home, name).display())),
+            &|home, name| {
+                Path::new(".")
+                    .join(relative(home, "."))
+                    .join(".")
+                    .join(name)
+            },
+            // `..` at the beginning, where the folder of the person is known without links.
+            &|home, name| {
+                let up = Path::new("..").join(here.file_name().unwrap());
+                up.join(relative(home, name))
+            },
+        ];
+        for (n, spelled) in spellings.into_iter().enumerate() {
+            let got = case(n + 1, spelled);
+            assert_eq!(got, absolute, "spelling {n}");
+        }
+    }
+
+    /// `..` after a name can lead through a link elsewhere than its words, also to a folder that was moved
+    /// or cannot be read, and a revoke would then end another grant. So it is refused in one line, and no
+    /// grant ends, whatever the file system holds: `link/../b` with `link` leading to `other/sub`, while
+    /// `other/b` is there, after it was moved away, and with `link/../box/b` while `other/box` cannot be
+    /// read; and `a/../b` through a real folder. The control: `..` at the beginning revokes.
+    #[test]
+    fn a_revoke_with_dot_dot_after_a_name_ends_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _alone = crate::yards::FORK_GUARD
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&home);
+        let no_creds = Some(Path::new("/nonexistent/systemd-creds"));
+        store_app_for_test(&paths, 100, Some(b"planted-key"), no_creds, &[]).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = crate::handover::fixtures::limited_git()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let repository = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            let name = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+            git(
+                dir,
+                &[&name[..], &["commit", "-q", "--allow-empty", "-m", "a"]].concat(),
+            );
+        };
+        let change = |at: &Path, change| {
+            let mut out = Vec::new();
+            let done = change_app_grant(&paths, 100, at, change, &mut out);
+            (done.map(|_| ()), String::from_utf8(out).unwrap())
+        };
+        let granted = || {
+            load_scoped_app_record(&paths, 100)
+                .unwrap()
+                .unwrap()
+                .grants
+                .len()
+        };
+        let (b, other_b, other_box) =
+            (home.join("b"), home.join("other/b"), home.join("other/box"));
+        fs::create_dir_all(home.join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(home.join("other/sub"), home.join("link")).unwrap();
+        repository(&b);
+        repository(&other_b);
+        repository(&other_box.join("b"));
+        for granted_at in [&b, &other_b, &other_box.join("b")] {
+            change(granted_at, GrantChange::Grant).0.unwrap();
+        }
+        let refused = |at: PathBuf| {
+            let (done, said) = change(&at, GrantChange::Revoke);
+            let refusal = done.unwrap_err();
+            assert!(said.is_empty(), "{at:?}: {said}");
+            assert_eq!(granted(), 3, "{at:?}: nothing ends");
+            assert_eq!(
+                refusal.message,
+                "Nothing was revoked. Use `..` only at the start of a relative path."
+            );
+        };
+        refused(home.join("link/../b"));
+        fs::rename(&other_b, home.join("moved")).unwrap();
+        refused(home.join("link/../b"));
+        fs::rename(home.join("moved"), &other_b).unwrap();
+        fs::set_permissions(&other_box, fs::Permissions::from_mode(0o000)).unwrap();
+        refused(home.join("link/../box/b"));
+        fs::set_permissions(&other_box, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(home.join("x")).unwrap();
+        refused(home.join("x/../b"));
+        refused(b.join(".."));
+        refused(Path::new("/..").join(b.strip_prefix("/").unwrap()));
+        let here = std::env::current_dir().unwrap();
+        let below = b.strip_prefix(&here).unwrap();
+        refused(Path::new(".").join(below).join("..").join("b"));
+        // The control: `..` at the beginning.
+        let up = Path::new("..").join(here.file_name().unwrap()).join(below);
+        let (done, said) = change(&up, GrantChange::Revoke);
+        done.unwrap();
+        assert!(said.contains("revoked access"), "{said}");
+        assert_eq!(granted(), 2, "{said}");
+    }
+
+    /// A revoke can remove push settings that an earlier revoke left, also when the project had no grant.
+    /// So the answer does not say that nothing changed. The control: the project is named as one without
+    /// access.
+    #[test]
+    fn a_revoke_without_a_grant_does_not_say_that_nothing_changed() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&base).unwrap();
+        let tmp = tempfile::tempdir_in(&base).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let no_creds = Some(Path::new("/nonexistent/systemd-creds"));
+        store_app_for_test(&paths, 100, Some(b"planted-key"), no_creds, &[]).unwrap();
+        let project = base.join("a");
+        fs::create_dir_all(project.join(".git/objects")).unwrap();
+        fs::create_dir_all(project.join(".git/refs")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut out = Vec::new();
+        change_app_grant(&paths, 100, &project, GrantChange::Revoke, &mut out).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        assert!(said.contains("project a already had no access."), "{said}");
+        assert!(!said.contains("nothing changed"), "{said}");
+    }
+
+    /// A key of the App that was stored unencrypted, before this computer could encrypt, is used by
+    /// no start once another key is stored encrypted. A preview says so as the start does, and both
+    /// name `push on` with Enter, which stores the same key encrypted, not a new key file. A key
+    /// file that is cut off is refused by the preview too. The control: before the store encrypts,
+    /// the preview takes the App.
+    #[test]
+    fn a_plain_app_key_in_a_store_that_encrypts_is_refused_with_push_on_and_enter() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+        let no_creds = Path::new("/nonexistent/systemd-creds");
+        store_app_for_test(
+            &paths,
+            7,
+            Some(b"key"),
+            Some(no_creds),
+            &[(PROJECT, PROJECT)],
+        )
+        .unwrap();
+        let cfg = ProjectPushConfig {
+            project_id: PROJECT.into(),
+            repository: "o/r".into(),
+            repository_id: 1,
+            installation_id: 2,
+            app_id: 7,
+            all_yards: true,
+            enabled_yards: BTreeSet::new(),
+            disabled_yards: BTreeSet::new(),
+        };
+        write_config(&paths, &cfg, "test-settings").unwrap();
+        let project = project_identity(PROJECT);
+        let yard = YardId::new("yard-1").unwrap();
+        assert!(
+            push_target_for_project(&paths, &project, &yard)
+                .unwrap()
+                .is_some()
+        );
+
+        let creds = dir.path().join("creds");
+        fs::write(
+            &creds,
+            "#!/bin/sh\ncase \" $* \" in\n*\" encrypt \"*) exec base64 -w0 ;;\n\
+             *\" decrypt \"*) exec base64 -d ;;\nesac\nexit 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::secrets::store_scoped_with_creds_bin(
+            &paths,
+            SecretScope::ApiKey,
+            "model",
+            b"made-up-api-key",
+            &creds,
+        )
+        .unwrap();
+        let here = format!(
+            "`sandyard push on --app-id 7 --project {}`",
+            project.worktree_root.display()
+        );
+        let refused = push_target_for_project(&paths, &project, &yard).unwrap_err();
+        let hint = refused.hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains(&here) && hint.contains("Enter"),
+            "{refused:?}"
+        );
+        assert!(!hint.contains("--key-file"), "{refused:?}");
+        let enter = "`sandyard push on --app-id 7`";
+        // Where the project and its yards are not known, the hint names no whole command, as
+        // one without `--yard` would switch pushing on for yards where it is off.
+        let refused = load_app_key(&paths, 7, &creds).unwrap_err();
+        let hint = refused.hint.clone().unwrap_or_default();
+        assert!(
+            hint.contains("`--app-id 7`") && hint.contains("Enter"),
+            "{refused:?}"
+        );
+        assert!(
+            !hint.contains("--key-file") && !hint.contains(enter),
+            "{refused:?}"
+        );
+        assert!(hint.contains("`--yard NAME`"), "{refused:?}");
+
+        // An empty key file is there, and `push on` compares the stored key with a new key file, so
+        // it needs `--replace-key` as a cut one does.
+        let file_empty = crate::secrets::secrets_dir_path(&paths)
+            .unwrap()
+            .join(format!("github-app.{}", scoped_app_secret_name(7)));
+        fs::write(&file_empty, b"").unwrap();
+        let hint = push_target_for_project(&paths, &project, &yard)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default();
+        assert!(hint.contains("--replace-key"), "{hint}");
+        // A key file that is cut off needs the key file again.
+        let file = crate::secrets::secrets_dir_path(&paths)
+            .unwrap()
+            .join(format!("github-app.{}", scoped_app_secret_name(7)));
+        fs::write(&file, b"x").unwrap();
+        let refused = push_target_for_project(&paths, &project, &yard).unwrap_err();
+        let hint = refused.hint.unwrap_or_default();
+        assert!(
+            hint.contains("--key-file FILE --replace-key --project")
+                && hint.contains("every project that uses this App"),
+            "{hint}"
+        );
+
+        // Pushing on for one yard only: the command names that yard, and says what the option
+        // does when it is left out.
+        let cfg = ProjectPushConfig {
+            all_yards: false,
+            enabled_yards: BTreeSet::from(["yard-1".to_owned()]),
+            ..cfg
+        };
+        write_config(&paths, &cfg, "test-settings").unwrap();
+        let hint = push_target_for_project(&paths, &project, &yard)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default();
+        assert!(hint.contains(" --yard yard-1`"), "{hint}");
+        assert!(hint.contains("Without `--yard`"), "{hint}");
+
+        // Pushing on for the project with one yard switched off: the command names the yard too,
+        // because without `--yard` the yard that is off would push again.
+        let cfg = ProjectPushConfig {
+            all_yards: true,
+            enabled_yards: BTreeSet::new(),
+            disabled_yards: BTreeSet::from(["yard-2".to_owned()]),
+            ..cfg
+        };
+        write_config(&paths, &cfg, "test-settings").unwrap();
+        let hint = push_target_for_project(&paths, &project, &yard)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default();
+        assert!(hint.contains(" --yard yard-1`"), "{hint}");
+        assert!(hint.contains("Without `--yard`"), "{hint}");
+        // A preview of a new yard cannot name it, as `push on` takes only a yard that is there.
+        let new = YardId::new("yard-9").unwrap();
+        let hint = push_target_for_start(&paths, &project, &new, true)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default();
+        assert!(hint.contains(" --yard NAME`"), "{hint}");
+        assert!(hint.contains(FOR_NAME), "{hint}");
+        // Pushing on for the project, with no yard switched off: no `--yard` is needed.
+        let cfg = ProjectPushConfig {
+            disabled_yards: BTreeSet::new(),
+            ..cfg
+        };
+        write_config(&paths, &cfg, "test-settings").unwrap();
+        let hint = push_target_for_project(&paths, &project, &yard)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default();
+        assert!(!hint.contains("--yard"), "{hint}");
+    }
+
+    /// The sentence for `--yard NAME` where the command cannot name the yard.
+    const FOR_NAME: &str = "For NAME, choose an existing yard whose name allows pushing. If \
+        pushing is off there, this turns it on. If none qualifies, use another project and yard \
+        set up for this App if you have one, changing both `--project` and `--yard`.";
+
+    /// The sentence of both general hints about `--yard`.
+    const GENERAL_YARD: &str = "Use `--yard NAME` to enable an existing yard. Other yard \
+        settings are preserved only with the same App and repository, a current grant and \
+        readable settings. Omitting `--yard` enables every yard in this project.";
+
+    /// Throwaway paths under `target/`, and App 7 with a grant for [`PROJECT`], with `key` or no
+    /// key, and pushing on for the project with yard-2 off.
+    fn app_with_one_yard_off(key: Option<&[u8]>) -> (tempfile::TempDir, SandyardPaths) {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let dir = tempfile::tempdir_in(&target).unwrap();
+        let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+        let no_creds = Path::new("/nonexistent/systemd-creds");
+        store_app_for_test(&paths, 7, key, Some(no_creds), &[(PROJECT, PROJECT)]).unwrap();
+        let cfg = ProjectPushConfig {
+            project_id: PROJECT.into(),
+            repository: "o/r".into(),
+            repository_id: 1,
+            installation_id: 2,
+            app_id: 7,
+            all_yards: true,
+            enabled_yards: BTreeSet::new(),
+            disabled_yards: BTreeSet::from(["yard-2".to_owned()]),
+        };
+        write_config(&paths, &cfg, "test-settings").unwrap();
+        (dir, paths)
+    }
+
+    /// A record that cannot be read is put aside by `push on` with a key file, and the new one
+    /// grants only that project, so its hint says so, not that other yards keep their settings.
+    #[test]
+    fn a_damaged_app_record_gets_the_hint_of_a_new_record() {
+        let (_dir, paths) = app_with_one_yard_off(Some(b"key"));
+        assert!(read_record(&paths, 7).unwrap().is_some());
+        let apps = CheckedPushDir::open(&paths, Some("apps")).unwrap().unwrap();
+        fs::write(apps.path.join("7.json"), b"{").unwrap();
+        let refused = read_record(&paths, 7).unwrap_err();
+        assert_eq!(
+            refused.hint.as_deref(),
+            Some(
+                "Outside the yard, run `sandyard push on` with `--app-id 7` and `--key-file FILE` \
+                 in the project you want to grant. The new record grants only this project. With \
+                 `--yard NAME` only that yard has pushing on. Without it every yard of this \
+                 project does."
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// With no key, `push grant` refuses. Its hint asks for no project with a grant, which may be
+    /// none, and names `--replace-key` for a key that is there but empty or damaged.
+    #[test]
+    fn a_missing_app_key_gets_the_general_key_file_hint() {
+        let (_dir, paths) = app_with_one_yard_off(None);
+        let rec = read_record(&paths, 7).unwrap().unwrap();
+        let refused = require_key(&paths, &rec).unwrap_err();
+        assert_eq!(
+            refused.hint.as_deref(),
+            Some(
+                format!(
+                    "Outside the yard, run `sandyard push on` with `--app-id 7` and `--key-file \
+                     FILE` in a project you want to grant. If the stored key is empty or damaged, \
+                     add `--replace-key`. This replaces the key for every project using this App. \
+                     {GENERAL_YARD}"
+                )
+                .as_str()
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// A plain key that cannot be used is refused also when Enter tries to store it again, so
+    /// that refusal names the key file, not Enter again. The control: the check of the rules
+    /// refuses it as a plain key, with Enter.
+    #[test]
+    fn a_damaged_plain_app_key_is_not_sent_back_to_enter() {
+        let (dir, paths) = app_with_one_yard_off(Some(b"key"));
+        let creds = dir.path().join("creds");
+        fs::write(
+            &creds,
+            "#!/bin/sh\ncase \" $* \" in\n*\" encrypt \"*) exec base64 -w0 ;;\n\
+             *\" decrypt \"*) exec base64 -d ;;\nesac\nexit 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::secrets::store_scoped_with_creds_bin(
+            &paths,
+            SecretScope::ApiKey,
+            "model",
+            b"made-up-api-key",
+            &creds,
+        )
+        .unwrap();
+        let hint = load_app_key(&paths, 7, &creds)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default();
+        assert!(hint.contains("press Enter"), "{hint}");
+        assert!(hint.ends_with(GENERAL_YARD), "{hint}");
+        let refused = load_app_key_to_store_again(&paths, 7, &creds).unwrap_err();
+        let hint = refused.hint.unwrap_or_default();
+        assert!(!hint.contains("Enter"), "{hint}");
+        assert!(
+            hint.contains("`--key-file FILE`") && hint.contains("add `--replace-key`"),
+            "{hint}"
+        );
+    }
+
+    /// The repair of a yard whose name cannot start a branch: `push on --yard` refuses that yard.
+    fn repair_for_the_yard(name: &str) -> String {
+        let (_dir, paths) = app_with_one_yard_off(None);
+        let yard = YardId::new(name).unwrap();
+        assert!(!super::super::github::fits_branch_name(name));
+        push_target_for_project(&paths, &project_identity(PROJECT), &yard)
+            .unwrap_err()
+            .hint
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_yard_with_two_dots_is_not_named_in_the_repair() {
+        let hint = repair_for_the_yard("a..b");
+        assert!(!hint.contains("a..b"), "{hint}");
+        assert!(hint.contains(" --yard NAME`"), "{hint}");
+        assert!(hint.contains(FOR_NAME), "{hint}");
+        assert!(hint.contains("Without `--yard`"), "{hint}");
+    }
+
+    #[test]
+    fn a_yard_ending_in_lock_is_not_named_in_the_repair() {
+        let hint = repair_for_the_yard("dev.lock");
+        assert!(!hint.contains("dev.lock"), "{hint}");
+        assert!(hint.contains(" --yard NAME`"), "{hint}");
+        assert!(hint.contains(FOR_NAME), "{hint}");
+        assert!(hint.contains("Without `--yard`"), "{hint}");
     }
 }

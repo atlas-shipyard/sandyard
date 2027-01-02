@@ -525,7 +525,7 @@ fn a_key_for_a_server_of_the_settings_closes_the_direct_way_everywhere() {
     let home = owner.home("yard-1");
     until("the yard runs", PATIENCE, || home.join("ready").exists());
     let closed = "In 1 running yard one.example:443 stays closed for direct connections while it \
-                  runs, because of a key route or pushing.\n";
+                  runs, because of a key, a key route or pushing.\n";
     for (words, first) in [
         (
             &["allow", "one.example"][..],

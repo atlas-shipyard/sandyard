@@ -23,7 +23,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -3077,6 +3077,9 @@ fn hand_over(
 static STOP_LINE: AtomicI32 = AtomicI32::new(-1);
 
 static STOP_ASKED: AtomicBool = AtomicBool::new(false);
+/// How many times somebody has asked, so that a later wait can tell a new request from the one that
+/// stopped the run.
+static STOP_TIMES: AtomicU64 = AtomicU64::new(0);
 
 /// While this value lives, Ctrl-C, `SIGQUIT`, `SIGTERM` and `SIGHUP` do not end this program. The
 /// handler itself writes one letter for the supervisor into a pipe, so the order is out before
@@ -3140,6 +3143,11 @@ impl StopLine {
         STOP_ASKED.load(Ordering::SeqCst)
     }
 
+    /// How many times somebody has asked so far.
+    pub(crate) fn times_asked() -> u64 {
+        STOP_TIMES.load(Ordering::SeqCst)
+    }
+
     /// The pump leaves one byte before closing the connection if it had to cut the input.
     pub(crate) fn input_lost(&mut self) -> bool {
         self.lost.read(&mut [0]).is_ok_and(|n| n == 1)
@@ -3194,6 +3202,7 @@ extern "C" fn on_stop(_: libc::c_int) {
     unsafe {
         let errno = *libc::__errno_location();
         STOP_ASKED.store(true, Ordering::SeqCst);
+        STOP_TIMES.fetch_add(1, Ordering::SeqCst);
         libc::write(STOP_LINE.load(Ordering::SeqCst), b"s".as_ptr().cast(), 1);
         *libc::__errno_location() = errno;
     }
@@ -5137,7 +5146,8 @@ enum Part {
 /// Letters of UTF-8 are held back until they are complete, and come out only when they are valid
 /// (shortest form, no surrogate, nothing above U+10FFFF). A byte that breaks a letter, or ends
 /// the output inside of one, gives U+FFFD, and the byte itself is handled as the start of
-/// something new. So a byte `80` to `9F` comes out only as a part of a letter.
+/// something new. So does a byte that can be no part of a letter here: `A0` to `C1` and `F5` to
+/// `FF`. A byte `80` to `9F` comes out only as a part of a letter.
 ///
 /// A terminal that is not in UTF-8 mode reads single bytes and can take such a part for an 8-bit
 /// control. For it, [`OutputFilter::fit`] makes this a filter that lets only ASCII out: each letter,
@@ -5378,6 +5388,8 @@ impl OutputFilter {
                                 _ => (0x80, 0xBF),
                             };
                         }
+                        // No letter begins with these, and none has them alone.
+                        0xA0..=0xC1 | 0xF5..=0xFF => self.letter(&REPLACEMENT, out),
                         _ => self.letter(&[b], out),
                     }
                     return;
@@ -6029,7 +6041,9 @@ fn interrupt() -> libc::sigset_t {
     }
 }
 
-static LATE_END: AtomicBool = AtomicBool::new(false);
+/// How many [`LateEnd`] values live. One can be held inside another, as `prove` holds one and each of
+/// its checks one of their own.
+static LATE_END: AtomicUsize = AtomicUsize::new(0);
 /// The signal that came while a [`LateEnd`] was held, or 0.
 static ASKED_TO_END: AtomicI32 = AtomicI32::new(0);
 /// Can be read from the moment when that signal came, because nobody takes the byte out. So a wait
@@ -6040,7 +6054,11 @@ static END_ASKED: OnceLock<(io::PipeReader, io::PipeWriter)> = OnceLock::new();
 /// it can first put away what it has started. The work in between looks at [`asked_to_end`], and
 /// whoever has put everything away calls [`end_if_asked`]. A second signal ends the program at once.
 /// Programs started meanwhile do not inherit this.
-pub(crate) struct LateEnd(Vec<(libc::c_int, libc::sigaction)>);
+pub(crate) struct LateEnd;
+
+/// The actions that the first [`LateEnd`] found, which the last one to go gives back, in whatever
+/// order they go. Under this lock the count in [`LATE_END`] changes too.
+static FIRST_ACTIONS: Mutex<Vec<(libc::c_int, libc::sigaction)>> = Mutex::new(Vec::new());
 
 impl LateEnd {
     pub(crate) fn hold() -> Self {
@@ -6050,6 +6068,7 @@ impl LateEnd {
         {
             let _ = END_ASKED.set(pipe);
         }
+        let mut first = FIRST_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
         let mut old_actions = Vec::new();
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: the structures hold only numbers, for which zero is a valid value, and live
@@ -6069,23 +6088,27 @@ impl LateEnd {
                 }
             }
         }
-        LATE_END.store(true, Ordering::SeqCst);
-        Self(old_actions)
+        if LATE_END.fetch_add(1, Ordering::SeqCst) == 0 {
+            *first = old_actions;
+        }
+        Self
     }
 
     /// Whether one is held. A program that puts something away must then not hear the Ctrl-C of the
     /// terminal, which goes to the whole group of processes.
     pub(crate) fn is_held() -> bool {
-        LATE_END.load(Ordering::SeqCst)
+        LATE_END.load(Ordering::SeqCst) > 0
     }
 }
 
 impl Drop for LateEnd {
     fn drop(&mut self) {
-        LATE_END.store(false, Ordering::SeqCst);
-        for (signal, old) in &self.0 {
-            // SAFETY: gives back exactly what `hold` has read.
-            unsafe { libc::sigaction(*signal, old, ptr::null_mut()) };
+        let mut first = FIRST_ACTIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if LATE_END.fetch_sub(1, Ordering::SeqCst) == 1 {
+            for (signal, old) in first.drain(..) {
+                // SAFETY: gives back exactly what the first `hold` has read.
+                unsafe { libc::sigaction(signal, &raw const old, ptr::null_mut()) };
+            }
         }
     }
 }
@@ -7422,6 +7445,8 @@ mod tests {
 
     #[test]
     fn queued_port_changes_require_a_caller_still_waiting() {
+        // A process that another test starts would keep the closed socket open for a moment.
+        let _guard = crate::yards::FORK_GUARD.write().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run/socket");
         let mut session = create_supervisor_io(&path, RunMode::Unattended, false).unwrap();
@@ -9497,5 +9522,147 @@ mod tests {
             closed_before_ready.message,
             "The yard ended before it confirmed the start. The command may have run."
         );
+    }
+
+    /// A byte that can begin no letter of UTF-8 and is none itself comes out as U+FFFD, as a broken
+    /// letter does, on a terminal, in a pipe and in a file alike. The comparison is the way of the
+    /// standard library, which replaces each longest broken part once, over every sequence of up to
+    /// four of these bytes, whole and one byte at a time. Bytes `80` to `9F` and `ESC` are left out:
+    /// alone they are controls, which the filter drops.
+    #[test]
+    fn every_byte_that_is_no_letter_comes_out_as_a_sign() {
+        let bytes = [
+            b'a', 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xC3, 0xE0, 0xED, 0xEF, 0xF0, 0xF4, 0xF5, 0xFF,
+        ];
+        let mut inputs = vec![vec![]];
+        for _ in 0..4 {
+            let longer: Vec<Vec<u8>> = inputs
+                .iter()
+                .filter(|input| input.len() == inputs.last().unwrap().len())
+                .flat_map(|input| {
+                    bytes
+                        .iter()
+                        .map(move |b| [input.as_slice(), &[*b]].concat())
+                })
+                .collect();
+            inputs.extend(longer);
+        }
+        assert_eq!(
+            inputs.len(),
+            1 + 14 + 14 * 14 + 14 * 14 * 14 + 14 * 14 * 14 * 14
+        );
+        for input in &inputs {
+            let wanted = String::from_utf8_lossy(input).into_owned();
+            let mut whole = OutputFilter::new();
+            let mut out = whole.filter(input);
+            out.extend(whole.finish());
+            assert_eq!(out, wanted.as_bytes(), "{input:02x?}");
+            let mut pieces = OutputFilter::new();
+            let mut out = input
+                .iter()
+                .flat_map(|b| pieces.filter(&[*b]))
+                .collect::<Vec<_>>();
+            out.extend(pieces.finish());
+            assert_eq!(out, wanted.as_bytes(), "in pieces: {input:02x?}");
+        }
+        // The control: a terminal that reads single bytes gets `?` for each of them.
+        let mut ascii = OutputFilter::only_ascii();
+        assert_eq!(ascii.filter(b"\xa0\xbf\xc0\xc1\xf5\xffa"), b"??????a");
+    }
+
+    /// An answer of the terminal that comes after its ten seconds never reaches the command as typed
+    /// keys, also when it is cut right after its Escape or at any other place: a lone Escape still
+    /// waits a moment for the rest while an answer can come. A key typed after it arrives.
+    #[test]
+    fn a_late_answer_cut_at_any_place_reaches_no_command() {
+        let answer = b"\x1b[3;22R";
+        for cut in 1..answer.len() {
+            let (reader, mut writer) = io::pipe().unwrap();
+            let mut reader = File::from(OwnedFd::from(reader));
+            let mut question = Question {
+                open: true,
+                expected: Some(Instant::now() - Duration::from_secs(1)),
+                reads_utf8: None,
+                typed: Vec::new(),
+            };
+            assert!(question.gives_up());
+            writer.write_all(&answer[..cut]).unwrap();
+            let rest = answer[cut..].to_vec();
+            let later = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                writer.write_all(&rest).unwrap();
+                writer.write_all(b"x").unwrap();
+                writer
+            });
+            let mut seen: Vec<u8> = Vec::new();
+            let mut buffer = [0u8; 64];
+            let end = Instant::now() + Duration::from_secs(5);
+            while seen != b"x" && Instant::now() < end {
+                match question.read(&mut reader, &mut buffer) {
+                    Ok(n) => seen.extend(&buffer[..n]),
+                    Err(e) => assert_eq!(e.kind(), ErrorKind::WouldBlock, "cut {cut}"),
+                }
+                if seen.len() > answer.len() {
+                    break;
+                }
+            }
+            drop(later.join().unwrap());
+            assert_eq!(seen, b"x", "cut after {cut} bytes");
+            assert!(!question.open, "cut {cut}");
+        }
+    }
+
+    /// A [`LateEnd`] held inside another leaves it held when it goes, so the programs of systemd that
+    /// the outer one starts after that still do not hear the Ctrl-C of the terminal. Its own process
+    /// holds the signals, so the test runs itself again.
+    #[test]
+    fn a_late_end_inside_another_leaves_it_held() {
+        const INNER: &str = "SANDYARD_TEST_NESTED_LATE_END";
+        if std::env::var_os(INNER).is_none() {
+            let name = "terminal::tests::a_late_end_inside_another_leaves_it_held";
+            let _guard = crate::yards::FORK_GUARD.read().unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("held to the end"));
+            return;
+        }
+        let handler = || {
+            // SAFETY: the structure holds only numbers, and the call only reads the action.
+            unsafe {
+                let mut now: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGINT, ptr::null(), &raw mut now);
+                now.sa_sigaction
+            }
+        };
+        let before = handler();
+        assert!(!LateEnd::is_held());
+        let outer = LateEnd::hold();
+        assert!(LateEnd::is_held());
+        let held = handler();
+        assert_ne!(held, before);
+        for _ in 0..2 {
+            let inner = LateEnd::hold();
+            assert!(LateEnd::is_held());
+            drop(inner);
+            assert!(LateEnd::is_held());
+            assert_eq!(handler(), held);
+        }
+        drop(outer);
+        assert!(!LateEnd::is_held());
+        assert_eq!(handler(), before);
+        // The outer one can also go first.
+        let outer = LateEnd::hold();
+        let inner = LateEnd::hold();
+        drop(outer);
+        assert!(LateEnd::is_held());
+        assert_eq!(handler(), held);
+        drop(inner);
+        assert!(!LateEnd::is_held());
+        assert_eq!(handler(), before);
+        println!("held to the end");
     }
 }

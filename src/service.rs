@@ -590,15 +590,11 @@ pub(crate) fn manager_in(
             "User systemd refused the operation or is unavailable. {}",
             escape_control_chars(line, false)
         ));
-        let hint = too_long_for_a_socket(line, runtime, 0);
-        return Err(refusal.with_hint(match &hint {
-            Some(hint) => hint,
-            None if lacks_the_bus_package_here(line, runtime) => INSTALL_THE_BUS_PACKAGE,
-            None => after_refusal(line).unwrap_or(
-                "Run `systemctl --user status` to see whether the systemd of your user works. If \
-                 it does, report the problem with this message.",
-            ),
-        }));
+        return Err(refusal.with_hint(what_helps(line, runtime).unwrap_or_else(|| {
+            "Run `systemctl --user status` to see whether the systemd of your user works. If it \
+             does, report the problem with this message."
+                .into()
+        })));
     }
     String::from_utf8(out.stdout).map_err(|_| limits("Invalid systemd reply."))
 }
@@ -632,6 +628,21 @@ pub(crate) fn too_long_for_a_socket(
         )
     })
 }
+
+/// What the owner can do when a program of systemd said `line` for a service of this user, if that
+/// is known: the same words for the same cause, whichever command meets it.
+pub(crate) fn what_helps(line: &str, runtime: Option<&Path>) -> Option<String> {
+    too_long_for_a_socket(line, runtime, 0)
+        .or_else(|| {
+            lacks_the_bus_package_here(line, runtime).then(|| INSTALL_THE_BUS_PACKAGE.into())
+        })
+        .or_else(|| after_refusal(line).map(str::to_owned))
+}
+
+/// The words of [`what_helps`] when the folder for the sockets of the user is not set at all, as
+/// after `su` or `sudo`: no program of systemd can connect to the services of the user then.
+pub(crate) const NO_USER_SESSION: &str =
+    "Start a new login session as this user, not with `su` or `sudo`.";
 
 /// The same for a refusal of a caller that has asked `systemctl` in its own way, in the language C.
 pub(crate) fn with_the_reason(refusal: Refusal, stderr: &[u8]) -> Refusal {
@@ -667,7 +678,7 @@ fn lacks_the_bus_package(os_release: &Path, units: &Path, runtime: &Path) -> boo
 /// What the owner can do when systemd refuses with this line.
 fn after_refusal(line: &str) -> Option<&'static str> {
     if line.contains("Failed to connect") {
-        return Some("Start a new login session as this user, not with `su` or `sudo`.");
+        return Some(NO_USER_SESSION);
     }
     // Something else has made the shared slice between our look at it and the start.
     line.contains("Unit sandyard.slice was already loaded").then_some(

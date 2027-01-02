@@ -45,6 +45,13 @@ const MAX_NAMES: usize = 20;
 /// Ignored files, repositories, pipes and empty folders.
 const BY_HAND: &str = "Git cannot put this aside. Move it away by hand.";
 const OVERLOOKED: &str = "not as Git has it, and Git does not see that. Move it away by hand.";
+/// A file that holds its commit with other line ends. Git can call it clean, so the stash would not
+/// take it, and Sandyard does not ask Git's settings whether the difference counts.
+const LINE_ENDS: &str = "not as Git has it, only in its line ends, and Git may not see that. Move \
+    it away by hand.";
+const LINE_ENDS_WAY: &str = " For a file that is not as Git has it only in its line ends, move it to \
+    a safe place outside the project, and bring back the version of Git:\n  \
+    `git --literal-pathspecs restore --worktree -- FILE`\n";
 const NO_RIGHTS: &str = "If this disk keeps no Linux rights (FAT, exFAT, some NTFS and network \
     disks), `land` cannot change such a file there; keep the project on a Linux disk. ";
 const STAGED: &str = "staged";
@@ -556,6 +563,58 @@ fn maybe_only_in_memory(meta: &CopyMetadata) -> bool {
     }
 }
 
+/// The way back to the branch of the copy, and then `command` again. For a branch that is gone it
+/// prints no command: whether it was renamed, deleted or made again, and which branch is the right
+/// one now, only the person knows. So it names the saved base of the yard. Only a branch of exactly
+/// that name counts, no tag or remote branch, and the printed `git switch` does not guess one from a
+/// remote either. A name that begins with a dash gets no command: Git takes `-` for the branch before.
+pub(crate) fn back_to_the_branch(meta: &CopyMetadata, command: &str) -> String {
+    let (place, branch) = (&meta.place, &meta.branch);
+    let (mine, again) = (quoted(branch.as_bytes()), here(command));
+    let full = format!("refs/heads/{branch}");
+    // Asked by the whole name of the ref: a tag `refs/heads/NAME` makes the short name ambiguous, and
+    // the pattern also finds `NAME/x`, which sorts after it. A branch that is only another name for a
+    // second one is there too. When Git gives an error, nobody knows, and the words say nothing of it.
+    let git = || SafeGit::owner(place);
+    let format = "--format=%(objectname):%(refname)";
+    let there = git()
+        .args(["for-each-ref", "--count=1", format, &full])
+        .run();
+    let there = there.and_then(|there| {
+        let line = there.stdout.trim_ascii_end();
+        let found = line.splitn(2, |b| *b == b':').nth(1) == Some(full.as_bytes());
+        match there.status_code {
+            0 if found => Ok(true),
+            0 => git()
+                .args(["symbolic-ref", "-q", &full])
+                .run()
+                .map(|link| link.status_code == 0),
+            _ => Err(Refusal::new(
+                RefusalKind::GitFailed,
+                "Git could not list the branch.",
+            )),
+        }
+    });
+    if there.as_ref().is_ok_and(|there| !there) {
+        return format!(
+            "There is no branch {mine} any more. The saved base of the yard on it is the commit {}. \
+             Bring the branch back under that name; if you have renamed it, rename it back. Then \
+             run `{again}` again.",
+            meta.base_commit
+        );
+    }
+    let first = match is_in_another_worktree(place, branch) {
+        true => format!("{IN_ANOTHER_WORKTREE} "),
+        false => String::new(),
+    };
+    // A Git that could not answer gets no command either.
+    if branch.starts_with('-') || there.is_err() {
+        return format!("{first}Go back to the branch {mine}, and run `{again}` again.");
+    }
+    let switch = git_here(&format!("switch --no-guess {}", shell_word(branch)));
+    format!("{first}Go back with `{switch}`, and run `{again}` again.")
+}
+
 /// How a linked worktree that is gone from its place comes back there, where its yard knows it.
 pub(crate) fn way_back(place: &RecordedPlace) -> String {
     let word = |path: &Path| shell_name(path.as_os_str().as_bytes());
@@ -988,7 +1047,9 @@ pub(crate) fn only_landed_is_gone(
     let Some(commits) = gone.filter(|gone| *gone > 0 && landed == Some(*gone)) else {
         return Ok(None);
     };
-    let left = (now != from).then(|| Landed {
+    // A later landing of this yard keeps the mark that it is not the first one, also when none of it
+    // is left: an earlier one may be among what the owner's branch loses later.
+    let left = (now != from || !*first).then(|| Landed {
         from: from.clone(),
         to: now.into(),
         first: *first,
@@ -1398,7 +1459,7 @@ impl Landing {
             return Err(refuse(
                 RefusalKind::BranchMoved,
                 format!("The commits belong to the branch {mine}, and you are {now}."),
-                &self.back_to_the_branch(head),
+                &back_to_the_branch(&self.meta, "sandyard land"),
             ));
         }
         let (now, base) = (self.head()?, &self.meta.base_commit);
@@ -1415,35 +1476,6 @@ impl Landing {
             ));
         }
         Ok(())
-    }
-
-    /// `git switch` finds a branch of a remote with the name of one that is gone, and makes a new branch
-    /// from it. That would be a third one.
-    fn back_to_the_branch(&self, head: &[u8]) -> String {
-        let (place, branch) = (&self.meta.place, &self.meta.branch);
-        let mine = quoted(branch.as_bytes());
-        let full = format!("refs/heads/{branch}");
-        let there = self.owner().args(["rev-parse", "-q", "--verify", &full]);
-        if there.run().is_ok_and(|there| there.status_code == 1) {
-            let new = head.strip_prefix(b"refs/heads/").map(shell_name);
-            let (new, old) = (new.unwrap_or("NEW".into()), shell_word(branch));
-            return format!(
-                "There is no branch {mine} any more. If you have renamed it, give it its old name back \
-                 with `{}`. If you have deleted it, make it again with `{}`. Then run `{}` again.",
-                git_here(&format!("branch -m {new} {old}")),
-                git_here(&format!("switch -c {old} {}", self.meta.base_commit)),
-                here("sandyard land")
-            );
-        }
-        let first = match is_in_another_worktree(place, branch) {
-            true => format!("{IN_ANOTHER_WORKTREE} "),
-            false => String::new(),
-        };
-        let again = here("sandyard land");
-        format!(
-            "{first}Go back with `{}`, and run `{again}` again.",
-            crate::printed::git_switch(branch)
-        )
     }
 
     /// Only what `diff` has shown.
@@ -1647,6 +1679,9 @@ impl Landing {
         if found.is_empty() {
             return Ok(());
         }
+        for name in self.only_line_ends(old().filter(|f| !staged.contains_key(&f.name)), &found)? {
+            found.insert(name, LINE_ENDS.into());
+        }
         for name in self.in_place_of_tracked(&staged)? {
             let reason = found.entry(name).or_default();
             if !reason.ends_with("by hand.") {
@@ -1694,6 +1729,7 @@ impl Landing {
                 " In Bash or Zsh, copy each name with its quotes when replacing FILE or NAME.",
             ),
             (any(&|r| r.ends_with("by hand.")), DO_FIRST),
+            (any(&|r| r == LINE_ENDS), LINE_ENDS_WAY),
             (any(&|r| r == OVERLOOKED), RESTORE),
             // In every round, because a step by hand can come before the stash.
             (true, &backup),
@@ -1716,6 +1752,85 @@ impl Landing {
             Refusal::with_code(RefusalKind::UncommittedWork, code, format!("{what}{names}"))
                 .with_hint(hint),
         )
+    }
+
+    /// The files among these, found changed and with no flag of Git, whose bytes in the folder are
+    /// those of their commit with CRLF in the place of some LF. Only for the words of a refusal.
+    fn only_line_ends<'a>(
+        &self,
+        files: impl Iterator<Item = &'a Changed>,
+        found: &Found,
+    ) -> SandyardResult<Vec<Vec<u8>>> {
+        let changed = |f: &&Changed| {
+            f.old_mode.starts_with("100")
+                && found
+                    .get(&f.name)
+                    .is_some_and(|r| r == OVERLOOKED || r == "changed here")
+        };
+        let files: Vec<_> = files.filter(changed).collect();
+        if files.is_empty() {
+            return Ok(vec![]);
+        }
+        let tags = self.tags(|name| files.iter().any(|f| f.name == name))?;
+        let filtered = self.any_filter(files.iter().map(|f| &*f.name))?;
+        let root = anchor(&self.meta.place.worktree)?;
+        let mut line_ends = vec![];
+        for file in files {
+            if tags.get(&file.name) != Some(&b'H') || filtered.contains(&file.name) {
+                continue;
+            }
+            let Ok(Input::File(here)) = open(&root, &file.name, &file.old_mode, true) else {
+                continue;
+            };
+            let committed = self
+                .receiving()
+                .args(["cat-file", "blob", &file.old])
+                .read()?;
+            let longer = here
+                .metadata()
+                .is_ok_and(|m| m.len() > committed.len() as u64);
+            if longer && only_crlf(&here, &committed) {
+                line_ends.push(file.name.clone());
+            }
+        }
+        Ok(line_ends)
+    }
+
+    /// The files among these that may have a filter: by the base commit, by the index or by the folder,
+    /// each with `.git/info/attributes` and the owner's own file of attributes. Git says `unspecified`
+    /// also for a filter of that name, so with such a driver every file counts as filtered.
+    fn any_filter<'n>(
+        &self,
+        names: impl Iterator<Item = &'n [u8]>,
+    ) -> SandyardResult<BTreeSet<Vec<u8>>> {
+        let names: Vec<u8> = names.flat_map(|name| [name, b"\0"].concat()).collect();
+        let source = format!("--attr-source={}", self.meta.base_commit);
+        let asks = [
+            self.receiving().args([&*source, "check-attr"]),
+            self.owner().args(["check-attr", "--cached"]),
+            self.owner().args(["check-attr"]),
+        ];
+        let named = ["clean", "smudge", "process"].into_iter().map(|key| {
+            let key = format!("filter.unspecified.{key}");
+            let git = self
+                .owner()
+                .args(["config", "--includes", "-z", "--get", &key]);
+            git.run().map(|answer| answer.status_code != 1)
+        });
+        let driver = named.collect::<SandyardResult<Vec<_>>>()?.contains(&true);
+        let mut found = BTreeSet::new();
+        for git in asks {
+            let output = git
+                .args(["-z", "--stdin", "filter"])
+                .input(Input::Bytes(names.clone()))
+                .read()?;
+            // Name, `filter`, value.
+            let words: Vec<_> = output.split(|b| *b == 0).collect();
+            let words = words.as_chunks::<3>().0.iter();
+            let filtered = words.filter(|w| driver || w[2] != b"unspecified");
+            found.extend(filtered.map(|w| w[0].to_vec()));
+        }
+        Ok(found)
     }
 
     /// Whether one of these files differs from Git in nothing but the right to run, or Git was told
@@ -2758,5 +2873,115 @@ mod tests {
             line.contains("No branch and no tag of yours has them any more"),
             "{line}"
         );
+    }
+
+    /// A committed `notes.txt` that differs from its commit in its line ends alone, for example CRLF
+    /// where Git stores LF and calls the file clean, still stops a landing, as in 0.9: Sandyard does
+    /// not ask Git's settings which difference counts. The refusal says that only the line ends differ,
+    /// without calling the file unchanged, and gives the way out that works: move the file out of the
+    /// project, restore it from Git, and land again. A real edit gets no such words, and neither does a
+    /// file with any filter attribute.
+    #[test]
+    fn a_file_that_differs_only_in_its_line_ends_is_named_with_its_way_out() {
+        use crate::update::tests::{diff_and_record, make_yard};
+        type Setting<'a> = &'a dyn Fn(&Path);
+        let cases: [(&str, Setting, &[u8]); 7] = [
+            (
+                "autocrlf=input",
+                &|owner| {
+                    git(owner, &["config", "core.autocrlf", "input"]);
+                },
+                b"one\r\ntwo\r\n",
+            ),
+            (
+                "eol=lf",
+                &|owner| fs::write(owner.join(".gitattributes"), "*.txt text eol=lf\n").unwrap(),
+                b"one\r\ntwo\r\n",
+            ),
+            (
+                "text=auto",
+                &|owner| fs::write(owner.join(".gitattributes"), "* text=auto\n").unwrap(),
+                b"one\r\ntwo\r\n",
+            ),
+            (
+                "a real edit",
+                &|owner| fs::write(owner.join(".gitattributes"), "*.txt text eol=lf\n").unwrap(),
+                b"one\r\nTWO\r\n",
+            ),
+            // With any filter the old words stay: a filter can write the other line ends again, and
+            // then the way out would lead to the same refusal.
+            (
+                "a filter in .git/info/attributes",
+                &|owner| {
+                    fs::write(owner.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+                    fs::create_dir_all(owner.join(".git/info")).unwrap();
+                    fs::write(owner.join(".git/info/attributes"), "*.txt filter=crlf\n").unwrap();
+                },
+                b"one\r\ntwo\r\n",
+            ),
+            (
+                "a filter named unspecified",
+                &|owner| {
+                    let words = "*.txt text eol=lf filter=unspecified\n";
+                    fs::write(owner.join(".gitattributes"), words).unwrap();
+                    git(owner, &["config", "filter.unspecified.smudge", "cat"]);
+                },
+                b"one\r\ntwo\r\n",
+            ),
+            (
+                "-filter in the commit",
+                &|owner| {
+                    fs::write(owner.join(".gitattributes"), "*.txt text eol=lf -filter\n").unwrap()
+                },
+                b"one\r\ntwo\r\n",
+            ),
+        ];
+        for (what, setting, mine) in cases {
+            let dir = tempfile::tempdir_in("target").unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let owner = root.join("owner");
+            fs::create_dir(&owner).unwrap();
+            git(&owner, &["init", "-q", "--template=", "-b", "main"]);
+            setting(&owner);
+            fs::write(owner.join("notes.txt"), "one\ntwo\n").unwrap();
+            git(&owner, &["add", "."]);
+            git(&owner, &["commit", "-qm", "base"]);
+            let (paths, _, layout, lock) = make_yard(&root, &owner);
+            fs::write(layout.copy_dir.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+            git(&layout.copy_dir, &["add", "notes.txt"]);
+            git(&layout.copy_dir, &["commit", "-qm", "agent edit"]);
+            diff_and_record(&layout, &lock);
+            yards::tests::release(lock);
+            fs::write(owner.join("notes.txt"), mine).unwrap();
+            let land = || run_land_command(&paths, Some(&owner), Some(&layout.yard_id));
+            let e = land().unwrap_err();
+            assert_eq!(e.kind, RefusalKind::UncommittedWork, "{what}: {e:?}");
+            assert_eq!(fs::read(owner.join("notes.txt")).unwrap(), mine, "{what}");
+            let said = format!("{}\n{}", e.message, e.hint.clone().unwrap_or_default());
+            let way = "`git --literal-pathspecs restore --worktree -- FILE`";
+            let named = "\"notes.txt\": not as Git has it, only in its line ends,";
+            if what == "a real edit" || what.contains("filter") {
+                assert!(
+                    !said.contains(named) && !said.contains(way),
+                    "{what}: {said}"
+                );
+                continue;
+            }
+            assert!(said.contains(named) && said.contains(way), "{what}: {said}");
+            assert!(!said.contains("unchanged"), "{what}: {said}");
+            // The way out, as it says.
+            fs::rename(owner.join("notes.txt"), root.join("saved-notes.txt")).unwrap();
+            git(&owner, &["restore", "--worktree", "--", "notes.txt"]);
+            land().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(
+                fs::read(owner.join("notes.txt")).unwrap(),
+                b"one\ntwo\nthree\n"
+            );
+            assert_eq!(
+                fs::read(root.join("saved-notes.txt")).unwrap(),
+                mine,
+                "{what}"
+            );
+        }
     }
 }

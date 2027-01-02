@@ -237,6 +237,27 @@ assert not (folder / "begun").exists()
     );
 }
 
+/// Ctrl-C or a closed terminal stops the yard through `sandyard task`, and its report counts as any other.
+/// Commits in a confirmed copy can be tested then, as after `worker-stop`. The control: the same facts
+/// without a signal, and a stopped task without commits.
+#[test]
+fn a_task_stopped_by_a_signal_still_offers_its_commits_for_testing() {
+    script_case(
+        r#"
+facts = dict.fromkeys(FACTS)
+facts.update(yard="work", end="stopped", commits=2, not_committed={"files": 0}, ended_at="2026-12-01T00:00:00Z")
+assert can_be_tested(facts)
+signals.append(signal.SIGINT)
+assert can_be_tested(facts)
+for_a_person(Path.cwd(), json.dumps(facts), facts, Path("/work/app"), can_be_tested(facts))
+report = (Path.cwd() / "report.txt").read_text()
+assert "To test the work, use this command: sandyard test --project=/work/app --yard=work --json -- " in report, report
+assert not can_be_tested(dict(facts, commits=0))
+assert not can_be_tested(dict(facts, not_committed=None, commits=None))
+"#,
+    );
+}
+
 #[test]
 fn a_replaced_copy_is_not_offered_for_testing() {
     script_case(

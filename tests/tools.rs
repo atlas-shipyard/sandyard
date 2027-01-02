@@ -1,5 +1,8 @@
 //! The rule for tool folders, and the search for the agent's program in them. All homes, keys and
 //! programs here are false and lie in a throwaway folder.
+//!
+//! The complete checks run this file alone.
+//! One test here looks at the real home, and another file can have a mount below it for a moment.
 
 mod helpers;
 
@@ -1048,16 +1051,26 @@ fn something_else_in_the_place_of_the_program_is_refused() {
         let start = format!("A yard cannot start Claude Code, because {claude:?}");
         assert_eq!(e.message, format!("{start} {reason}."));
         let hint = e.hint.unwrap();
-        assert!(hint.starts_with(
-            "Install Claude Code so that `fake-agent` is in /usr/bin, /usr/local/bin or /bin"
-        ));
-        assert!(
-            hint.contains(&format!(
-                "`tool_dirs` in {}",
-                shown_path(&lab.paths().config_file)
-            )),
-            "{hint}"
-        );
+        // A program named without a path is looked for in the system folders alone.
+        if text == "#!/usr/bin/env sandyard-no-node\n" {
+            assert_eq!(
+                hint,
+                "Install `sandyard-no-node` so that it is in /usr/bin, /usr/local/bin or /bin, \
+                 where a yard looks for the program of a script, or install a build of the agent \
+                 that is one program."
+            );
+        } else {
+            assert!(hint.starts_with(
+                "Install Claude Code so that `fake-agent` is in /usr/bin, /usr/local/bin or /bin"
+            ));
+            assert!(
+                hint.contains(&format!(
+                    "`tool_dirs` in {}",
+                    shown_path(&lab.paths().config_file)
+                )),
+                "{hint}"
+            );
+        }
         if claude.is_dir() && !claude.is_symlink() {
             fs::remove_dir(&claude).unwrap();
         } else {
@@ -1168,26 +1181,40 @@ fn the_advice_is_always_a_valid_line_and_names_only_allowed_folders() {
         assert_eq!(advice(&e), from_ref(&dir));
         assert_eq!(lab.find(&[dir], &[]).unwrap(), program);
     }
-    let none = |dir: &Path, reason: &str| {
+    // A folder that no yard may show gets the repair of that folder, and never the advice to put
+    // it in `tool_dirs`. Only a name that cannot be shown gets the advice to install elsewhere.
+    let refused = |dir: &Path, reason: &str, step: Option<&str>| {
         lab.program(dir.join("fake-agent"), SCRIPT);
         let e = lab.find(&[], &[dir]).unwrap_err();
         assert_eq!(line(&e), None, "{e}");
         let hint = e.hint.unwrap();
         let install =
             "Install Claude Code so that `fake-agent` is in /usr/bin, /usr/local/bin or /bin";
-        assert!(hint.contains(reason) && hint.contains(install), "{hint}");
-        assert!(
-            hint.contains(&format!(
-                "`tool_dirs` in {}",
-                shown_path(&lab.paths().config_file)
-            )),
-            "{hint}"
-        );
+        let tool_dirs = format!("`tool_dirs` in {}", shown_path(&lab.paths().config_file));
+        assert!(hint.contains(reason), "{hint}");
+        match step {
+            Some(step) => {
+                assert!(hint.contains(step), "{hint}");
+                assert!(
+                    !hint.contains(install) && !hint.contains(&tool_dirs),
+                    "{hint}"
+                );
+            }
+            None => assert!(
+                hint.contains(install) && hint.contains(&tool_dirs),
+                "{hint}"
+            ),
+        }
         assert!(!format!("{}{hint}", e.message).contains(['\x1b', '\n', '\u{202e}']));
     };
     for name in ["a\x1b[31m\nb", "a\u{202e}b", "a\u{9b}b"] {
-        none(&lab.home.join(name), "has letters that cannot be shown");
+        refused(
+            &lab.home.join(name),
+            "has letters that cannot be shown",
+            None,
+        );
     }
+    let none = |dir: &Path, reason: &str| refused(dir, reason, Some(". "));
     for (name, place) in [
         (".config/any", ".config"),
         (".azure/bin", ".azure"),

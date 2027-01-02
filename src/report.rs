@@ -1549,8 +1549,8 @@ pub struct DiffOutput {
     pub ignored_folders: Vec<DiffIgnoredFolder>,
     /// Why Sandyard cannot tell what is not committed. Then the numbers say nothing.
     pub left_unknown: Option<String>,
-    /// Sibling comparison for the reviewed commits. Omitted when no commits are reviewed or when
-    /// rendered without a comparison context.
+    /// Sibling comparison for the reviewed commits. Omitted when no commits are reviewed, when
+    /// the reviewed commits change no files, or when rendered without a comparison context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_yards: Option<DiffOtherYards>,
     /// The last test of this commit and base, which is no review. No field when no test is recorded, `null`
@@ -3152,7 +3152,10 @@ pub(crate) fn after_a_run_locked(
     let report = with_checked_commits(layout, lock, limits, binary, false, |checked| {
         let meta = crate::yards::read_copy_metadata(&layout.copy_meta_file)?;
         let current = records.as_ref().unwrap_or(&checked.handover.admitted);
-        review(&checked.handover, &meta, current)
+        Ok((
+            review(&checked.handover, &meta, current)?,
+            checked.others_unknown,
+        ))
     })?;
     let warning = records.err().map_or_else(String::new, |refusal| {
         let mut text = format!("{}\n", refusal.message);
@@ -3161,11 +3164,13 @@ pub(crate) fn after_a_run_locked(
         }
         text
     });
-    Ok(warning + &short_text(&report))
+    let (report, others_unknown) = report;
+    Ok(warning + &short_text(&report, others_unknown))
 }
 
-/// What the owner reads after a run. "No new commits." alone says that the yard holds no work.
-pub(crate) fn short_text(report: &ReviewReport) -> String {
+/// What the owner reads after a run. "No new commits." alone says that the yard holds no work, so it
+/// is never said when Git could not tell whether work lies outside its branches (`others_unknown`).
+pub(crate) fn short_text(report: &ReviewReport, others_unknown: bool) -> String {
     let diff = here("sandyard diff");
     if !report.commits.is_empty() {
         return format!(
@@ -3184,6 +3189,9 @@ pub(crate) fn short_text(report: &ReviewReport) -> String {
         && report.worktrees.is_none()
         && !report.left.has_work();
     match all_is_there {
+        true if others_unknown => {
+            "No new commits. Sandyard could not check what other work remains.\n".into()
+        }
         true => "No new commits.\n".into(),
         false => {
             format!("No new commits. Other work stays in the yard, and `{diff}` says what it is.\n")
@@ -4037,7 +4045,7 @@ mod tests {
     fn an_incomplete_file_check_still_names_known_work() {
         let mut report = complete_report();
         report.commits.clear();
-        let text = short_text(&report);
+        let text = short_text(&report, false);
         assert!(
             text.starts_with("No new commits. Sandyard could not check"),
             "{text}"
@@ -4049,12 +4057,79 @@ mod tests {
         assert!(!text.contains("sandyard diff"), "{text}");
     }
 
+    /// A stash that the Git of the copy cannot read can hold work. Then the summary after a run must not say that the
+    /// yard holds none. The control is the same yard with a stash reference that is only missing. Not knowing the
+    /// stash says nothing about the files, so their number stays, and `diff --json` still fits its schema.
+    #[test]
+    fn a_stash_that_cannot_be_read_is_no_clean_yard_in_the_summary() {
+        use crate::{handover::lend, result::tests::Case, work::tests::no_walls};
+        let case = Case::new();
+        let limits = YardLimits::default();
+        let look = || {
+            // As `after_a_run_locked`, but without the limits of a service around this test.
+            let report = lend(&case.layout, &case.lock, &limits, &no_walls(), false, |c| {
+                let meta = crate::yards::read_copy_metadata(&case.layout.copy_meta_file)?;
+                Ok((
+                    review(&c.handover, &meta, &c.handover.admitted)?,
+                    c.others_unknown,
+                ))
+            });
+            let (report, others_unknown) = report.unwrap();
+            let mut wire = Vec::new();
+            let yard = YardId::new("yard-1").unwrap();
+            write_diff_json(&yard, &sample_place(), &report, &mut wire).unwrap();
+            let json: Value = serde_json::from_slice(&wire).unwrap();
+            assert!(validator().is_valid(&json), "{json}");
+            (short_text(&report, others_unknown), report, json)
+        };
+        assert_eq!(look().0, "No new commits.\n", "the control");
+        let stash = case.layout.copy_dir.join(".git/refs/stash");
+        std::fs::write(&stash, "not a commit\n").unwrap();
+        let (text, report, json) = look();
+        assert!(
+            text.starts_with("No new commits. Sandyard could not check what other work remains."),
+            "{text}"
+        );
+        assert_eq!(report.left.unknown, None);
+        assert_eq!(json["more_uncommitted"], false, "{json}");
+        std::fs::write(case.layout.copy_dir.join("draft"), "of the agent\n").unwrap();
+        let (text, report, json) = look();
+        assert_eq!(report.uncommitted_in_yard, 1);
+        assert_eq!(json["uncommitted_in_yard"], 1, "{json}");
+        assert!(text.contains("Other work stays in the yard"), "{text}");
+    }
+
+    /// Git leaves out a branch that it cannot read, warns and ends well. That branch can hold work, so the
+    /// summary after a run says the same as for a stash that cannot be read. The control is the same yard
+    /// before the branch is broken.
+    #[test]
+    fn a_branch_that_git_cannot_read_is_no_clean_yard_in_the_summary() {
+        use crate::{handover::lend, result::tests::Case, work::tests::no_walls};
+        let case = Case::new();
+        let limits = YardLimits::default();
+        let summary = || {
+            let said = lend(&case.layout, &case.lock, &limits, &no_walls(), false, |c| {
+                let meta = crate::yards::read_copy_metadata(&case.layout.copy_meta_file)?;
+                let report = review(&c.handover, &meta, &c.handover.admitted)?;
+                Ok(short_text(&report, c.others_unknown))
+            });
+            said.unwrap()
+        };
+        assert_eq!(summary(), "No new commits.\n", "the control");
+        let side = case.layout.copy_dir.join(".git/refs/heads/side");
+        std::fs::write(&side, "not a commit\n").unwrap();
+        assert_eq!(
+            summary(),
+            "No new commits. Sandyard could not check what other work remains.\n"
+        );
+    }
+
     #[test]
     fn run_summary_shows_quotes_in_titles_and_keeps_controls_visible() {
         let mut report = complete_report();
         let title = Shown::new(b"Say \"hello\" \\\" \x1b[31m\n\xe2\x80\xae", 200);
         report.commits[0].subject = title.clone();
-        let text = short_text(&report);
+        let text = short_text(&report, false);
         assert!(
             text.contains(r#"Say "hello" \\" \x1b[31m\n\u{202e}"#),
             "{text}"
@@ -5505,5 +5580,92 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn diff_json_omits_other_yards_on_zero_net_diff_as_schema_states() {
+        use crate::{handover::fixtures::TrapProject, yards};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p = TrapProject::harmless(tmp.path());
+        let paths = SandyardPaths::with_base(&p.root);
+        let project = yards::identify_project(&p.owner).unwrap();
+        let (stage, lock) = yards::acquire_yard(&paths, &project, None, None).unwrap();
+        let layout = yards::finalize_staging_yard(&stage).unwrap();
+        crate::copy::create_initial_copy(&project, &layout.copy_dir, &layout.copy_meta_file)
+            .unwrap();
+        yards::tests::release(lock);
+
+        let base = p.head(&p.owner);
+        p.must(&p.agent, &["reset", "-q", "--hard", &base]);
+        p.must(
+            &p.agent,
+            &[
+                "-c",
+                "user.name=agent",
+                "-c",
+                "user.email=agent@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "empty commit",
+            ],
+        );
+        let tip = p.head(&p.agent);
+        assert_ne!(base, tip);
+
+        let repo = &layout.review_repo_dir;
+        std::fs::create_dir_all(repo).unwrap();
+        p.must(repo, &["init", "--bare", "-q", "--template="]);
+        p.must(
+            repo,
+            &[
+                "fetch",
+                "-q",
+                p.agent.to_str().unwrap(),
+                "main:refs/heads/review",
+            ],
+        );
+        p.must(repo, &["update-ref", "refs/heads/base", &base]);
+        let mark = crate::handover::mark_folder(repo).unwrap();
+
+        let mut wire = Vec::new();
+        diff_with(&paths, Some(&p.owner), None, true, &mut wire, |_, _, _| {
+            Ok(HandoverSummary {
+                review_repo_dir: repo.clone(),
+                base_commit: base.clone(),
+                head_commit: tip.clone(),
+                commit_count: 1,
+                uncommitted_count: 0,
+                more_uncommitted: false,
+                left_behind: vec![],
+                other_branch_count: 0,
+                worktrees: Default::default(),
+                left: Default::default(),
+                given: vec![],
+                admitted: Default::default(),
+                unpacked_bytes: 0,
+                folder_mark: mark.clone(),
+            })
+        })
+        .unwrap();
+
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../docs/schema/diff.json")).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        assert!(validator.is_valid(&parsed), "{parsed}");
+        assert_eq!(parsed["reviewed"], true, "{parsed}");
+        assert_eq!(parsed["commits_total"], 1, "{parsed}");
+        assert_eq!(parsed["files_changed"], 0, "{parsed}");
+        assert!(parsed.get("other_yards").is_none(), "{parsed}");
+        let desc = schema["properties"]["other_yards"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            desc.contains("change no files"),
+            "docs/schema/diff.json must state that other_yards is omitted when reviewed commits change no files: {desc}"
+        );
     }
 }

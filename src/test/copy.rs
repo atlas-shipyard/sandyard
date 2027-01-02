@@ -884,6 +884,8 @@ struct Sweep<'a> {
     removed: Names,
     ignored: Amount,
     hidden: Hidden,
+    /// The folders that Git has made for the owner's files. Nothing of the agent's lies in them.
+    made: Names,
 }
 
 impl<'a> Sweep<'a> {
@@ -908,6 +910,7 @@ impl<'a> Sweep<'a> {
             kept_own: Names::new(),
             ignored: Amount::default(),
             hidden: Hidden::default(),
+            made: Names::new(),
         })
     }
 
@@ -931,6 +934,7 @@ impl<'a> Sweep<'a> {
         }
         self.kept.retain(|name| !wanted.is_in(name));
         self.kept_own.retain(|name| !wanted.is_in(name));
+        self.made.extend(taken.made.iter().cloned());
     }
 
     /// Returns whether anything in the folder stays.
@@ -1091,6 +1095,15 @@ fn look_again(
         match line.strip_prefix(b"!! ") {
             Some(name) => ignored.insert(name.strip_suffix(b"/").unwrap_or(name).into()),
             None if line.strip_prefix(b"?? ").is_some_and(was_ignored) => true,
+            // Git reads a file of the commit with its attributes, and can read other bytes than those
+            // of the commit from one that has exactly the bytes that it writes. The script has compared
+            // the bytes and the mode of each file of the commit already, in `second.wrong`.
+            None if line
+                .strip_prefix(b" M ")
+                .is_some_and(|name| second.tree.files.contains(name)) =>
+            {
+                true
+            }
             // A file that Git shows, so it is in no commit and no list names it.
             None if line.get(3..).is_some_and(is_other) => true,
             None => return Err(differs(line.get(3..).unwrap_or(line))),
@@ -1105,6 +1118,7 @@ fn look_again(
         tree: &second.tree,
         kept: &sweep.kept,
         own: &sweep.kept_own,
+        made: &sweep.made,
         above,
         ignored,
         wanted,
@@ -1119,6 +1133,7 @@ struct Known<'a> {
     tree: &'a Tree,
     kept: &'a Names,
     own: &'a Names,
+    made: &'a Names,
     /// The folders above what came along.
     above: Names,
     /// What Git says now.
@@ -1138,14 +1153,21 @@ impl Known<'_> {
         each_entry(dir, path, depth, &mut |name, path, entry, info| {
             let bytes = path.as_os_str().as_bytes();
             let is_in = self.wanted.is_some_and(|wanted| wanted.is_in(bytes));
-            if found.is_some() || is_top_git(depth, name) || self.own.contains(bytes) || is_in {
+            if found.is_some() || is_top_git(depth, name) || is_in {
                 return Ok(());
             }
             let is_above = self.wanted.is_some_and(|wanted| wanted.is_above(bytes));
+            // What came along is not looked at, except a folder on the way to the owner's files and
+            // everything in a folder that Git has made for them.
+            let is_made = is_under(self.made, bytes);
+            let is_way = is_above && info.is_dir();
+            if !is_made && !is_way && is_under(self.own, bytes) {
+                return Ok(());
+            }
             // A folder without any file is nothing to Git, so there it says nothing.
-            let is_kept = is_under(self.kept, bytes);
+            let is_kept = !is_made && is_under(self.kept, bytes);
             let is_right = match info.is_dir() {
-                _ if is_kept && is_under(&self.ignored, bytes) => return Ok(()),
+                _ if !is_way && is_kept && is_under(&self.ignored, bytes) => return Ok(()),
                 true => {
                     is_kept
                         || self.tree.folders.contains(bytes)
@@ -2204,5 +2226,192 @@ open(place + '.idx', 'wb').write(index)
         assert_eq!(outside_b_text, "stay-b\n");
         // Check agent copy files stayed untouched (ignoring our restored permissions above).
         assert_eq!(before.len(), state(&case).len());
+    }
+
+    /// Under an attribute that changes the bytes, every change of a file of the commit counts once: a deletion,
+    /// also behind a folder that is now a link, a new type, a new mode, new bytes and a new name.
+    #[test]
+    fn every_change_under_an_attribute_counts() {
+        type Change = fn(&Path, &[u8]);
+        let changes: [(&str, Change, LeftOut); 6] = [
+            (
+                "deleted",
+                |copy, _| fs::remove_file(copy.join("src/sub/file")).unwrap(),
+                LeftOut { changed: 1, new: 0 },
+            ),
+            (
+                "behind a link",
+                |copy, written| {
+                    fs::remove_dir_all(copy.join("src")).unwrap();
+                    fs::create_dir_all(copy.join("build/sub")).unwrap();
+                    fs::write(copy.join("build/sub/file"), written).unwrap();
+                    symlink("build", copy.join("src")).unwrap();
+                },
+                LeftOut { changed: 1, new: 1 },
+            ),
+            (
+                "a link now",
+                |copy, _| {
+                    fs::remove_file(copy.join("src/sub/file")).unwrap();
+                    symlink("other", copy.join("src/sub/file")).unwrap();
+                },
+                LeftOut { changed: 1, new: 0 },
+            ),
+            (
+                "mode",
+                |copy, _| {
+                    let mode = Permissions::from_mode(0o755);
+                    fs::set_permissions(copy.join("src/sub/file"), mode).unwrap();
+                },
+                LeftOut { changed: 1, new: 0 },
+            ),
+            (
+                "bytes",
+                |copy, _| write(copy.join("src/sub/file"), "other\r\n"),
+                LeftOut { changed: 1, new: 0 },
+            ),
+            (
+                "renamed",
+                |copy, _| {
+                    fs::rename(copy.join("src/sub/file"), copy.join("src/sub/moved")).unwrap()
+                },
+                LeftOut { changed: 1, new: 1 },
+            ),
+        ];
+        for attrs in ["src/** text eol=crlf\n", "src/** ident\n", "src/** text\n"] {
+            let case = Case::new();
+            let copy = case.copy();
+            write(copy.join("src/sub/file"), "tracked $Id$\r\n");
+            write(copy.join(".gitattributes"), attrs);
+            write(copy.join(".gitignore"), "/build\n");
+            git(copy, &["add", "-A"]);
+            git(copy, &["commit", "-qm", "A converted file"]);
+            // What Git writes for it, which can be other bytes than those in the commit.
+            fs::remove_file(copy.join("src/sub/file")).unwrap();
+            git(copy, &["checkout", "--", "src/sub/file"]);
+            let written = fs::read(copy.join("src/sub/file")).unwrap();
+            // The control: without a change nothing counts.
+            assert_eq!(made(&case).left_out, LeftOut::default(), "{attrs:?}");
+            for (what, change, counted) in changes {
+                fs::remove_dir_all(folder(&case)).unwrap();
+                git(copy, &["checkout", "-qf", "HEAD"]);
+                git(copy, &["clean", "-qfdx"]);
+                let _ = fs::remove_file(copy.join("src"));
+                git(copy, &["checkout", "-qf", "HEAD"]);
+                change(copy, &written);
+                let test = made(&case);
+                assert_eq!(test.left_out, counted, "{attrs:?} {what}");
+                let duplicate = folder(&case).join(COPY);
+                assert_eq!(
+                    fs::read(duplicate.join("src/sub/file")).unwrap(),
+                    written,
+                    "{attrs:?} {what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_line_ends_under_a_later_gitattributes_are_no_difference() {
+        // Control: a file with Unix line ends under `eol=crlf`, which Git reads back as it is.
+        let control = Case::new();
+        let copy = control.copy();
+        write(copy.join(".gitattributes"), "*.txt eol=crlf\n");
+        write(copy.join("notes.txt"), "hello\nworld\n");
+        git(copy, &["add", ".gitattributes", "notes.txt"]);
+        git(copy, &["commit", "-qm", "LF blob with eol=crlf"]);
+        let ok = make_until(&control, &mut |_| Ok(())).unwrap();
+        assert_eq!(ok.left_out.changed, 0);
+
+        // A file with Windows line ends, committed before a `.gitattributes` that says to change them. Git
+        // reads other bytes from it than those of the commit, though it has exactly those bytes.
+        let mut failures = Vec::new();
+        for attrs in ["*.txt eol=crlf\n", "*.txt text\n", "*.txt text eol=lf\n"] {
+            let case = Case::new();
+            let copy = case.copy();
+            write(copy.join("notes.txt"), "hello\r\nworld\r\n");
+            git(copy, &["add", "notes.txt"]);
+            git(copy, &["commit", "-qm", "CRLF blob before gitattributes"]);
+            write(copy.join(".gitattributes"), attrs);
+            git(copy, &["add", ".gitattributes"]);
+            git(copy, &["commit", "-qm", "Add gitattributes"]);
+            // The history is whole.
+            git(copy, &["fsck", "--full"]);
+            match make_until(&case, &mut |_| Ok(())) {
+                Err(e) => failures.push(format!("{attrs:?} -> refused: {e}")),
+                Ok(made) if made.left_out.changed != 0 => failures.push(format!(
+                    "{attrs:?} -> ok but left_out.changed={}",
+                    made.left_out.changed
+                )),
+                Ok(_) => {}
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "clean CRLF blobs under .gitattributes failed:\n{}",
+            failures.join("\n---\n")
+        );
+
+        // Every real difference in such a file is still found by the second look, and a real change in
+        // the yard still counts.
+        type Plant = fn(&Path);
+        let plants: [(&str, Plant); 6] = [
+            ("bytes", |copy| {
+                write(copy.join("notes.txt"), "hello\r\nworlds\r\n")
+            }),
+            ("line ends", |copy| {
+                write(copy.join("notes.txt"), "hello\nworld\n")
+            }),
+            ("gone", |copy| {
+                fs::remove_file(copy.join("notes.txt")).unwrap()
+            }),
+            ("mode", |copy| {
+                fs::set_permissions(copy.join("notes.txt"), Permissions::from_mode(0o755)).unwrap()
+            }),
+            ("link", |copy| {
+                fs::remove_file(copy.join("notes.txt")).unwrap();
+                symlink("other.txt", copy.join("notes.txt")).unwrap();
+            }),
+            ("swapped", |copy| {
+                fs::rename(copy.join("notes.txt"), copy.join("swap")).unwrap();
+                fs::rename(copy.join("other.txt"), copy.join("notes.txt")).unwrap();
+                fs::rename(copy.join("swap"), copy.join("other.txt")).unwrap();
+            }),
+        ];
+        for attrs in ["*.txt eol=crlf\n", "*.txt text\n", "*.txt text eol=lf\n"] {
+            let case = Case::new();
+            let copy = case.copy();
+            write(copy.join("notes.txt"), "hello\r\nworld\r\n");
+            write(copy.join("other.txt"), "other\r\n");
+            git(copy, &["add", "notes.txt", "other.txt"]);
+            git(copy, &["commit", "-qm", "CRLF blobs before gitattributes"]);
+            write(copy.join(".gitattributes"), attrs);
+            git(copy, &["add", ".gitattributes"]);
+            git(copy, &["commit", "-qm", "Add gitattributes"]);
+            for (what, plant) in plants {
+                let duplicate = folder(&case).join(COPY);
+                let e = make_until(&case, &mut |step| {
+                    if step == Step::Swept {
+                        plant(&duplicate);
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(e.kind, RefusalKind::UnsafeFolder, "{attrs:?} {what}: {e}");
+                assert!(
+                    e.message.contains("is not the commit"),
+                    "{attrs:?} {what}: {e}"
+                );
+                assert!(e.message.contains("\"notes.txt\""), "{attrs:?} {what}: {e}");
+            }
+            write(copy.join("notes.txt"), "hello\r\nchanged\r\n");
+            let test = made(&case);
+            assert_eq!(test.left_out, LeftOut { changed: 1, new: 0 }, "{attrs:?}");
+            assert_eq!(
+                fs::read(folder(&case).join(COPY).join("notes.txt")).unwrap(),
+                b"hello\r\nworld\r\n",
+                "{attrs:?}"
+            );
+        }
     }
 }

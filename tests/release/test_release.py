@@ -1184,7 +1184,10 @@ class ReleaseScriptTests(unittest.TestCase):
 
     def test_the_page_says_how_to_install_in_the_words_of_the_readme(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn(f"\n{release.INSTALL_COMMAND}\n", readme)
+        # The README has the same two commands, and asks the reader to look at the installer between them.
+        download, run = release.INSTALL_COMMAND.split(" && ")
+        self.assertEqual((readme.count(f"\n{download}\n"), readme.count(f"\n{run}\n")), (1, 1))
+        self.assertLess(readme.index(f"\n{download}\n"), readme.index(f"\n{run}\n"))
         self.assertIn("Unattended use is still being tested.", readme)
         page = (self.run_ok() / PAGE_NAME).read_text(encoding="utf-8")
         self.assertIn(f"\n{release.INSTALL_COMMAND}\n", page)
@@ -1730,9 +1733,9 @@ class ReleaseRunSkipTests(unittest.TestCase):
 
     def test_row_resolution_door_and_summary_on_each_system(self) -> None:
         rows = release_run.load_table(release_run.TABLE)
-        self.assertEqual(len(rows), 177)
+        self.assertEqual(len(rows), 178)
 
-        # On Ubuntu 24.04 and 26.04 nothing changes: 171 automated, 6 needs a person, 0 not_on_system.
+        # On Ubuntu 24.04 and 26.04 nothing changes: 172 automated, 6 needs a person, 0 not_on_system.
         ubuntu_counts = {"run": 0, "needs_person": 0, "not_on_system": 0}
         for req, tests_str, _tags in rows:
             kind, items, _note = release_run.resolve_row_for_system(req, tests_str, "ubuntu")
@@ -1740,10 +1743,10 @@ class ReleaseRunSkipTests(unittest.TestCase):
             if kind == "run":
                 expected_items = [t.strip() for t in tests_str.split(",") if t.strip()]
                 self.assertEqual(items, expected_items)
-        self.assertEqual(ubuntu_counts, {"run": 171, "needs_person": 6, "not_on_system": 0})
+        self.assertEqual(ubuntu_counts, {"run": 172, "needs_person": 6, "not_on_system": 0})
         self.assertEqual(
-            release_run.format_summary(171, 0, 0, 6),
-            "Summary: 171 passed, 0 failed, 6 needs a person",
+            release_run.format_summary(172, 0, 0, 6),
+            "Summary: 172 passed, 0 failed, 6 needs a person",
         )
         installed_wall = Path("/home/example/.local/lib/sandyard/current/sandyard-wall")
         self.assertEqual(
@@ -1755,9 +1758,9 @@ class ReleaseRunSkipTests(unittest.TestCase):
         # test gives way to the counterpart of the system, and SANDYARD_TEST_DOOR points beside
         # the installed binary.
         for os_id, counterpart, expected_counts in (
-            ("arch", release_run.ARCH_TEST_COUNTERPARTS, {"run": 169, "needs_person": 6, "not_on_system": 2}),
-            ("omarchy", release_run.ARCH_TEST_COUNTERPARTS, {"run": 169, "needs_person": 6, "not_on_system": 2}),
-            ("debian", release_run.DEBIAN_TEST_COUNTERPARTS, {"run": 170, "needs_person": 6, "not_on_system": 1}),
+            ("arch", release_run.ARCH_TEST_COUNTERPARTS, {"run": 170, "needs_person": 6, "not_on_system": 2}),
+            ("omarchy", release_run.ARCH_TEST_COUNTERPARTS, {"run": 170, "needs_person": 6, "not_on_system": 2}),
+            ("debian", release_run.DEBIAN_TEST_COUNTERPARTS, {"run": 171, "needs_person": 6, "not_on_system": 1}),
         ):
             not_here = release_run.not_on_system(os_id)
             counts = {"run": 0, "needs_person": 0, "not_on_system": 0}
@@ -5514,13 +5517,14 @@ class MultiSystemReleaseTests(unittest.TestCase):
         expected = names(release.SUPPORTED_ON_PCS)
         self.assertEqual(expected, ["Arch", "Omarchy", "Debian 13", "24.04", "26.04"])
         for name, start in (
-            ("README.md", "- **Systems:** "),
-            ("docs/guide.md", "Sandyard runs on "),
-            ("src/check.rs", '    "Use Arch, '),
+            ("README.md", " Linux only: "),
+            ("docs/guide.md", "\nSandyard runs on "),
+            ("src/check.rs", '\n    "Use '),
         ):
             with self.subTest(name=name):
-                lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
-                line = next(line for line in lines if line.startswith(start))
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertEqual(text.count(start), 1)
+                line = text.split(start)[1].split("\n")[0]
                 self.assertEqual(names(line.split("64-bit PC (`x86_64`).")[0]), expected)
 
     def test_debian_is_exempt_from_privacy_check(self) -> None:

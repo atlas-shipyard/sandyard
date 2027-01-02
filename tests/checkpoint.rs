@@ -1751,8 +1751,7 @@ fn a_full_disk_loses_no_old_copy_and_names_those_that_are_kept() {
     // are new.
     leave(32 << 20);
     let err = refused();
-    let missing =
-        "refused: missing-protection\nThese checks of this computer failed: disk-reserve. ";
+    let missing = "refused: disk-reserve-low\nThese checks of this computer failed: disk-reserve. ";
     assert!(err.contains(missing), "{err}");
     let kept = store.join("000002");
     let way = format!("chmod -R u+rwX {0} && rm -rf {0} {0}.json", kept.display());

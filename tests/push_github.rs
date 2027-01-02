@@ -3454,8 +3454,12 @@ fn the_move_grants_only_checked_projects_and_never_touches_the_key() {
                     "app-credentials-missing"
                 );
             }
+            // A preview refuses it as the start does, which reads the key for its check.
             OldKey::Damaged => {
-                assert!(owner.target(&old.a, "a-one").unwrap().is_some());
+                assert_eq!(
+                    owner.target(&old.a, "a-one").unwrap_err().kind,
+                    RefusalKind::MissingProtection
+                );
                 assert_eq!(
                     owner.route(&old.a, "a-one", None).unwrap_err(),
                     "app-credentials-missing"
@@ -5324,7 +5328,10 @@ fn an_app_grant_from_a_linked_worktree_is_revoked_by_its_path_after_it_is_gone()
     let never = owner.base.join("a-never");
     // Positive control: a path that granted nothing finds nothing.
     let said = owner.change(100, &never, GrantChange::Revoke);
-    assert!(said.contains("already had no access"), "{said}");
+    assert!(
+        said.contains("No recorded folder matched. Nothing was revoked."),
+        "{said}"
+    );
     let said = owner.change(100, &linked, GrantChange::Revoke);
     assert!(said.contains("revoked access"), "{said}");
     assert!(!said.contains("no longer at"), "{said}");

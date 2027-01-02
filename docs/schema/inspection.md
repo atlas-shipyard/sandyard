@@ -1,17 +1,16 @@
 # Reading inspection results
 
 For a valid command line, each invocation below writes one JSON object and a newline.
-The first field is `schema_version` (currently 1). Check the
-exit status as in text mode. On success `error` is null. On failure it contains a stable
-`code`, a human-readable `message` and a nullable `hint`. Refusals still go to standard
-error. If collection failed, `data` can be null. A preview may return partial information
-with its refusal. A failed probe returns the full check list and the error code `failed-check`.
+The first field is `schema_version` (currently 1). On success `error` is null. On failure
+it contains a stable `code`, a human-readable `message` and a nullable `hint`. If
+collection failed, `data` can be null. A preview may return partial information with its
+refusal. A failed probe returns the full check list and the error code `failed-check`.
+Exit codes, and what goes to standard error, are in [Scripts](../scripts.md).
 
-`ls --json` and `diff --json` are not in the list below. On success each writes one JSON
-object. When the command refuses before that object is written, the refusal goes to
-standard error, and standard output has no JSON object. The same happens when the folders
-of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
-[diff.json](diff.json) describe a successful object; they have no `error` field.
+`ls --json`, `ls --waiting --json`, `diff --json` and `log --follow --json` are not in
+the list below. [Scripts](../scripts.md) says what they write when they refuse.
+[ls.json](ls.json), [waiting.json](waiting.json), [diff.json](diff.json) and
+[log.json](log.json) describe a successful object; they have no `error` field.
 
 * `check --json` lists each required probe in `data.checks`. Use `name` for the check,
   `passed` for the outcome, `detail` for the explanation and `advice` for the
@@ -32,8 +31,10 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   its four answers are in `data.ten.results`. The error code is `failed-proof` when an
   attempt or one of these answers is `not held` or `invalid`, for example. See [prove.json](prove.json).
 * `key ls --json` lists public bindings in `keys`. Each key has `name`, `state`
-  (`ready`, `no-binding`, `interrupted-update`, `missing-secret`, `not-encrypted`
-  or `unfinished-migration`), `host`, `port`, `header`, `methods`, `paths`,
+  (`ready`, `no-binding`, `interrupted-update`, `missing-secret`, `not-encrypted`,
+  `header-not-taken` or `unfinished-migration`; `header-not-taken` came later than the first
+  schema of version 1 and keeps `schema_version` 1, so treat a state that you do not know as a key that no request can use
+  and check an output with the schema files of the release that wrote it), `host`, `port`, `header`, `methods`, `paths`,
   `projects` and `unassigned`. Empty `methods` means all seven supported ones. A null host
   means no binding. For a binding, `missing-secret` means the file is absent, lacks a recognized
   header or data after it, or exceeds the reader's size limit. `ready` describes the binding

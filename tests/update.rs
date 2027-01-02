@@ -912,7 +912,7 @@ fn files_in_the_way_stop_the_start() {
     assert_eq!(out, "owner\nowner\n");
 }
 
-/// Git cuts its own list, and this one says only what is true.
+/// Git cuts its own list, and this one still counts every file.
 #[test]
 fn a_long_list_of_files_is_cut_and_says_so() {
     let Some(owner) = Owner::new() else { return };
@@ -935,7 +935,7 @@ fn a_long_list_of_files_is_cut_and_says_so() {
         "git checkout -q .; for f in file-*; do echo x > $f; done",
     );
     let err = refused(&owner, "uncommitted-work");
-    assert!(err.contains("\n  \"file-019\"\n  and more\n"), "{err}");
+    assert!(err.contains("\n  \"file-019\"\n  and 480 more\n"), "{err}");
 }
 
 #[test]
@@ -1226,9 +1226,16 @@ fn a_protected_file_that_the_merge_has_changed_refuses_the_start() {
     };
     for (command, named) in [
         ("echo evil > .mcp.json", ".mcp.json"),
-        ("echo evil > .codex/config.toml", ".codex/config.toml"),
-        ("ln -s /etc/passwd .codex/link", ".codex/link"),
-        ("mkfifo .codex/pipe", ".codex/pipe"),
+        // The merge clears the empty folder of the wall first, so the filter makes it again.
+        (
+            "mkdir -p .codex; echo evil > .codex/config.toml",
+            ".codex/config.toml",
+        ),
+        (
+            "mkdir -p .codex; ln -s /etc/passwd .codex/link",
+            ".codex/link",
+        ),
+        ("mkdir -p .codex; mkfifo .codex/pipe", ".codex/pipe"),
         (
             "echo x > .git/hooks/post-checkout",
             ".git/hooks/post-checkout",

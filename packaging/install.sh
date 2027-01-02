@@ -731,8 +731,9 @@ stop_look() {
     [ -z "$looking" ] || kill "$looking" 2>/dev/null || :
     [ ! -f "$lib/look" ] || {
         pid=$(head -n 1 "$lib/look")
-        systemctl --user stop "sandyard-offline-$pid.service" "sandyard-offline@$pid.service" \
-            2>/dev/null || :
+        [ -z "$pid" ] ||
+            systemctl --user stop "sandyard-offline-$pid.service" "sandyard-offline@$pid.service" \
+                2>/dev/null || :
     }
 }
 
@@ -751,18 +752,25 @@ look() {
     looking=$!
     wait "$looking" || status=$?
     looking=
+    # On a full disk the file cannot be made, or stays empty.
+    if [ ! -s "$lib/look" ]; then
+        case $status in 124 | 137) ;; *) status=unwritten ;; esac
+    fi
     case $status in
     0) ;;
     124 | 137)
         stop_look
         say "  Could not find out what work is in it: the look took too long."
         ;;
+    unwritten)
+        say "  Could not find out what work is in it: nothing could be written to $lib/look. Is the disk full?"
+        ;;
     *)
         grep -qxE 'sandyard: refused: (unlanded-commits|uncommitted-work)' "$lib/look" ||
             say "  Could not find out what work is in it:"
         ;;
     esac
-    sed -n '2,$s/^/  /p' "$lib/look"
+    [ ! -f "$lib/look" ] || sed -n '2,$s/^/  /p' "$lib/look"
     rm -f -- "$lib/look"
 }
 

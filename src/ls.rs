@@ -461,6 +461,13 @@ fn collect_one_yard(
         overall_deadline,
     ) {
         Ok(status) => status,
+        // Nothing is known about it, as about the yards after it.
+        Err(e) if e.message == CHECK_TIMED_OUT => {
+            return Some(YardEntry {
+                reason: Some(e.message),
+                ..unknown_timed_out_yard(yard_id)
+            });
+        }
         Err(e) => {
             problems.push(e.message);
             RunStatus::Stopped
@@ -890,6 +897,43 @@ impl Copies {
     }
 }
 
+/// The last run of every copy of every yard, whose output `ls --waiting` names. Otherwise what cannot be
+/// read, a yard or the note of a copy, because then nobody knows which output is named.
+pub(crate) fn last_runs_of_copies(
+    paths: &SandyardPaths,
+) -> Result<std::collections::HashSet<RunId>, String> {
+    let mut runs = std::collections::HashSet::new();
+    let paths = resolved(paths).map_err(|e| e.message)?;
+    let shown = |path: &Path| crate::types::escape_control_chars(&path.to_string_lossy(), false);
+    let Some(root) = optional_anchor(&paths.yards_dir).map_err(|e| e.message)? else {
+        return Ok(runs);
+    };
+    for name in names(&root).map_err(|e| format!("{}: {}", shown(&paths.yards_dir), e.message))? {
+        // As the list itself: a yard that is being made has an active run, whose output stays anyway.
+        if name.starts_with('.') || YardId::new(name.as_str()).is_err() {
+            continue;
+        }
+        let path = paths.yards_dir.join(&name);
+        let dir = match child(&root, Path::new(&name)) {
+            Ok(dir) => dir,
+            // Gone meanwhile, with its copies.
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {}", shown(&path), error(e).message)),
+        };
+        let copies = read_copies(&dir, &path);
+        if let Some(problem) = copies.problems.first() {
+            return Err(format!("{}/{problem}", shown(&path)));
+        }
+        runs.extend(
+            copies
+                .records
+                .into_iter()
+                .filter_map(|copy| copy.meta.last_run),
+        );
+    }
+    Ok(runs)
+}
+
 fn read_copies(yard_dir: &File, yard_path: &Path) -> Copies {
     let mut records = Vec::new();
     let mut problems = Vec::new();
@@ -1002,6 +1046,9 @@ fn summarize_worktrees(
     (worktree, worktrees, worktree_made_safe, worktrees_made_safe)
 }
 
+/// Why [`inspect_run`] has stopped at the overall time limit.
+const CHECK_TIMED_OUT: &str = "overall time limit reached while checking service";
+
 fn inspect_run(
     paths: &SandyardPaths,
     yard_dir: &File,
@@ -1060,7 +1107,7 @@ fn inspect_run(
     }
 
     if Instant::now() >= overall_deadline {
-        return Err(refuse("overall time limit reached while checking service"));
+        return Err(refuse(CHECK_TIMED_OUT));
     }
 
     // `supervisor::running` says no run holds `.lock`. Check whether the named systemd unit is
@@ -1073,9 +1120,31 @@ fn inspect_run(
     let Some(service) = map.get(&unit) else {
         return Ok(RunStatus::Stopped);
     };
-    Ok(classify_non_running_service(
-        paths, yard_id, &run_id, &unit, service,
-    ))
+    let status = classify_non_running_service(paths, yard_id, &run_id, &unit, service);
+    // The list is from before the first yard, and this one may have ended since. Without an answer
+    // of systemd it stays stale.
+    if matches!(status, RunStatus::Stale { .. }) {
+        match query_one_service(&unit) {
+            Ok(Some(now)) if now.is_active() => {}
+            Ok(_) => return Ok(RunStatus::Stopped),
+            Err(_) => {}
+        }
+    }
+    Ok(status)
+}
+
+/// The same question as [`query_all_services`] for one service, now. `None` when systemd does not
+/// know it.
+fn query_one_service(unit: &str) -> SandyardResult<Option<ServiceInfo>> {
+    #[cfg(test)]
+    if let Some(answer) = tests::LIVE_SERVICE.with_borrow(Clone::clone) {
+        return answer;
+    }
+    let reply = manager(
+        "/usr/bin/systemctl",
+        &["show", "--timestamp=unix", "-p", SERVICE_PROPERTIES, unit],
+    )?;
+    Ok(parse_service_info(&reply))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1098,6 +1167,8 @@ impl ServiceInfo {
     }
 }
 
+const SERVICE_PROPERTIES: &str = "Id,Slice,LoadState,ActiveState,Job,MainPID,ControlGroup,ActiveEnterTimestamp,InactiveExitTimestamp,MemoryMax,MemoryLow";
+
 /// Lists all `sandyard-*.service` units in one non-blocking systemd query, without taking the
 /// start lock.
 fn query_all_services() -> SandyardResult<HashMap<String, ServiceInfo>> {
@@ -1108,7 +1179,7 @@ fn query_all_services() -> SandyardResult<HashMap<String, ServiceInfo>> {
             "--all",
             "--timestamp=unix",
             "-p",
-            "Id,Slice,LoadState,ActiveState,Job,MainPID,ControlGroup,ActiveEnterTimestamp,InactiveExitTimestamp,MemoryMax,MemoryLow",
+            SERVICE_PROPERTIES,
             "sandyard-*.service",
         ],
     )?;
@@ -2143,6 +2214,12 @@ fn one_decimal(bytes: u64, unit: u64, name: &str, next: u64, next_name: &str) ->
 mod tests {
     use super::*;
     use crate::folders::ensure_private_dir;
+
+    thread_local! {
+        /// What systemd says about one service now, in the place of `systemctl`.
+        pub(super) static LIVE_SERVICE: std::cell::RefCell<Option<SandyardResult<Option<ServiceInfo>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
     use crate::json::{SCHEMA_VERSION, VERSION_FIELD, to_line};
     use crate::types::{RecordedPlace, escape_control_chars};
     use crate::yards::write_copy_metadata;
@@ -4805,5 +4882,150 @@ ActiveEnterTimestamp=@1797296523\n";
         });
         assert!(with_more.contains("BLOCKED"), "{with_more}");
         assert!(with_more.contains(">=0"), "{with_more}");
+    }
+
+    /// The list of the services is taken once, before the first yard. A yard whose service ends while
+    /// `ls` looks at the yards before it is no stale service. The control: a service that is still
+    /// active is stale, and so is one that systemd cannot tell about now.
+    #[test]
+    fn yard_that_ended_after_service_snapshot_is_not_reported_stale() {
+        let case = crate::result::tests::Case::new();
+        let run = RunId::new("run-ended-during-ls").unwrap();
+        crate::yards::begin_run(&case.layout.yard_dir, &case.lock, &run, &case.project).unwrap();
+        crate::yards::tests::release(case.lock);
+        // After a kill, `.lock` still holds the name of the run, while nobody holds the lock.
+        fs::write(case.layout.yard_dir.join(".lock"), run.as_str()).unwrap();
+
+        let unit = unit_name_for_run(&run);
+        let active = ServiceInfo {
+            id: unit.clone(),
+            slice: crate::budget::SLICE.to_owned(),
+            load_state: "loaded".to_owned(),
+            active_state: "active".to_owned(),
+            job: String::new(),
+            main_pid: 999_999,
+            control_group: String::new(),
+            started_at: Some(Timestamp::from_unix_ms(1_766_502_000_000)),
+            memory_guaranteed_bytes: Some(256 * 1024 * 1024),
+            memory_limit_bytes: Some(512 * 1024 * 1024),
+        };
+        let services = Ok(HashMap::from([(unit, active.clone())]));
+        let ended = ServiceInfo {
+            active_state: "inactive".to_owned(),
+            main_pid: 0,
+            ..active.clone()
+        };
+        let gone = ServiceInfo {
+            load_state: "not-found".to_owned(),
+            ..ended.clone()
+        };
+        let unavailable = Err(refuse("systemd does not answer"));
+        for (now, state) in [
+            (Ok(Some(active)), YardState::Stale),
+            (unavailable, YardState::Stale),
+            (Ok(Some(ended)), YardState::Stopped),
+            (Ok(Some(gone)), YardState::Stopped),
+            (Ok(None), YardState::Stopped),
+        ] {
+            LIVE_SERVICE.set(Some(now.clone()));
+            let out = collect_yards_among(
+                &case.paths,
+                LsLimits::standard(),
+                &services,
+                &mut Instant::now,
+            );
+            LIVE_SERVICE.set(None);
+            let out = out.unwrap();
+            assert_eq!(out.yards.len(), 1);
+            let entry = &out.yards[0];
+            assert_eq!(
+                entry.state, state,
+                "{now:?}: {:?}, {:?}",
+                entry.reason, entry.ports
+            );
+            if state == YardState::Stopped {
+                assert_eq!(
+                    (&entry.reason, &entry.ports),
+                    (&None, &Some(vec![])),
+                    "{now:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_yard_whose_check_runs_out_of_time_is_unknown_and_not_broken() {
+        let case = crate::result::tests::Case::new();
+        let run = RunId::new("run-stopped-timeout").unwrap();
+        crate::yards::begin_run(&case.layout.yard_dir, &case.lock, &run, &case.project).unwrap();
+        crate::yards::tests::release(case.lock);
+        // An unlocked `.lock` carrying the previous run name (left after OOM/SIGKILL or read
+        // before `clear_run()`) causes `inspect_run` to check `overall_deadline` at line 1062.
+        fs::write(case.layout.yard_dir.join(".lock"), run.as_str()).unwrap();
+
+        // First call sets `overall_deadline` in the past relative to real `Instant::now()`;
+        // second call stays just before `overall_deadline` so the loop enters `collect_one_yard`
+        // and crosses `overall_deadline` inside `inspect_run`.
+        let base = Instant::now();
+        let mut ticks = [
+            base - Duration::from_secs(5),
+            base - Duration::from_secs(6),
+            base,
+        ]
+        .into_iter();
+        let limits = LsLimits {
+            max_total_duration: Duration::from_secs(1),
+            ..LsLimits::standard()
+        };
+        let out = collect_yards_among(&case.paths, limits, &Ok(HashMap::new()), &mut || {
+            ticks.next().unwrap_or_else(Instant::now)
+        })
+        .unwrap();
+        assert_eq!(out.yards.len(), 1);
+        let entry = &out.yards[0];
+        assert_eq!(
+            entry.state,
+            YardState::Unknown,
+            "healthy stopped yard timed out inside inspect_run was marked {:?}: {:?}",
+            entry.state,
+            entry.reason
+        );
+        let reason = "overall time limit reached while checking service";
+        assert_eq!(entry.reason.as_deref(), Some(reason));
+        // The control: with time left, the same yard is stopped.
+        let out = collect_yards_among(
+            &case.paths,
+            LsLimits::standard(),
+            &Ok(HashMap::new()),
+            &mut Instant::now,
+        );
+        assert_eq!(out.unwrap().yards[0].state, YardState::Stopped);
+    }
+
+    /// When the note of a copy cannot be read, the clean-up of old outputs tells the caller to look at
+    /// `sandyard ls`. So `ls` names that yard as broken, with the note and why. The control: a readable note.
+    #[test]
+    fn ls_names_the_yard_whose_note_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let case = crate::result::tests::Case::new();
+        crate::yards::tests::release(case.lock);
+        let list = || {
+            let out = collect_yards_among(
+                &case.paths,
+                LsLimits::standard(),
+                &Ok(HashMap::new()),
+                &mut Instant::now,
+            );
+            out.unwrap().yards.remove(0)
+        };
+        assert_eq!(list().state, YardState::Stopped, "the control");
+        let note = &case.layout.copy_meta_file;
+        fs::set_permissions(note, fs::Permissions::from_mode(0o000)).unwrap();
+        let entry = list();
+        fs::set_permissions(note, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(entry.state, YardState::Broken);
+        let reason = entry.reason.unwrap();
+        let name = note.file_name().unwrap().to_str().unwrap();
+        assert!(reason.contains(name), "{reason}");
     }
 }

@@ -102,7 +102,7 @@
                     "minimum": 0
                   },
                   "deliveries": {
-                    "description": "Warnings for earlier deliveries. These alone do not block explicit deletion.",
+                    "description": "Warnings for earlier deliveries. Deletion refuses when the project no longer holds the commit, or when Git cannot tell.",
                     "type": "array",
                     "items": { "type": "string" }
                   },

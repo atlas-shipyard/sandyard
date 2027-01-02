@@ -1018,25 +1018,34 @@ pub(crate) fn read_head_commit(copy_dir: &Path) -> SandyardResult<String> {
     if is_sha1_hex(line) {
         return Ok(line.to_ascii_lowercase());
     }
-    let Some(ref_name) = line.strip_prefix("ref: ") else {
+    let Some(first) = line.strip_prefix("ref: ") else {
         return Err(refuse("HEAD does not name a commit or branch."));
     };
-    if !ref_name.starts_with("refs/")
-        || ref_name.contains('\0')
-        || ref_name
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err(refuse("HEAD names an invalid ref."));
-    }
-    // Loose ref takes precedence over packed-refs, matching Git.
-    if let Ok(loose) = read_loose_ref(&git_dir, ref_name) {
+    let mut ref_name = first.to_owned();
+    // A branch can name another branch in turn. Git reads at most five names, `HEAD`
+    // included (`SYMREF_MAXDEPTH`), so a longer chain or a loop ends here as it does there.
+    let mut hops = 0;
+    loop {
+        if !is_plain_ref_name(&ref_name) {
+            return Err(refuse("HEAD names an invalid ref."));
+        }
+        // Loose ref takes precedence over packed-refs, matching Git.
+        let Ok(loose) = read_loose_ref(&git_dir, &ref_name) else {
+            break;
+        };
         let trimmed = loose.trim_end_matches(['\r', '\n']);
         if is_sha1_hex(trimmed) {
             return Ok(trimmed.to_ascii_lowercase());
         }
-        return Err(refuse("The branch ref does not hold a commit hash."));
+        match trimmed.strip_prefix("ref: ") {
+            Some(next) if hops < 3 => {
+                ref_name = next.to_owned();
+                hops += 1;
+            }
+            _ => return Err(refuse("The branch ref does not hold a commit hash.")),
+        }
     }
+    let ref_name = ref_name.as_str();
     let packed = read_bounded_regular(&git_dir, Path::new("packed-refs"), MAX_PACKED_REFS_BYTES)?;
     for entry in packed.lines() {
         if entry.starts_with('#') || entry.starts_with('^') {
@@ -1050,6 +1059,15 @@ pub(crate) fn read_head_commit(copy_dir: &Path) -> SandyardResult<String> {
         }
     }
     Err(refuse("HEAD ref was not found in loose or packed refs."))
+}
+
+/// A name below `refs/` of whole parts only, so that reading it never leaves the folder of Git.
+fn is_plain_ref_name(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains('\0')
+        && !name
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
 fn read_loose_ref(git_dir: &File, ref_name: &str) -> SandyardResult<String> {
@@ -1464,5 +1482,86 @@ mod tests {
         assert!(err_text.contains("unsupported-project"), "{err_text}");
         let json: serde_json::Value = serde_json::from_str(out_text.trim()).unwrap();
         assert_eq!(json["end"], "not-started");
+    }
+
+    #[test]
+    fn read_head_commit_resolves_chained_symbolic_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::update::tests::git(repo, &["init", "-q", "-b", "main", "--template="]);
+        crate::update::tests::git(repo, &["config", "user.name", "Test"]);
+        crate::update::tests::git(repo, &["config", "user.email", "test@example.invalid"]);
+        std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
+        crate::update::tests::git(repo, &["add", "a.txt"]);
+        crate::update::tests::git(repo, &["commit", "-qm", "init"]);
+        crate::update::tests::git(
+            repo,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+        );
+        crate::update::tests::git(repo, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+
+        // Positive control: Git itself (and `clean_in_yard.sh`) resolves chained symbolic HEAD.
+        let expected = crate::update::tests::git(repo, &["rev-parse", "-q", "--verify", "HEAD"])
+            .trim()
+            .to_owned();
+        assert_eq!(expected.len(), 40);
+
+        let resolved = read_head_commit(repo).unwrap_or_else(|e| {
+            panic!("read_head_commit should resolve chained symbolic ref {expected}, got: {e}")
+        });
+        assert_eq!(resolved, expected);
+
+        // The longest chain that Git follows: `HEAD` and four more names.
+        let sure = |args: &[&str]| {
+            use crate::handover::fixtures::{git_program, test_git};
+            let _guard = crate::yards::FORK_GUARD.read().unwrap();
+            let out = test_git::git_command_with(repo, &git_program())
+                .args(args)
+                .output()
+                .unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        };
+        for (name, target) in [("b", "main"), ("a", "b")] {
+            crate::update::tests::git(
+                repo,
+                &[
+                    "symbolic-ref",
+                    &format!("refs/heads/{name}"),
+                    &format!("refs/heads/{target}"),
+                ],
+            );
+        }
+        crate::update::tests::git(repo, &["symbolic-ref", "refs/heads/alias", "refs/heads/a"]);
+        assert_eq!(
+            sure(&["rev-parse", "-q", "--verify", "HEAD"]),
+            (true, format!("{expected}\n"))
+        );
+        assert_eq!(read_head_commit(repo).unwrap(), expected);
+
+        // One name more, and Git gives up; so does Sandyard, with the words it has for this.
+        crate::update::tests::git(repo, &["symbolic-ref", "refs/heads/b", "refs/heads/c"]);
+        crate::update::tests::git(repo, &["symbolic-ref", "refs/heads/c", "refs/heads/main"]);
+        assert!(!sure(&["rev-parse", "-q", "--verify", "HEAD"]).0);
+        let err = read_head_commit(repo).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::UnsafeFolder, "{err}");
+        assert!(err.message.contains("does not hold a commit hash"), "{err}");
+
+        // A loop of names ends, as it does in Git.
+        crate::update::tests::git(repo, &["symbolic-ref", "refs/heads/a", "refs/heads/alias"]);
+        assert!(!sure(&["rev-parse", "-q", "--verify", "HEAD"]).0);
+        let err = read_head_commit(repo).unwrap_err();
+        assert!(err.message.contains("does not hold a commit hash"), "{err}");
+
+        // A name on the way that leads out of the folder of Git is refused before it is read.
+        std::fs::write(
+            repo.join(".git/refs/heads/alias"),
+            "ref: refs/../../a.txt\n",
+        )
+        .unwrap();
+        let err = read_head_commit(repo).unwrap_err();
+        assert!(err.message.contains("HEAD names an invalid ref."), "{err}");
+        std::fs::write(repo.join(".git/refs/heads/alias"), "ref: HEAD\n").unwrap();
+        let err = read_head_commit(repo).unwrap_err();
+        assert!(err.message.contains("HEAD names an invalid ref."), "{err}");
     }
 }

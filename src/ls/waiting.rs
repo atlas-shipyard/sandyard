@@ -86,7 +86,7 @@ struct Yard {
     preset: Option<PresetKind>,
     copies: Vec<CopyRecord>,
     copy_runs: Vec<(Option<RunId>, Option<Timestamp>)>,
-    answers: Vec<Answer<Look>>,
+    answers: Vec<Answer<Option<Look>>>,
 }
 
 impl Yard {
@@ -287,6 +287,12 @@ fn unchecked(
     }
 }
 
+/// Only a yard whose directory is absent (`NotFound`) counts as gone. Symlinks, files, and
+/// unreadable directories return `false` so they stay in `not_checked`.
+fn yard_gone(path: &Path) -> bool {
+    matches!(optional_anchor(path), Ok(None))
+}
+
 fn stopped(
     paths: &SandyardPaths,
     id: &YardId,
@@ -295,7 +301,9 @@ fn stopped(
     not_checked: &mut Vec<Unknown>,
 ) -> Answer<Option<Yard>> {
     let path = paths.yard_dir(id);
-    let dir = anchor(&path).map_err(|_| UNREADABLE)?;
+    let Some(dir) = optional_anchor(&path).map_err(|_| UNREADABLE)? else {
+        return Ok(None);
+    };
     private(&dir).map_err(|_| UNREADABLE)?;
     // Ask systemd once for the whole list. A start after that snapshot
     // holds the lock and invalidates the facts before it can change the copy.
@@ -303,19 +311,34 @@ fn stopped(
     let services = services
         .as_ref()
         .map_err(|_| "cannot check the running services")?;
-    if history
-        .last_run()
-        .and_then(|run| services.get(&unit_name_for_run(run)))
-        .is_some_and(ServiceInfo::is_active)
+    // The list is from before the first yard, and this one may have ended since. As `ls`, ask
+    // systemd again. Without its answer nobody knows, and the yard is not checked.
+    if let Some(unit) = history.last_run().map(unit_name_for_run)
+        && services.get(&unit).is_some_and(ServiceInfo::is_active)
     {
-        return Ok(None);
+        match query_one_service(&unit) {
+            Ok(Some(now)) if now.is_active() => return Ok(None),
+            Ok(_) => (),
+            Err(_) => return Err("cannot check the running services"),
+        }
     }
-    if yards::is_in_use(&path).map_err(|_| UNREADABLE)? {
+    let in_use = match yards::is_in_use(&path) {
+        Ok(in_use) => in_use,
+        Err(_) if yard_gone(&path) => return Ok(None),
+        Err(_) => return Err(UNREADABLE),
+    };
+    if in_use {
         if Instant::now() < deadline
-            && crate::supervisor::running(&path)
-                .map_err(|_| UNREADABLE)?
-                .is_some()
+            && match crate::supervisor::running(&path) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(_) if yard_gone(&path) => return Ok(None),
+                Err(_) => return Err(UNREADABLE),
+            }
         {
+            return Ok(None);
+        }
+        if yard_gone(&path) {
             return Ok(None);
         }
         return Err("the yard is busy");
@@ -371,20 +394,42 @@ fn current(layout: &YardLayout, facts: &Facts, stop: &yards::Stop) -> Answer<()>
     Ok(())
 }
 
-fn look(paths: &SandyardPaths, yard: &Yard, copy: &CopyRecord, deadline: Instant) -> Answer<Look> {
+fn look(
+    paths: &SandyardPaths,
+    yard: &Yard,
+    copy: &CopyRecord,
+    deadline: Instant,
+) -> Answer<Option<Look>> {
+    let yard_path = paths.yard_dir(&yard.id);
+    if yard_gone(&yard_path) {
+        return Ok(None);
+    }
     let meta = &copy.meta;
     let path = &meta.place.worktree;
     let project = yards::identify_project_to_use(paths, path).map_err(|_| NO_PROJECT)?;
-    let (layout, folder) =
-        yards::find_open_yard(paths, &project, None, Some(&yard.id)).map_err(|_| UNREADABLE)?;
+    let (layout, folder) = match yards::find_open_yard(paths, &project, None, Some(&yard.id)) {
+        Ok(found) => found,
+        Err(_) if yard_gone(&yard_path) => return Ok(None),
+        Err(_) => return Err(UNREADABLE),
+    };
     if layout.copy_dir.file_name() != Some(OsStr::new(&copy.name))
         || read_copy_metadata(&layout.copy_meta_file).as_ref().ok() != Some(meta)
         || project.git_common_dir != meta.place.common_dir
     {
         return Err(CHANGED);
     }
-    let facts = Facts::of(&layout).map_err(|_| UNREADABLE)?;
-    current(&layout, &facts, &yard.stop)?;
+    let facts = match Facts::of(&layout) {
+        Ok(facts) => facts,
+        Err(_) if yard_gone(&yard_path) => return Ok(None),
+        Err(_) => return Err(UNREADABLE),
+    };
+    if let Err(why) = current(&layout, &facts, &yard.stop) {
+        return if yard_gone(&yard_path) {
+            Ok(None)
+        } else {
+            Err(why)
+        };
+    }
     yards::check_same_yard(paths, &yard.id, &folder).map_err(|_| CHANGED)?;
     drop(folder);
     let cached = siblings::read_note(&layout)
@@ -406,17 +451,19 @@ fn look(paths: &SandyardPaths, yard: &Yard, copy: &CopyRecord, deadline: Instant
     let mut is_cut = false;
     if let Some(note) = cached {
         match checked(&layout, meta, &facts, note, deadline)? {
-            Ok(look) => return Ok(look),
+            Ok(look) => return Ok(Some(look)),
             Err(why) => is_cut = why == CUT,
         }
     }
     // In such a history a new look may not find what the yard continues.
     let again = look_again().map_err(|why| if is_cut && why == FAILED { CUT } else { why });
     let found = checked(&layout, meta, &facts, again?, deadline)?;
-    found.map_err(|why| match why == Why::PartlyOnBranch.says() {
-        true => CROSSED,
-        false => why,
-    })
+    found
+        .map(Some)
+        .map_err(|why| match why == Why::PartlyOnBranch.says() {
+            true => CROSSED,
+            false => why,
+        })
 }
 
 /// The outer error is one that no new look changes. An inner error on a
@@ -725,36 +772,7 @@ fn collect(paths: &SandyardPaths) -> SandyardResult<List> {
         },
     );
     // Compare only after both workers have had a chance to leave their notes.
-    for yard in &yards {
-        terminal::asked_to_end()?;
-        let path = paths.yard_dir(&yard.id);
-        if yards::is_in_use(&path).unwrap_or(true)
-            && Instant::now() < deadline
-            && matches!(crate::supervisor::running(&path), Ok(Some(_)))
-        {
-            continue;
-        }
-        for ((copy, copy_run), result) in yard.copies.iter().zip(&yard.copy_runs).zip(&yard.answers)
-        {
-            match result
-                .as_ref()
-                .map_err(|e| *e)
-                .and_then(|seen| work(paths, yard, copy_run, seen, deadline))
-            {
-                Ok(Some(row)) if row.commits > 0 => list.with_commits.push(row),
-                Ok(Some(row)) => list.uncommitted_only.push(row),
-                Ok(None) => (),
-                Err(reason) => {
-                    let mut row = unchecked(&yard.id, copy_run.1, Some(copy), reason);
-                    if reason == CROSSED {
-                        row.next = restart(paths, &copy.meta, yard, true, deadline);
-                    }
-                    row.output = copy_run.0.as_ref().and_then(|run| saved_output(paths, run));
-                    list.not_checked.push(row);
-                }
-            }
-        }
-    }
+    finish_yards(paths, &yards, deadline, &mut list)?;
     list.with_commits.sort_by_key(|r| {
         (
             r.ended_at.is_none(),
@@ -780,6 +798,50 @@ fn collect(paths: &SandyardPaths) -> SandyardResult<List> {
         )
     });
     Ok(list)
+}
+
+fn finish_yards(
+    paths: &SandyardPaths,
+    yards: &[Yard],
+    deadline: Instant,
+    list: &mut List,
+) -> SandyardResult<()> {
+    for yard in yards {
+        terminal::asked_to_end()?;
+        let path = paths.yard_dir(&yard.id);
+        if yard_gone(&path) {
+            continue;
+        }
+        if yards::is_in_use(&path).unwrap_or(true)
+            && Instant::now() < deadline
+            && matches!(crate::supervisor::running(&path), Ok(Some(_)))
+        {
+            continue;
+        }
+        for ((copy, copy_run), result) in yard.copies.iter().zip(&yard.copy_runs).zip(&yard.answers)
+        {
+            let outcome = match result {
+                Ok(None) => break,
+                Ok(Some(seen)) => work(paths, yard, copy_run, seen, deadline),
+                Err(reason) => Err(*reason),
+            };
+            match outcome {
+                Ok(Some(row)) if row.commits > 0 => list.with_commits.push(row),
+                Ok(Some(row)) => list.uncommitted_only.push(row),
+                Ok(None) => (),
+                Err(_) if yard_gone(&path) => break,
+                Err(reason) => {
+                    let mut row = unchecked(&yard.id, copy_run.1, Some(copy), reason);
+                    if reason == CROSSED {
+                        row.next = restart(paths, &copy.meta, yard, true, deadline);
+                    }
+                    row.output = copy_run.0.as_ref().and_then(|run| saved_output(paths, run));
+                    list.not_checked.push(row);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn text(list: &List) -> String {
@@ -1465,5 +1527,269 @@ mod tests {
         let json = serde_json::to_value(&list).unwrap();
         assert_eq!(json["with_commits"][0]["shared"][0]["files"][0], file);
         assert_eq!(json["with_commits"][0]["branch"], branch.as_str());
+    }
+
+    /// The list of the services is taken once, before the first yard, as for `ls`. A yard whose service has
+    /// ended since is waiting work, not a running yard, and systemd is asked again about it. Without an
+    /// answer it is not checked, and it is never left out of both lists. The control: a service that no
+    /// list names, and one that is still active.
+    #[test]
+    fn a_yard_that_ended_after_the_list_of_services_is_still_shown() {
+        use crate::ls::tests::LIVE_SERVICE;
+        let case = Case::new();
+        let yard = &case.layout.yard_dir;
+        let copy = case.layout.copy_dir.file_name().unwrap().to_str().unwrap();
+        let run = RunId::new("run-1").unwrap();
+        yards::begin_run(yard, &case.lock, &run, &case.project).unwrap();
+        yards::note_copy(yard, &case.lock, copy).unwrap();
+        yards::end_run(yard, &case.lock, &run).unwrap();
+        crate::yards::tests::release(case.lock);
+        let unit = unit_name_for_run(&run);
+        let active = ServiceInfo {
+            id: unit.clone(),
+            slice: crate::budget::SLICE.to_owned(),
+            load_state: "loaded".to_owned(),
+            active_state: "active".to_owned(),
+            job: String::new(),
+            main_pid: 999_999,
+            control_group: String::new(),
+            started_at: None,
+            memory_guaranteed_bytes: None,
+            memory_limit_bytes: None,
+        };
+        let ended = ServiceInfo {
+            active_state: "inactive".to_owned(),
+            main_pid: 0,
+            ..active.clone()
+        };
+        let look = |services: HashMap<String, ServiceInfo>, now| {
+            LIVE_SERVICE.set(now);
+            let mut not_checked = Vec::new();
+            let deadline = Instant::now() + TOTAL;
+            let found = stopped(
+                &case.paths,
+                &case.layout.yard_id,
+                &Ok(services),
+                deadline,
+                &mut not_checked,
+            );
+            LIVE_SERVICE.set(None);
+            found.map(|yard| yard.is_some())
+        };
+        let listed = HashMap::from([(unit, active.clone())]);
+        assert_eq!(look(HashMap::new(), None), Ok(true), "the control");
+        assert_eq!(
+            look(listed.clone(), Some(Ok(Some(active)))),
+            Ok(false),
+            "still running"
+        );
+        assert_eq!(look(listed.clone(), Some(Ok(Some(ended)))), Ok(true));
+        assert_eq!(look(listed.clone(), Some(Ok(None))), Ok(true));
+        let silent = Some(Err(crate::folders::refuse("systemd does not answer")));
+        assert_eq!(
+            look(listed, silent),
+            Err("cannot check the running services")
+        );
+    }
+
+    /// After the clock of the computer has gone back, a run whose start was refused still leaves the end and
+    /// the output of the earlier run that noted the copy, as before the clock went back. What a later run that
+    /// did not note the copy leaves is said on the page of `ls --waiting`: nothing stored orders the runs.
+    #[test]
+    fn after_the_clock_went_back_a_refused_start_keeps_the_end_of_the_earlier_run() {
+        use crate::types::EndReason;
+
+        let case = Case::new();
+        let layout = &case.layout;
+        let yard = &layout.yard_dir;
+        let dir = anchor(yard).unwrap();
+        let copy_name = layout.copy_dir.file_name().unwrap().to_str().unwrap();
+
+        let write_log = |run: &RunId, reason: EndReason, start_ms: u64, end_ms: u64| {
+            let mut log = crate::log::open_run_log(&case.paths, run).unwrap();
+            crate::log::record_event(
+                &mut log,
+                LogEvent::Start {
+                    time: Timestamp::from_unix_ms(start_ms),
+                    run_id: run.clone(),
+                    yard: layout.yard_id.clone(),
+                    worktree_id: Some(
+                        crate::types::WorktreeId::new(&case.project.worktree_id).unwrap(),
+                    ),
+                    preset: None,
+                    version: "1".into(),
+                    allowed_servers: Vec::new(),
+                    limits: crate::types::YardLimits::default(),
+                    shared_cpu_quota_percent: None,
+                    rules_checksum: String::new(),
+                },
+            )
+            .unwrap();
+            crate::log::record_event(
+                &mut log,
+                LogEvent::End {
+                    time: Timestamp::from_unix_ms(end_ms),
+                    reason,
+                    memory_cause: None,
+                    memory_unwritten: None,
+                    exit_code: Some(0),
+                    nono_audit: crate::types::NonoAuditStatus::Intact,
+                },
+            )
+            .unwrap();
+        };
+
+        let now = Timestamp::now().unix_ms();
+        let hour = 3_600_000;
+        // Run 1 began an hour from now, by the clock of today: the clock has gone back since. It notes the copy.
+        let run_1 = RunId::new("run-1").unwrap();
+        write_log(
+            &run_1,
+            EndReason::CommandExited,
+            now + hour,
+            now + hour + 1_000,
+        );
+        yards::begin_run(yard, &case.lock, &run_1, &case.project).unwrap();
+        yards::note_copy(yard, &case.lock, copy_name).unwrap();
+        yards::end_run(yard, &case.lock, &run_1).unwrap();
+
+        // After the step only a refused start comes, which replaces the stop.
+        let run_3 = RunId::new("run-3").unwrap();
+        write_log(&run_3, EndReason::StartRefused, now - 10_000, now - 9_000);
+        yards::begin_run(yard, &case.lock, &run_3, &case.project).unwrap();
+        yards::end_run(yard, &case.lock, &run_3).unwrap();
+
+        let history = yards::history(&dir).unwrap();
+        let stop = history.record.as_ref().unwrap().stopped.as_ref().unwrap();
+        let copies = read_copies(&dir, yard).records;
+        let deadline = Instant::now() + TOTAL;
+        let found = copy_run_info(
+            &case.paths,
+            &layout.yard_id,
+            &history,
+            stop,
+            &copies,
+            &copies[0],
+            deadline,
+        );
+        let end = Timestamp::from_unix_ms(now + hour + 1_000);
+        assert_eq!(found, (Some(run_1), Some(end)));
+    }
+
+    #[test]
+    fn waiting_skips_deleted_yards_and_keeps_unreadable_ones() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let case = Case::new();
+        let dir = anchor(&case.layout.yard_dir).unwrap();
+        let copies = read_copies(&dir, &case.layout.yard_dir);
+        drop(dir);
+        assert_eq!(copies.records.len(), 1);
+        let yard = Yard {
+            id: case.layout.yard_id.clone(),
+            stop: serde_json::from_str(
+                r#"{"run":"run-vanished","ended_unix_ms":1000,"lock_changed":null}"#,
+            )
+            .unwrap(),
+            preset: None,
+            copies: copies.records,
+            copy_runs: vec![(None, Some(Timestamp::from_unix_ms(1_000)))],
+            answers: vec![Err(TIME)],
+        };
+
+        // Positive controls: entries that still exist but cannot be read stay UNREADABLE.
+        let wrong_mode = case.paths.yards_dir.join("yard-mode");
+        fs::create_dir(&wrong_mode).unwrap();
+        fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o755)).unwrap();
+        let no_read = case.paths.yards_dir.join("yard-noread");
+        fs::create_dir(&no_read).unwrap();
+        fs::set_permissions(&no_read, fs::Permissions::from_mode(0o000)).unwrap();
+        let plain_file = case.paths.yards_dir.join("yard-file");
+        fs::write(&plain_file, "not a dir").unwrap();
+        let link = case.paths.yards_dir.join("yard-link");
+        symlink(&wrong_mode, &link).unwrap();
+        for name in ["yard-mode", "yard-noread", "yard-file", "yard-link"] {
+            let mut not_checked = Vec::new();
+            let res = stopped(
+                &case.paths,
+                &YardId::new(name).unwrap(),
+                &Ok(HashMap::new()),
+                Instant::now() + TOTAL,
+                &mut not_checked,
+            );
+            assert_eq!(res.err(), Some(UNREADABLE), "{name} must stay unreadable");
+            assert!(not_checked.is_empty());
+        }
+        fs::set_permissions(&no_read, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Phase 2 positive control: an existing yard whose look fails stays in `not_checked`
+        // with a working `sandyard diff` command targeting that existing yard.
+        let mut yard_existing = Yard {
+            id: yard.id.clone(),
+            stop: yard.stop.clone(),
+            preset: None,
+            copies: read_copies(
+                &anchor(&case.layout.yard_dir).unwrap(),
+                &case.layout.yard_dir,
+            )
+            .records,
+            copy_runs: vec![(None, Some(Timestamp::from_unix_ms(1_000)))],
+            answers: vec![Err(UNREADABLE)],
+        };
+        let mut list = List::default();
+        finish_yards(
+            &case.paths,
+            std::slice::from_ref(&yard_existing),
+            Instant::now() + TOTAL,
+            &mut list,
+        )
+        .unwrap();
+        assert_eq!(list.not_checked.len(), 1);
+        assert_eq!(list.not_checked[0].yard, yard.id);
+        assert_eq!(list.not_checked[0].reason, UNREADABLE);
+        assert!(
+            list.not_checked[0]
+                .next
+                .contains("sandyard diff --project ")
+                && list.not_checked[0].next.contains("--yard yard-1"),
+            "{}",
+            list.not_checked[0].next
+        );
+
+        // Delete yard-1 concurrently: phase 1 (`stopped`), phase 2 (`look`), and `finish_yards`
+        // must all skip it cleanly, leaving nothing in `not_checked` and no broken `diff` command.
+        fs::remove_dir_all(&case.layout.yard_dir).unwrap();
+        let mut not_checked = Vec::new();
+        let phase1 = stopped(
+            &case.paths,
+            &yard.id,
+            &Ok(HashMap::new()),
+            Instant::now() + TOTAL,
+            &mut not_checked,
+        );
+        let phase1_err = phase1.as_ref().err().copied();
+        assert!(
+            matches!(phase1, Ok(None)) && not_checked.is_empty(),
+            "deleted yard must be skipped in phase 1, got err={phase1_err:?}"
+        );
+
+        let phase2 = look(&case.paths, &yard, &yard.copies[0], Instant::now() + TOTAL);
+        assert!(
+            matches!(phase2, Ok(None)),
+            "deleted yard must be skipped in phase 2 look"
+        );
+        yard_existing.answers = vec![phase2];
+        let mut after_delete = List::default();
+        finish_yards(
+            &case.paths,
+            &[yard_existing],
+            Instant::now() + TOTAL,
+            &mut after_delete,
+        )
+        .unwrap();
+        assert!(
+            after_delete.not_checked.is_empty(),
+            "deleted yard must not appear in not_checked with a broken diff command"
+        );
     }
 }

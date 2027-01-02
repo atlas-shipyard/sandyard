@@ -153,13 +153,21 @@ fn without_a_terminal_every_byte_arrives_and_the_outputs_stay_separate() {
     let mut command = start_command(&mut session, false, "cat; echo error >&2; echo last");
     session.send_message(&SupervisorMessage::Ready).unwrap();
 
-    // Every byte value arrives, except the ones that steer a terminal (see the filter tests).
+    // Every byte value arrives, except the ones that steer a terminal (see the filter tests). One
+    // that can be no part of a letter arrives as U+FFFD, in a pipe as on a terminal.
     let sent: Vec<u8> = (0..1 << 20)
         .map(|n: u32| (n * 31 + (n >> 8)) as u8)
         .map(|b| match b {
             // Controls of 8 bits and lead bytes of letters are the filter's business.
             0x05 | 0x1b | 0x80..=0x9f | 0xc2..=0xf4 => b'A',
             _ => b,
+        })
+        .collect();
+    let arrives: Vec<u8> = sent
+        .iter()
+        .flat_map(|&b| match b {
+            0xa0..=0xc1 | 0xf5..=0xff => "\u{fffd}".as_bytes().to_vec(),
+            _ => vec![b],
         })
         .collect();
     let mut stdin = launcher.stdin.take().unwrap();
@@ -172,7 +180,7 @@ fn without_a_terminal_every_byte_arrives_and_the_outputs_stay_separate() {
     let got = reader.join().unwrap();
     assert!(got.status.success());
     assert!(
-        got.stdout == [&sent[..], b"last\n"].concat(),
+        got.stdout == [&arrives[..], b"last\n"].concat(),
         "other output"
     );
     assert_eq!(got.stderr, format!("{START_MESSAGE}\nerror\n").as_bytes());
@@ -1641,7 +1649,11 @@ fn broken_letters_of_utf8_never_let_a_control_through() {
         (b"\xe0\x80\x9b6n", b"\xef\xbf\xbd"),
         (b"\xe0\x80\x9a", b"\xef\xbf\xbd"),
         (b"\xf0\x80\x80\x9d52;c;ZXZpbA==\x07", b"\xef\xbf\xbd"),
-        (b"\xed\xa0\x9d52;c;ZXZpbA==\x07", b"\xef\xbf\xbd\xa0"),
+        // `A0` alone is no letter either.
+        (
+            b"\xed\xa0\x9d52;c;ZXZpbA==\x07",
+            b"\xef\xbf\xbd\xef\xbf\xbd",
+        ),
         (b"\xf4\x90\x80\x9b6n", b"\xef\xbf\xbd"),
         (b"\xe2\x9b6n", b"\xef\xbf\xbd6n"),
         (b"\xc3\x9b6n", "\u{db}6n".as_bytes()),

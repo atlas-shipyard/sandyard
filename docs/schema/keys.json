@@ -44,7 +44,7 @@
                 "type": "string"
               },
               "state": {
-                "description": "For a binding, missing-secret means the file is absent, lacks a recognized header or data after it, or exceeds the reader's size limit. Ready describes the binding and file checks. The value can still be incomplete or unreadable.",
+                "description": "For a binding, missing-secret means the file is absent, lacks a recognized header or data after it, or exceeds the reader's size limit. Ready describes the binding and file checks. The value can still be incomplete or unreadable. header-not-taken was added within schema version 1: treat a state that you do not know as a key that no request can use.",
                 "type": "string",
                 "enum": [
                   "ready",
@@ -52,6 +52,7 @@
                   "interrupted-update",
                   "missing-secret",
                   "not-encrypted",
+                  "header-not-taken",
                   "unfinished-migration"
                 ]
               },

@@ -385,7 +385,11 @@ fn refusal_survives_a_full_output_device() {
         .unwrap();
     assert_eq!(plain.status.code(), Some(1), "{plain:?}");
     assert!(String::from_utf8_lossy(&plain.stderr).contains("no-log"));
-    assert_eq!(wire.stderr, plain.stderr);
+    // The same refusal, and one line more says why there is no JSON.
+    let said = String::from_utf8(wire.stderr).unwrap();
+    let why = "Could not write the data: No space left on device (os error 28).\n";
+    assert_eq!(said.matches(why).count(), 1, "{said}");
+    assert_eq!(said.replace(why, "").as_bytes(), plain.stderr, "{said}");
     assert_eq!(wire.status, plain.status);
 }
 

@@ -71,6 +71,22 @@ const NEVER: [&str; 3] = [
     "localhost",
 ];
 
+/// Whether no yard ever reaches this server name, whatever the lists say.
+pub(crate) fn is_never_reached(name: &str) -> bool {
+    NEVER.contains(&name) || name.ends_with(".localhost")
+}
+
+/// What `allow` says of such a name, which it writes to the list all the same.
+pub(crate) fn never_reached_note(server: &AllowedServer) -> Option<String> {
+    is_never_reached(&server.host).then(|| {
+        format!(
+            "sandyard: note: {server} is on the list now, but no yard reaches it: nono refuses the \
+             metadata names of a cloud, and a name below localhost means this computer, to which \
+             Sandyard never connects a yard."
+        )
+    })
+}
+
 /// Whether a line of nono with this rule is about no refusal, although nono calls it one: a request
 /// that the program repeats with its sign-in, or a connection to a route that was open and ended.
 pub(crate) fn is_no_refusal(source: EventSource, rule: &str) -> bool {
@@ -107,7 +123,7 @@ pub(crate) fn hint_for_shown(
     // The owner may copy the command into a shell. So it is built only from what the check
     // returns: letters, digits, dots and hyphens. An escaped or a cut name never passes it.
     let server = validate_server_target(&format!("{host}:{port}")).ok();
-    let never = |name: &str| NEVER.contains(&name) || name.ends_with(".localhost");
+    let never = is_never_reached;
     let is_localhost =
         host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.");
     let mut allow_command = String::new();
@@ -228,6 +244,10 @@ pub(crate) fn hint_for_owner(hint: &BlockedHint, by: &str, moment: Moment) -> St
 
 fn hint_for_owner_at(hint: &BlockedHint, by: &str, moment: Moment) -> String {
     let mut hint = hint.clone();
+    // Without a proven project the command could open the server in another one.
+    if crate::printed::withheld().is_some() {
+        hint.allow_command.clear();
+    }
     if !hint.allow_command.is_empty() {
         hint.allow_command = here(&hint.allow_command);
     }

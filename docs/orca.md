@@ -53,7 +53,7 @@ sandyard diff --json
 Three important notes when driving `sandyard diff --json` from a program:
 
 - **Exit code 0 is required.** `reviewed: true` is written in the JSON line before the review record is persisted to disk. If writing to stdout breaks, if stdout leads to `/dev/null`, or if saving the review record fails, the command exits non-zero and nothing counts as reviewed. Callers must treat a JSON line as a recorded review only when `sandyard diff --json` exits with status `0`.
-- **A refusal before the report.** When `sandyard diff --json` refuses before it writes the JSON line, the refusal goes to standard error and standard output has no JSON object. That includes a failure to find the folders of Sandyard.
+- **A refusal before the report.** [Scripts](scripts.md) says what `diff --json` writes then.
 - **Summary caps and file contents.** `sandyard diff --json` counts as the review for `sandyard land`, even though it omits file contents and full file lists, names at most the newest 100 commits (`commits_more` counts hidden older commits), and caps risk items per category (`more_runs_itself` and `more_other`). `sandyard land` still lands all commits up to `head_commit`. Run plain `sandyard diff` without `--json` whenever `commits_more`, `admitted_more`, `taken_back.commits_more`, `taken_back.files_more`, `more_runs_itself`, or `more_other` is above `0`, or whenever you want to read the line-by-line file contents before landing.
 
 After reviewing, land those exact commits onto the worktree's branch:
@@ -63,6 +63,8 @@ sandyard land
 ```
 
 Your worktree remains unchanged until `sandyard land` runs, and `sandyard land` refuses if the worktree moved or if commits have not been reviewed yet. See [When Sandyard refuses](refusals.md) for refusal codes and recovery steps.
+
+Two Orca worktrees cannot be compared with each other yet. To let two agents try the same task and see their work side by side, start both yards [from one worktree](guide.md#give-two-agents-the-same-task).
 
 ## Give a yard a task from Orca
 
@@ -166,7 +168,7 @@ If `sandyard task` itself is killed, the yard goes on to its time limit. The rep
 
 ## Versioned JSON contract
 
-All three JSON commands (`ls --json`, `log --follow --json`, and `diff --json`) share one writer and emit `schema_version` as their first field. `schema_version` increases whenever a field is removed, renamed, or changes type; adding a new field keeps the same version. So does a new value of `state` in `ls --json`, such as `starting` or `interrupted`: treat a state that you do not know as `unknown`. The schema files allow no field that they do not name, so check an output with the schema files of the version that wrote it. Untrusted text from inside a yard is always serialized inside string values with control and invisible characters escaped, and never becomes a JSON key.
+Every JSON command shares one writer and emits `schema_version` as its first field. [Scripts](scripts.md) lists each command, its exit codes, and what goes to standard error. `schema_version` increases whenever a field is removed, renamed, or changes type; adding a new field keeps the same version. So does a new value of `state` in `ls --json`, such as `starting` or `interrupted`: treat a state that you do not know as `unknown`. The schema files allow no field that they do not name, so check an output with the schema files of the version that wrote it. Untrusted text from inside a yard is always serialized inside string values with control and invisible characters escaped, and never becomes a JSON key.
 
 In `sandyard diff --json`, the top-level `project` and `worktree` are raw host paths when they are valid UTF-8, as in `sandyard ls --json`. The file names in `other_yards` and the paths in `other_yards.others[].worktree` are escaped for display, even after JSON decoding. Strings that originate from inside a yard's commits (`branch`, `commits[].subject`, `risks[].items[].path`, `risks[].items[].details`, `admitted[].path`, `admitted[].same_as`, `taken_back.files[].path`, `left_behind[].name`, `left_behind_worktrees`, `ignored_folders[].name`, and `left_unknown`) are escaped text rather than raw filesystem paths: control characters, invisible characters, invalid UTF-8 bytes, quotes, and backslashes appear as visible escape sequences, while consecutive spaces are preserved so distinct paths such as `x  y.sh` and `x y.sh` never collapse into the same JSON value. A backslash in a name is therefore still two after the JSON is decoded: `a\b` arrives as `a\\b`, and in the JSON line itself it is written with four. Read `\\` as one `\`. The JSON has no patch, so this is only about names and subjects.
 

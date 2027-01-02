@@ -109,8 +109,8 @@ pub(crate) struct Held {
     pub(crate) gone: Vec<Claim>,
     /// Whether a delivery that has gone keeps the yard, as for `prune` and `run --rm`.
     pub(crate) keeps_deliveries: bool,
-    /// After a refusal of [`Self::find`]: the claim that made it, by its place in `claims`.
-    pub(crate) blocked: Option<usize>,
+    /// After a refusal of [`Self::find`]: the claims that made it, by their place in `claims`.
+    pub(crate) blocked: Vec<usize>,
 }
 
 impl Held {
@@ -120,21 +120,47 @@ impl Held {
             until,
             gone: vec![],
             keeps_deliveries,
-            blocked: None,
+            blocked: vec![],
         }
     }
 
     /// The search outside the lock of all yards. Refuses when a landing has gone, a delivery that
     /// keeps the yard, or the last copy of a delivery, and when the search took too long.
     pub(crate) fn find(&mut self) -> SandyardResult<Found> {
-        self.blocked = None;
-        let found = find(&self.claims, self.until)?;
+        self.blocked.clear();
+        let found = match find_indexed(&self.claims, self.until) {
+            Ok(found) => found,
+            Err((blocked, e)) => {
+                self.blocked = blocked;
+                return Err(e);
+            }
+        };
         #[cfg(test)]
         AFTER_FINDING.with_borrow_mut(|work| work.iter_mut().for_each(|work| work()));
         let landed: Vec<_> = found.gone.iter().filter(|(c, _)| c.landed).collect();
-        let at = |claim: &Claim| self.claims.iter().position(|c| c == claim);
-        if let Some((first, _)) = landed.first() {
-            self.blocked = at(first);
+        let mut mark = |claim: &Claim| {
+            for (i, c) in self.claims.iter().enumerate() {
+                if c == claim && !self.blocked.contains(&i) {
+                    self.blocked.push(i);
+                }
+            }
+        };
+        for (claim, _) in &landed {
+            mark(claim);
+        }
+        let mut first_last_copy = None;
+        for (claim, there) in &found.gone {
+            if let Err(e) = last_copy(claim, there) {
+                mark(claim);
+                first_last_copy = first_last_copy.or(Some(e));
+            }
+        }
+        if self.keeps_deliveries {
+            for (claim, _) in &found.gone {
+                mark(claim);
+            }
+        }
+        if !landed.is_empty() {
             let commits = short(landed.iter().map(|(c, _)| c));
             return Err(Refusal::new(
                 RefusalKind::UnlandedCommits,
@@ -144,11 +170,10 @@ impl Held {
                 ),
             ));
         }
-        for (claim, there) in &found.gone {
-            last_copy(claim, there).inspect_err(|_| self.blocked = at(claim))?;
+        if let Some(e) = first_last_copy {
+            return Err(e);
         }
-        if let (true, Some((first, _))) = (self.keeps_deliveries, found.gone.first()) {
-            self.blocked = at(first);
+        if self.keeps_deliveries && !found.gone.is_empty() {
             let commits = short(found.gone.iter().map(|(c, _)| c));
             return Err(Refusal::new(
                 RefusalKind::UnlandedCommits,
@@ -306,32 +331,54 @@ fn has(git: SafeGit, commit: &str) -> SandyardResult<Result<bool, Refusal>> {
 }
 
 /// Step one: one witness for each commit, outside the lock of all yards.
+#[cfg(test)]
 pub(crate) fn find(claims: &[Claim], until: Instant) -> SandyardResult<Found> {
+    find_indexed(claims, until).map_err(|(_, e)| e)
+}
+
+fn find_indexed(claims: &[Claim], until: Instant) -> Result<Found, (Vec<usize>, Refusal)> {
     #[cfg(test)]
     SEARCHES.set(SEARCHES.get() + 1);
     let check = in_time(until);
     let mut found = Found::default();
     let mut gone = vec![];
-    for claim in claims {
+    let mut failed_idxs = vec![];
+    let mut first_err = None;
+    for (idx, claim) in claims.iter().enumerate() {
         let own = OsString::from(format!("refs/heads/{}", claim.branch)).into_vec();
         let ask = || git(&claim.place, until, &check);
-        let mine = refs(
+        let mine = match refs(
             ask(),
             &[OsStr::from_bytes(&own)],
             Some(&claim.commit),
             false,
-        )
-        .map_err(failed(claim))?;
+        ) {
+            Ok(mine) => mine,
+            Err(e) if is_late(&e) => return Err((vec![idx], failed(claim)(e))),
+            Err(e) => {
+                failed_idxs.push(idx);
+                first_err = first_err.or(Some(failed(claim)(e)));
+                continue;
+            }
+        };
         let witness = match mine.and_then(|mut all| all.remove_entry(&own)) {
             Some(witness) => Some(witness),
             None => {
                 let others = [OsStr::new("refs/heads"), OsStr::new("refs/tags")];
-                let any = refs(ask(), &others, Some(&claim.commit), true).map_err(failed(claim))?;
+                let any = match refs(ask(), &others, Some(&claim.commit), true) {
+                    Ok(any) => any,
+                    Err(e) if is_late(&e) => return Err((vec![idx], failed(claim)(e))),
+                    Err(e) => {
+                        failed_idxs.push(idx);
+                        first_err = first_err.or(Some(failed(claim)(e)));
+                        continue;
+                    }
+                };
                 any.and_then(|all| all.into_iter().next())
             }
         };
         let Some((name, points)) = witness else {
-            gone.push(claim);
+            gone.push((idx, claim));
             continue;
         };
         let common = claim.place.common_dir.clone();
@@ -339,6 +386,10 @@ pub(crate) fn find(claims: &[Claim], until: Instant) -> SandyardResult<Found> {
             (found.witnesses.entry(common)).or_insert_with(|| (claim.place.clone(), Refs::new()));
         match all.get(&name) {
             Some(was) if *was != points => {
+                // A move only asks for another search. It hides no claim that has failed already.
+                if let Some(err) = first_err {
+                    return Err((failed_idxs, err));
+                }
                 found.moved = true;
                 return Ok(found);
             }
@@ -347,9 +398,16 @@ pub(crate) fn find(claims: &[Claim], until: Instant) -> SandyardResult<Found> {
         #[cfg(test)]
         AFTER_CLAIM.with_borrow_mut(|work| work.iter_mut().for_each(|work| work()));
     }
-    for claim in gone {
-        let there = has(git(&claim.place, until, &check), &claim.commit).map_err(failed(claim))?;
+    for (idx, claim) in gone {
+        let there = has(git(&claim.place, until, &check), &claim.commit)
+            .map_err(|e| (vec![idx], failed(claim)(e)))?;
+        if first_err.is_some() && (claim.landed || last_copy(claim, &there).is_err()) {
+            failed_idxs.push(idx);
+        }
         found.gone.push((claim.clone(), there));
+    }
+    if let Some(err) = first_err {
+        return Err((failed_idxs, err));
     }
     Ok(found)
 }

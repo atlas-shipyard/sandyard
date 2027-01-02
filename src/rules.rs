@@ -129,7 +129,8 @@ pub fn excluded_notice_line(excluded: &[ExcludedServer]) -> Option<String> {
 }
 
 /// The line of a start about the servers that the owner's exclusions took off its list. A key
-/// route does not end with an exclusion, so the line also names each key that still reaches one.
+/// route does not end with an exclusion, so the line also names each key that still reaches one,
+/// and how to end its grant for this project: `key rm` would take it from every project.
 pub(crate) fn start_notice(
     excluded: &[ExcludedServer],
     key_routes: &[(String, AllowedServer)],
@@ -139,8 +140,8 @@ pub(crate) fn start_notice(
         if excluded.iter().any(|entry| entry.server == *server) {
             line.push_str(&format!(
                 " This yard still reaches {server} through the key route of key {key}, until you \
-                 run `{}`.",
-                printed::key_rm(key)
+                 run `{} -- {key}`.",
+                printed::in_project("sandyard key revoke")
             ));
         }
     }
@@ -395,6 +396,16 @@ fn read_effective_rules(
     let excluded = resolved.excluded;
     rules.allowed_servers = resolved.allowed_servers;
     override_limits(&mut rules.limits, overrides);
+    if overrides
+        .memory_bytes
+        .is_some_and(|bytes| bytes < MIN_MEMORY_BYTES)
+        || settings
+            .limits
+            .memory_bytes
+            .is_some_and(|bytes| bytes < MIN_MEMORY_BYTES)
+    {
+        bad!("Memory limits must be at least 256 MiB.");
+    }
     canonicalize(&mut rules);
     check_limits(&rules)?;
     let effective = EffectiveRules {
@@ -1170,6 +1181,9 @@ fn apply_toml(rules: &mut Rules, text: &str, is_yard: bool) -> SandyardResult<Op
             rules.shared_memory_limit_bytes,
         );
     }
+    if has_yard_memory && rules.limits.memory_bytes < MIN_MEMORY_BYTES {
+        bad!("Memory limits must be at least 256 MiB.");
+    }
     canonicalize(rules);
     check_limits(rules)?;
     Ok(place)
@@ -1182,6 +1196,16 @@ pub fn set_limit(rules: &mut Rules, key: &str, value: &Value) -> SandyardResult<
         .as_str()
         .map_or_else(|| value.to_string(), str::to_owned);
     let number = value.as_float().or(value.as_integer().map(|n| n as f64));
+    // A number of processors has no unit, and other limits have quotes.
+    let processors = || -> SandyardResult<f64> {
+        match number {
+            Some(n) => Ok(n),
+            None => Err(Refusal::new(
+                RefusalKind::InvalidRules,
+                format!("This must be a number without quotes, such as 1.5: {value}"),
+            )),
+        }
+    };
     match key {
         "limits.memory" => l.memory_bytes = parse_byte_size(&text)?,
         "limits.max_processes" => {
@@ -1190,13 +1214,13 @@ pub fn set_limit(rules: &mut Rules, key: &str, value: &Value) -> SandyardResult<
             };
             l.max_processes = n;
         }
-        "limits.cpus" => l.cpu_quota_percent = parse_cpus(number.unwrap_or(f64::NAN))?,
+        "limits.cpus" => l.cpu_quota_percent = parse_cpus(processors()?)?,
         "limits.time_limit" => l.runtime_limit_secs = parse_duration_secs(&text)?,
         "limits.tmp_size" => l.tmpfs_size_bytes = parse_byte_size(&text)?,
         "limits.disk_reserve" => rules.disk_reserve_bytes = parse_byte_size(&text)?,
         "shared.memory" => rules.shared_memory_limit_bytes = Some(parse_byte_size(&text)?),
         "shared.cpus" => {
-            rules.shared_cpu_quota_percent = Some(parse_cpus(number.unwrap_or(f64::NAN))?);
+            rules.shared_cpu_quota_percent = Some(parse_cpus(processors()?)?);
         }
         _ => {
             let err = Refusal::new(RefusalKind::InvalidRules, "Unknown key.");
@@ -1239,10 +1263,41 @@ pub(crate) fn largest_limits() -> String {
     )
 }
 
+pub(crate) fn too_little_host_memory(host_bytes: u64) -> Refusal {
+    const MIB: u64 = 1024 * 1024;
+    Refusal::new(
+        RefusalKind::SharedLimitExceeded,
+        format!(
+            "This computer has only {} MiB of memory, so by default all yards together could use \
+             at most {} MiB, and a yard needs at least {} MiB.",
+            host_bytes / MIB,
+            crate::types::shared_memory(host_bytes) / MIB,
+            MIN_MEMORY_BYTES / MIB
+        ),
+    )
+    .with_hint("Use a computer with more memory.")
+}
+
 pub fn check_limits(rules: &Rules) -> SandyardResult<()> {
+    check_limits_for_host(rules, crate::budget::host_memory().ok())
+}
+
+fn check_limits_for_host(rules: &Rules, host: Option<u64>) -> SandyardResult<()> {
     let l = &rules.limits;
-    let shared_memory = rules.shared_memory_limit_bytes.unwrap_or(MIN_MEMORY_BYTES);
-    if l.memory_bytes.min(shared_memory) < MIN_MEMORY_BYTES {
+    if rules
+        .shared_memory_limit_bytes
+        .is_some_and(|shared| shared < MIN_MEMORY_BYTES)
+    {
+        bad!("Memory limits must be at least 256 MiB.");
+    }
+    if l.memory_bytes < MIN_MEMORY_BYTES {
+        if rules.shared_memory_limit_bytes.is_none()
+            && let Some(host) = host
+            && crate::types::shared_memory(host) < MIN_MEMORY_BYTES
+            && l.memory_bytes == crate::types::usual_memory_bytes(host, None)
+        {
+            return Err(too_little_host_memory(host));
+        }
         bad!("Memory limits must be at least 256 MiB.");
     }
     if l.max_processes > MAX_PROCESSES || l.runtime_limit_secs > MAX_SECONDS {
@@ -1263,6 +1318,20 @@ pub fn check_limits(rules: &Rules) -> SandyardResult<()> {
 pub(crate) const GLOBAL_CPU_MINIMUM: &str = "Set cpus to at least 0.1 in config.toml.";
 pub(crate) const YARD_CPU_MINIMUM: &str = "Set cpus to at least 0.1 in the yard's rules.toml.";
 
+fn annotate_file_error(e: Refusal, file: &Path, is_yard: bool) -> Refusal {
+    if e.kind == RefusalKind::SharedLimitExceeded {
+        return e;
+    }
+    let fix = format!("Correct {}, then run the command again.", shown_path(file));
+    let hint = match e.hint.as_deref() {
+        Some(crate::cli::CPU_MINIMUM) if is_yard => format!("{YARD_CPU_MINIMUM} {fix}"),
+        Some(crate::cli::CPU_MINIMUM) => format!("{GLOBAL_CPU_MINIMUM} {fix}"),
+        Some(existing) => format!("{existing} {fix}"),
+        None => fix,
+    };
+    e.with_hint(hint)
+}
+
 /// Puts the settings of `file` over `rules`. A file that does not exist changes nothing.
 fn load_file(rules: &mut Rules, file: &Path, is_yard: bool) -> SandyardResult<()> {
     let read = || match open_dir(file, is_yard, false)? {
@@ -1270,16 +1339,7 @@ fn load_file(rules: &mut Rules, file: &Path, is_yard: bool) -> SandyardResult<()
         None => Ok(None),
     };
     if let Some(text) = read().map_err(at(file))? {
-        apply_toml(rules, &text, is_yard).map_err(|e| {
-            let fix = format!("Correct {}, then run the command again.", shown_path(file));
-            let hint = match e.hint.as_deref() {
-                Some(crate::cli::CPU_MINIMUM) if is_yard => format!("{YARD_CPU_MINIMUM} {fix}"),
-                Some(crate::cli::CPU_MINIMUM) => format!("{GLOBAL_CPU_MINIMUM} {fix}"),
-                Some(existing) => format!("{existing} {fix}"),
-                None => fix,
-            };
-            e.with_hint(hint)
-        })?;
+        apply_toml(rules, &text, is_yard).map_err(|e| annotate_file_error(e, file, is_yard))?;
     }
     Ok(())
 }
@@ -4881,6 +4941,97 @@ memory = \"3GB\"
         assert!(
             hint.contains(GUARANTEE_OPTION_HINT) && hint.contains("Correct "),
             "{hint}"
+        );
+    }
+
+    /// A number of processors in quotes is refused with what was written, never `NaN`. A size or a
+    /// time with a space before its unit, as Sandyard itself shows them, is read. The controls: the
+    /// usual forms still work, and a broken unit or a negative number is still refused.
+    #[test]
+    fn a_quoted_number_of_processors_and_a_unit_after_a_space_are_read_rightly() {
+        for text in ["cpus = \"2\"", "cpus = true", "cpus = \"1.5\""] {
+            let refused = parse_rules_toml(&format!("[limits]\n{text}\n")).unwrap_err();
+            assert!(
+                !refused.message.contains("NaN"),
+                "{text}: {}",
+                refused.message
+            );
+            assert!(
+                refused
+                    .message
+                    .contains("This must be a number without quotes, such as 1.5"),
+                "{text}: {}",
+                refused.message
+            );
+            assert!(
+                refused.message.contains(text.split("= ").nth(1).unwrap()),
+                "{}",
+                refused.message
+            );
+        }
+        let read =
+            parse_rules_toml("[limits]\nmemory = \"6 GiB\"\ntime_limit = \"30 min\"\n").unwrap();
+        assert_eq!(read.limits.memory_bytes, 6 << 30);
+        assert_eq!(read.limits.runtime_limit_secs, 30 * 60);
+        let usual =
+            parse_rules_toml("[limits]\ncpus = 2\nmemory = \"6GiB\"\ntime_limit = \"30m\"\n")
+                .unwrap();
+        assert_eq!(usual.limits.memory_bytes, 6 << 30);
+        assert_eq!(usual.limits.cpu_quota_percent, 200);
+        for text in [
+            "memory = \"6 G iB\"",
+            "memory = \"-6 GiB\"",
+            "memory = \" GiB\"",
+            "memory = \"6\"",
+        ] {
+            assert!(
+                parse_rules_toml(&format!("[limits]\n{text}\n")).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_memory_host_refuses_plainly_without_raising_limits_or_blaming_config() {
+        // Positive control: a 1 GiB host produces a valid default limit >= 256 MiB.
+        let one_gib = 1024 << 20;
+        let mut ok_rules = Rules::default();
+        ok_rules.limits.memory_bytes = crate::types::usual_memory_bytes(one_gib, None);
+        assert!(ok_rules.limits.memory_bytes >= MIN_MEMORY_BYTES);
+        check_limits_for_host(&ok_rules, Some(one_gib)).unwrap();
+
+        // A 512 MB Linux VM (~480 MiB MemTotal) must not raise its default limit above what the
+        // computer can give (240 MiB), and must refuse plainly as SharedLimitExceeded rather than
+        // InvalidRules blaming config.toml.
+        let small_host = 480 << 20;
+        let default_mem = crate::types::usual_memory_bytes(small_host, None);
+        assert_eq!(default_mem, 240 << 20);
+        let mut small_rules = Rules::default();
+        small_rules.limits.memory_bytes = default_mem;
+        let err = check_limits_for_host(&small_rules, Some(small_host)).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::SharedLimitExceeded, "{err:?}");
+        assert!(
+            err.message.contains("480 MiB")
+                && err.message.contains("240 MiB")
+                && err.message.contains("256 MiB"),
+            "{err}"
+        );
+        // `load_file` must not tell the owner to "Correct config.toml" for a host memory refusal.
+        let annotated = annotate_file_error(err, Path::new("/etc/config.toml"), false);
+        assert!(
+            !annotated.hint.as_deref().unwrap_or("").contains("Correct "),
+            "{annotated:?}"
+        );
+
+        // An explicit too-small limit in rules is still InvalidRules and blames the file.
+        let mut explicit_small = Rules::default();
+        explicit_small.limits.memory_bytes = 128 << 20;
+        let err = check_limits_for_host(&explicit_small, Some(small_host)).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::InvalidRules, "{err:?}");
+        let annotated = annotate_file_error(err, Path::new("/etc/config.toml"), false);
+        assert!(
+            annotated.hint.as_deref().unwrap_or("").contains("Correct "),
+            "{annotated:?}"
         );
     }
 }

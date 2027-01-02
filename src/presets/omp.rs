@@ -297,6 +297,22 @@ pub(crate) fn select_model(command: &mut Vec<String>, args: &[String]) {
 
 /// The wall already checked the link count and opened the file. Use the same inode
 /// that it will mount read-only. The next start restores the empty provider map.
+/// OMP sends its key for the OpenAI API only in `Authorization`, see [`route`]. A start with a key
+/// in another header is refused while its routes are planned, as for the other presets.
+pub(crate) fn key_route_env(header: &str) -> SandyardResult<()> {
+    if header.eq_ignore_ascii_case("authorization") {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        RefusalKind::InvalidRules,
+        format!(
+            "OMP cannot use a key for api.openai.com bound to header `{}`. Bind the key to \
+             `Authorization`.",
+            crate::types::escape_control_chars(header, false)
+        ),
+    ))
+}
+
 pub(crate) fn route(
     mounts: &[VerifiedMount],
     key: &PresetKeyRoute,

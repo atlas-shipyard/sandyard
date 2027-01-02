@@ -424,6 +424,20 @@ struct PendingPort {
     deadline: Instant,
 }
 
+impl PendingPort {
+    /// The connection did not open in the yard. Its hook says so in its own way. Without one, as for
+    /// a published port, the caller gets a reset, as from a port on which nobody listens, and no
+    /// clean end that looks like an empty answer.
+    fn never_opened(self, errno: i32) {
+        match self.hook {
+            Some(hook) => {
+                let _ = hook(&self.stream, Err(errno));
+            }
+            None => crate::frames::reset_socket(&self.stream),
+        }
+    }
+}
+
 /// The supervisor's persistent framed link to the starter after the initial handshake.
 pub struct StarterLink {
     link: FrameLink,
@@ -840,7 +854,10 @@ impl StarterLink {
 
     /// Closes an active or pending channel at once without losing track of frames still in flight.
     pub fn close_channel(&mut self, channel: u32) {
-        if self.pending_ports.remove(&channel).is_some() {
+        if let Some(pending) = self.pending_ports.remove(&channel) {
+            if pending.hook.is_none() {
+                crate::frames::reset_socket(&pending.stream);
+            }
             let _ = self.ports.close_aborted_open(channel, &mut self.link);
         } else if let Some(state) = self.pending_execs.get_mut(&channel) {
             if *state != ExecTrack::Abandoned {
@@ -1066,9 +1083,7 @@ impl StarterLink {
                     }
                     Frame::OpenFailed { channel, errno } => {
                         if let Some(pending) = self.pending_ports.remove(&channel) {
-                            if let Some(hook) = pending.hook {
-                                let _ = hook(&pending.stream, Err(errno));
-                            }
+                            pending.never_opened(errno);
                             events.push(StarterEvent::OpenFailed { channel, errno });
                         } else if self.ports.retire_open_failed(channel) {
                             // Cancelled or timed-out pending port retired by starter's `OpenFailed`.
@@ -1130,9 +1145,7 @@ impl StarterLink {
             .collect();
         for channel in expired_ports {
             if let Some(pending) = self.pending_ports.remove(&channel) {
-                if let Some(hook) = pending.hook {
-                    let _ = hook(&pending.stream, Err(libc::ETIMEDOUT));
-                }
+                pending.never_opened(libc::ETIMEDOUT);
                 self.ports.close_aborted_open(channel, &mut self.link)?;
                 events.push(StarterEvent::OpenFailed {
                     channel,
@@ -4370,5 +4383,106 @@ mod tests {
              {whole} seconds after its command"
         );
         assert!(include_str!("../docs/limits.md").contains(&page), "{page}");
+    }
+
+    /// A connection to a published port whose server in the yard does not take it never opened. Its
+    /// caller gets a reset, as from a port on which nobody listens, and no clean end that looks like
+    /// an empty answer: when the yard refuses it, when it takes too long, and when the port is closed
+    /// meanwhile. The control: a connection that the yard opened and that carried data ends cleanly.
+    #[test]
+    fn a_published_connection_that_never_opened_is_reset() {
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let connect = || {
+            let client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            (client, OwnedFd::from(accepted))
+        };
+        let (sup_sock, starter_sock) = UnixStream::pair().unwrap();
+        let mut starter = StarterLink::new(sup_sock).unwrap();
+        let mut peer = FrameLink::new(starter_sock).unwrap();
+        // The `Close` of a connection before it can come first.
+        let asked = |peer: &mut FrameLink| loop {
+            peer.read_available().unwrap();
+            match peer.next_frame().unwrap() {
+                Some(Frame::OpenPort {
+                    channel,
+                    port: 3000,
+                }) => break channel,
+                Some(Frame::Close { .. }) => (),
+                other => panic!("{other:?}"),
+            }
+        };
+        let reset = |mut client: TcpStream, how: &str| {
+            let read = client.read(&mut [0; 16]);
+            assert!(
+                matches!(&read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
+                "{how}: {read:?}"
+            );
+        };
+
+        let (client, stream) = connect();
+        let channel = starter.open_port(3000, stream).unwrap();
+        let channel = {
+            assert_eq!(asked(&mut peer), channel);
+            channel
+        };
+        let errno = libc::ECONNREFUSED;
+        peer.enqueue(Frame::OpenFailed { channel, errno }).unwrap();
+        peer.flush_blocking(Duration::from_secs(1)).unwrap();
+        let events = starter.poll_incoming().unwrap();
+        assert!(events.contains(&StarterEvent::OpenFailed { channel, errno }));
+        reset(client, "refused");
+
+        let (client, stream) = connect();
+        let channel = starter.open_port(3000, stream).unwrap();
+        assert_eq!(asked(&mut peer), channel);
+        starter.close_channel(channel);
+        reset(client, "closed meanwhile");
+
+        starter.set_open_timeout(Duration::from_millis(20));
+        let (client, stream) = connect();
+        let channel = starter.open_port(3000, stream).unwrap();
+        assert_eq!(asked(&mut peer), channel);
+        std::thread::sleep(Duration::from_millis(40));
+        let events = starter.poll_incoming().unwrap();
+        let errno = libc::ETIMEDOUT;
+        assert!(events.contains(&StarterEvent::OpenFailed { channel, errno }));
+        reset(client, "too late");
+
+        // The control.
+        starter.set_open_timeout(Duration::from_secs(10));
+        let (mut client, stream) = connect();
+        let channel = starter.open_port(3000, stream).unwrap();
+        assert_eq!(asked(&mut peer), channel);
+        peer.enqueue(Frame::Opened { channel }).unwrap();
+        peer.enqueue(Frame::Data {
+            channel,
+            data: b"answer".to_vec(),
+        })
+        .unwrap();
+        peer.enqueue(Frame::HalfClose { channel }).unwrap();
+        peer.flush_blocking(Duration::from_secs(1)).unwrap();
+        let mut got: Vec<u8> = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        client.set_nonblocking(true).unwrap();
+        loop {
+            let _ = starter.poll_incoming().unwrap();
+            let _ = starter.drive(&[channel], &[]);
+            let mut buffer = [0; 64];
+            match client.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => got.extend(&buffer[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) => panic!("{e}"),
+            }
+            assert!(Instant::now() < end, "{got:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, b"answer");
     }
 }

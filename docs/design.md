@@ -1,6 +1,6 @@
 # Sandyard design
 
-Status: version 0.9.0, Linux only (Arch, Omarchy, Debian 13 desktop and server, Ubuntu 24.04, and Ubuntu 26.04 on 64-bit PCs). Unattended use is still being tested.
+Status: version 0.10.0, Linux only (Arch, Omarchy, Debian 13 desktop and server, Ubuntu 24.04, and Ubuntu 26.04 on 64-bit PCs). Unattended use is still being tested.
 
 ## 1. Overview
 
@@ -33,7 +33,7 @@ The sockets of your computer stay out because the mounts of a yard hold none of 
 
 On Arch `x86_64` with a standard kernel that was tried (7.1, 7.2 and 7.3) — and on an Omarchy whose `/etc/os-release` says `ID=arch` on one of those kernels (Omarchy itself was not tried) — a Landlock layer of the starter stands there in place of both. It refuses every socket that was not made inside this run of the yard, so the programs of the yard can use their own. The supervisor decides once before each start, by the agent, the system, the kernel, the version of Landlock and a short trial, and gives that single decision to the `nono` profile, the starter, the start message, and the yard guide (`yard.txt` and `yard.json`). `sandyard check` and `sandyard run --dry-run` read the same decision rule. The starter puts the layer in place, tries it, and refuses the start when it does not hold. No setting changes the decision, offline yards keep the two filters everywhere, and every doubt keeps the two filters. A yard with OMP keeps them everywhere: with sockets, OMP would start a background process that reads files of earlier runs.
 
-| Layer | Version 0.9 on Linux |
+| Layer | Version 0.10 on Linux |
 | --- | --- |
 | Identity | Your own user account, rootless. Your account sits inside the trust boundary; separate OS users for servers are planned later. |
 | Files | Bubblewrap starts from Sandyard's own read-only root folder, which holds only empty places and the links `bin`, `lib`, `lib64` and `sbin` into `/usr`. On it Sandyard mounts a private `/proc` (with `/proc/keys` and `/proc/key-users` covered), a new read-only `/dev` with a size-limited `/dev/shm`, the computer's `/usr` (read-only), and empty size-limited folders for `/etc`, `/home`, `/root`, `/run`, `/tmp`, `/var` and `/work`. `/etc` gets `passwd`, `group`, `nsswitch.conf`, `protocols`, `services`, `ld.so.cache` and `alternatives` from the computer, a `hosts` file that names only `localhost`, and the CA certificates, and is then closed for writing. `/run` gets Sandyard's own files, all read-only: `/run/sandyard` with the starter, the guide for the agent (`yard.txt` and `yard.json`) and the file that tells the agent which servers were blocked, the `nono` profile, `nono` itself where it is not installed in `/usr/lib/sandyard`, and `pixi` at `/run/pixi/pixi`. `/run` also gets two folders in memory that `nono` writes, its home and its record (`/run/nono-home` and `/run/nono-state`); the `nono` profile closes their content to the command. `/run` itself is closed for writing, by the mount and by the `nono` profile. Then come your tool folders (`tool_dirs`, read-only, each under its own path), optional `--read-only` folders at `/var/ro/NAME`, and, both writable, the yard home (`/home/yard`) and one Git copy (`/work/shop`); `/work` itself is closed for writing. Host `$HOME`, `/run`, and `/sys` are hidden. Protected Git, shell, and agent settings are mounted read-only last, with placeholders for missing files. `nono` enforces Landlock on top. |
@@ -61,10 +61,13 @@ Commits return through an offline yard:
 
 ## 4. Folders and rules
 
+[Paths that Sandyard creates](install.md#paths-that-sandyard-creates) lists every path and how to get rid of it.
+
 - Global rules: `~/.config/sandyard/config.toml` (`allowed_servers`, `own_addresses`, `tool_dirs`, `[limits]`, `[shared]`).
 - Yards (per-yard rules, home, copies, `checkpoints/`): `~/.local/share/sandyard/yards/NAME/`.
 - Receiving repositories: `~/.local/share/sandyard/reviews/NAME/`.
 - Secrets, key bindings, model server records, and push settings (outside every yard): `~/.local/share/sandyard/secrets/`, `~/.local/share/sandyard/keys/`, `~/.local/share/sandyard/models/`, and `~/.local/share/sandyard/push/`.
+- Approvals, server denials, test folders, store-upgrade state, and the shared checkpoint counter: `~/.local/share/sandyard/approvals/`, `denials/`, `tests/`, `upgrade/`, and `.checkpoint-number`.
 - Audit logs (JSONL, one file per run, 16 MiB cap): `~/.local/state/sandyard/logs/`.
 - Runtime sockets (`RUN.ctl`, `RUN.sock`): `$XDG_RUNTIME_DIR/sandyard/`.
 - Which yard to end first when memory runs short (one file of 8 KiB for all yards of a user): `/run/user/UID/sandyard-orders`.
@@ -88,7 +91,7 @@ Measured on our computers on 18 December 2026 with a release build. Results on o
 - **Start:** On a desktop computer with Arch, Sandyard adds about 0.25 s to a typical start, and at most 0.27 s in 95 of 100 starts. In a virtual machine with Ubuntu 24.04 the numbers are 0.19 s and 0.20 s (100 starts each, without the first copy of a project).
 - **Memory:** in these measurements an idle yard used about 42 MiB on both (the Arch desktop and the Ubuntu 24.04 virtual machine), measured as the memory of the yard's control group, of which about 34 MiB was `nono`'s own copy in the yard's `/tmp` (20 runs each, after 30 seconds). Since 0.8, Sandyard deletes that copy before the command starts. On 31 December 2026 we measured again in the same way with a release build, in virtual machines: the median of 20 idle yards was 8.8 MiB on Ubuntu 24.04 and 10.1 MiB on Ubuntu 26.04. We have not measured it on Arch since.
 
-## 6. Planned after version 0.9
+## 6. Planned after version 0.10
 
 - Separate per-yard OS users on Linux servers.
 - Optional VM backend for stronger kernel isolation, local sockets on systems without Landlock socket scoping, and Docker, if needed.

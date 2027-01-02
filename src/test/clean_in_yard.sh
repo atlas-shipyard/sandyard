@@ -113,34 +113,43 @@ fill_index() {
 different() {
     "${git[@]}" "--attr-source=$1" diff-files --name-only -z --no-renames --ignore-submodules=all
 }
-# Names each file that does not have the bytes or mode of the commit. Where an attribute changes the bytes,
-# the bytes in the commit have that number, and Git makes this file of them.
-wrong_files() {
-    local path number entry mode perm
-    declare -A again=() modes=()
+# Whether this file has the bytes and the mode that Git writes for it from the commit, as the list of files
+# has them. Where an attribute changes the bytes, the bytes in the commit have that number, and Git makes this
+# file of them. Nothing on the way may be a link.
+written() {
+    local path=$1 above=$1 entry mode number perm
+    while [[ $above == */* ]]; do
+        above=${above%/*}
+        [ ! -L "$above" ] || return 1
+    done
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    entry=$("${git[@]}" ls-files -s -z -- ":(literal)$path" | tr -d '\0') || fail
+    mode=${entry%% *} number=${entry#* } number=${number%% *}
+    perm=$(stat -c %a -- "./$path") || fail
+    { [ "$mode" = 100755 ] && (( (8#$perm & 0100) != 0 )); } ||
+        { [ "$mode" = 100644 ] && (( (8#$perm & 0100) == 0 )); } || return 1
+    if [ -z "${again[$path]-}" ]; then
+        [ "$("${git[@]}" hash-object --no-filters -- "./$path")" = "$number" ]
+        return
+    fi
+    [ "$("${git[@]}" cat-file blob "$number" | "${git[@]}" hash-object --no-filters --stdin)" = "$number" ] &&
+        "${git[@]}" "--attr-source=${attributes:-$commit}" cat-file --filters "$commit:$path" | cmp -s - "./$path"
+}
+# The files of the commit that an attribute changes.
+declare -A again=()
+read_converted() {
+    local path
     while IFS= read -r -d '' path; do again[$path]=1; done </tmp/converted
-    while IFS= read -r -d '' entry; do
-        mode=${entry%% *}
-        path=${entry#*$'\t'}
-        [ -z "${again[$path]-}" ] || modes[$path]=$mode
-    done </tmp/tree
+}
+# Names each file that does not have the bytes or mode of the commit.
+wrong_files() {
+    local path
+    read_converted
     different "$empty" >/tmp/different || fail
     cat /tmp/converted >>/tmp/different || fail
     sort -z -u -o /tmp/different /tmp/different || fail
     while IFS= read -r -d '' path; do
-        if [ -n "${again[$path]-}" ] && [ -f "$path" ] && [ ! -L "$path" ]; then
-            mode=${modes[$path]-}
-            perm=$(stat -c %a -- "./$path") || fail
-            if { [ "$mode" = 100755 ] && (( (8#$perm & 0100) != 0 )); } ||
-                { [ "$mode" = 100644 ] && (( (8#$perm & 0100) == 0 )); }; then
-                number=$("${git[@]}" rev-parse -q --verify ":0:$path") || fail
-                if [ "$("${git[@]}" cat-file blob "$number" | "${git[@]}" hash-object --no-filters --stdin)" = "$number" ] &&
-                    "${git[@]}" "--attr-source=${attributes:-$commit}" cat-file --filters "$commit:$path" | cmp -s - "./$path"; then
-                    continue
-                fi
-            fi
-        fi
-        printf 'X%s\0' "$path"
+        [ -n "${again[$path]-}" ] && written "$path" || printf 'X%s\0' "$path"
     done </tmp/different
 }
 # Each record of the input gets this letter.
@@ -201,8 +210,16 @@ clean)
     cp "$own/index" /tmp/index || fail
     GIT_INDEX_FILE=/tmp/index "${git[@]}" "--attr-source=$commit" update-index -q --refresh >/dev/null 2>&1
     [ $? -le 1 ] || fail "Git could not compare the files with the commit."
-    GIT_INDEX_FILE=/tmp/index different "$commit" >/tmp/changed || fail
-    letter D </tmp/changed || fail
+    GIT_INDEX_FILE=/tmp/index "${git[@]}" "--attr-source=$commit" diff-files --name-status -z --no-renames \
+        --ignore-submodules=all >/tmp/changed || fail
+    # Git can read other bytes than those of the commit from a file that has exactly the bytes that it
+    # writes for the commit, such as Windows line ends under a later `.gitattributes`. Nothing of such a
+    # file is left out. Only a change of the bytes or the mode can be such a one; a file that is gone or
+    # has become something else always counts.
+    read_converted
+    while IFS= read -r -d '' state && IFS= read -r -d '' path; do
+        [ "$state" = M ] && written "$path" || printf 'D%s\0' "$path"
+    done </tmp/changed
 
     # A folder of the commit can have lost the right to write.
     "${git[@]}" ls-tree -r -d -z --name-only --full-tree "$commit" >/tmp/folders || fail
@@ -305,7 +322,8 @@ look)
     # First the commit itself, and the folders that it names, from the names and numbers of the files.
     raw=$("${git[@]}" cat-file commit "$commit" | "${git[@]}" hash-object -t commit --stdin) || fail
     fill_index
-    tree=$("${git[@]}" write-tree --missing-ok) || fail
+    # It writes the list again, and without attributes it keeps knowing which files are right.
+    tree=$("${git[@]}" "--attr-source=$empty" write-tree --missing-ok) || fail
     named=$("${git[@]}" cat-file commit "$commit" | sed -n '1s/^tree //p') || fail
     [ "$raw" = "$commit" ] && [ "$tree" = "$named" ] || printf 'X%s\0' "$commit"
     [ "$("${theirs[@]}" rev-parse -q --verify 'HEAD^{commit}')" = "$commit" ] || printf 'XHEAD\0'

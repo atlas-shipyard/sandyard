@@ -353,13 +353,21 @@ impl DetachDetector {
                 out.push(seq[0]);
                 self.matched = 0;
             } else {
-                out.extend_from_slice(&seq[..self.matched]);
-                self.matched = 0;
-                if b == seq[0] {
-                    self.matched = 1;
-                } else {
-                    out.push(b);
+                // What stays held is the longest end of the held keys and this one that still
+                // begins the sequence. Everything before it goes to the program.
+                let held = self.matched;
+                let keep = (1..=held)
+                    .rev()
+                    .find(|&k| seq[held + 1 - k..held] == seq[..k - 1] && seq[k - 1] == b)
+                    .unwrap_or(0);
+                match keep {
+                    0 => {
+                        out.extend_from_slice(&seq[..held]);
+                        out.push(b);
+                    }
+                    _ => out.extend_from_slice(&seq[..held + 1 - keep]),
                 }
+                self.matched = keep;
             }
         }
         (out, false)
@@ -1230,5 +1238,87 @@ mod tests {
         err.extend(err_f.finish());
         assert_eq!(out, "hello \x1b[32mgreen\x1b[0m\nsplit-utf8:❯\n".as_bytes());
         assert_eq!(err, b"warn line\n");
+    }
+
+    /// The detector against a slow one that is plainly right. What is held is always the longest end
+    /// of the keys since the last one sent on that begins the sequence; a key that begins it twice
+    /// in a row sends it once. Every sequence of one to four keys out of two letters, and every input
+    /// of up to six of them, whole and one key at a time: no key is lost or doubled, and the keys
+    /// leave exactly when the sequence is there.
+    #[test]
+    fn the_detector_holds_only_what_can_still_become_the_keys() {
+        fn slow(seq: &[u8], input: &[u8]) -> (Vec<u8>, bool, Vec<u8>, usize) {
+            let (mut out, mut held, mut doubled) = (Vec::new(), Vec::new(), 0);
+            for &b in input {
+                if seq.len() == 1 {
+                    if b == seq[0] {
+                        return (out, true, held, doubled);
+                    }
+                    out.push(b);
+                    continue;
+                }
+                let mut all = held.clone();
+                all.push(b);
+                if all == seq {
+                    return (out, true, Vec::new(), doubled);
+                }
+                if seq.starts_with(&all) {
+                    held = all;
+                } else if held == [seq[0]] && b == seq[0] {
+                    out.push(b);
+                    held.clear();
+                    doubled += 1;
+                } else {
+                    let keep = (0..all.len())
+                        .rev()
+                        .find(|&k| seq.starts_with(&all[all.len() - k..]))
+                        .unwrap();
+                    out.extend(&all[..all.len() - keep]);
+                    held = all[all.len() - keep..].to_vec();
+                }
+            }
+            (out, false, held, doubled)
+        }
+        fn all_of(most: usize) -> Vec<Vec<u8>> {
+            let mut all = vec![vec![]];
+            for len in 1..=most {
+                for n in 0..1u32 << len {
+                    all.push((0..len).map(|i| b"ab"[(n >> i & 1) as usize]).collect());
+                }
+            }
+            all
+        }
+        for seq in all_of(4).into_iter().filter(|seq| !seq.is_empty()) {
+            let names: Vec<String> = seq.iter().map(|b| char::from(*b).to_string()).collect();
+            let keys = DetachKeys::parse(&names.join(",")).unwrap();
+            for input in all_of(6) {
+                let (out, detached, held, doubled) = slow(&seq, &input);
+                let case = format!(
+                    "keys {:?}, typed {:?}",
+                    names,
+                    String::from_utf8_lossy(&input)
+                );
+                let mut whole = DetachDetector::new(keys.clone());
+                assert_eq!(whole.feed(&input), (out.clone(), detached), "{case}");
+                let mut one_by_one = DetachDetector::new(keys.clone());
+                let mut got = Vec::new();
+                let mut left = false;
+                for b in &input {
+                    let (some, gone) = one_by_one.feed(&[*b]);
+                    got.extend(some);
+                    if gone {
+                        left = true;
+                        break;
+                    }
+                }
+                assert_eq!((got, left), (out.clone(), detached), "one by one: {case}");
+                if !detached {
+                    assert_eq!(whole.pending_len(), held.len(), "{case}");
+                    // Every key is sent, held, or the second one of a pair that sends one.
+                    assert_eq!(out.len() + held.len() + doubled, input.len(), "{case}");
+                    assert_eq!([out, held].concat().len(), input.len() - doubled, "{case}");
+                }
+            }
+        }
     }
 }

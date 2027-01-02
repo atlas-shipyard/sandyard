@@ -212,7 +212,8 @@ pub enum Command {
         target: String,
 
         /// For all yards that have no list of their own. A yard gets one with its first
-        /// `sandyard allow NAME`. Not with `--project` or `--yard`.
+        /// `sandyard allow NAME`, and with a `sandyard deny NAME` of its project or of it while
+        /// NAME is on the global list. Not with `--project` or `--yard`.
         #[arg(long, conflicts_with_all = ["project", "yard"])]
         global: bool,
 
@@ -274,6 +275,21 @@ pub enum Command {
 
         #[command(flatten)]
         place: Place,
+    },
+
+    /// Show what two stopped yards of this project have done, side by side. It records no review and lands nothing.
+    Compare {
+        /// The name of the first yard.
+        #[arg(value_name = "YARD", value_parser = yard_name)]
+        first: YardId,
+
+        /// The name of the second yard.
+        #[arg(value_name = "OTHER_YARD", value_parser = yard_name)]
+        second: YardId,
+
+        /// The folder of your project. Without it, the current folder.
+        #[arg(long, value_name = "FOLDER")]
+        project: Option<PathBuf>,
     },
 
     /// Add all commits up to the one reviewed with `sandyard diff` to your branch.
@@ -457,7 +473,7 @@ pub enum Command {
         place: Place,
     },
 
-    /// Ubuntu only: install the small rule and the helper that build the walls. Asks for your password. Refused on WSL 2; `--remove` still works there.
+    /// Ubuntu only: install the small rule and the helper that build the walls. Asks for your password. Refused on WSL 2. `--remove` is let through there, and refuses as well where AppArmor is off, as it usually is on WSL 2.
     Setup {
         /// Take the rule and the helper away again.
         #[arg(long)]
@@ -807,7 +823,7 @@ pub fn parse_and_dispatch() -> i32 {
                     ..
                 }) => {
                     if let Err(e) = crate::prune::request(*dry_run, *yes, force.is_some(), tokens) {
-                        return refuse_prune(e, *json, &mut stderr);
+                        return refuse_prune(e, *json, &mut stdout, &mut stderr);
                     }
                 }
                 Err(e)
@@ -818,7 +834,7 @@ pub fn parse_and_dispatch() -> i32 {
                         ) =>
                 {
                     let args: Vec<_> = std::env::args_os().collect();
-                    return prune_parse_error(e, &args, &mut stderr);
+                    return prune_parse_error(e, &args, &mut stdout, &mut stderr);
                 }
                 _ => {}
             }
@@ -899,7 +915,12 @@ fn prune_json_requested(args: &[OsString]) -> bool {
         })
 }
 
-fn prune_parse_error(err: &clap::Error, args: &[OsString], stderr: &mut impl Write) -> i32 {
+fn prune_parse_error(
+    err: &clap::Error,
+    args: &[OsString],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
     // Clap's conflict usage shows tokens with --dry-run, which is itself invalid.
     let mut flags = args.iter().skip(2).take_while(|arg| *arg != "--");
     if err.kind() == ErrorKind::ArgumentConflict
@@ -907,7 +928,7 @@ fn prune_parse_error(err: &clap::Error, args: &[OsString], stderr: &mut impl Wri
         && flags.any(|arg| arg == "--dry-run")
         && let Err(refusal) = crate::prune::request(true, true, false, &[])
     {
-        return refuse_prune(refusal, prune_json_requested(args), stderr);
+        return refuse_prune(refusal, prune_json_requested(args), stdout, stderr);
     }
     let text = err.to_string();
     let text = text.strip_prefix("error: ").unwrap_or(&text);
@@ -916,16 +937,23 @@ fn prune_parse_error(err: &clap::Error, args: &[OsString], stderr: &mut impl Wri
         "Nothing was looked at or removed. To see the list: `sandyard prune`. To remove \
          the yards that it shows as could go: sandyard prune --yes TOKEN...",
     );
-    refuse_prune(refusal, prune_json_requested(args), stderr)
+    refuse_prune(refusal, prune_json_requested(args), stdout, stderr)
 }
 
 /// A refusal of `sandyard prune` before anything is looked at. It always goes to `stderr`, with
 /// `--json` also as one JSON object to `stdout`, and it ends the command with
 /// [`crate::prune::USAGE_EXIT_CODE`].
-fn refuse_prune(refusal: Refusal, json: bool, stderr: &mut impl Write) -> i32 {
-    if json {
-        let _ = crate::json_commands::refused(refusal.clone());
-    }
+fn refuse_prune(
+    refusal: Refusal,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    let refusal = if json {
+        crate::json_commands::refused_to(stdout, refusal).unwrap_err()
+    } else {
+        refusal
+    };
     write_refusal(&refusal, stderr);
     crate::prune::USAGE_EXIT_CODE
 }
@@ -1024,6 +1052,66 @@ fn agent_of_refused_p(args: &[OsString], err: &clap::Error) -> Option<PresetKind
     None
 }
 
+/// The agent of a `sandyard run` that the parser refused for a word behind the agent's name: an
+/// option that Sandyard does not have, a second word, or `--model` without `--model-server`. Then
+/// the owner most likely meant a word of the agent's own. Nothing for a word before the agent.
+fn agent_of_refused_word(args: &[OsString], err: &clap::Error) -> Option<(PresetKind, String)> {
+    use clap::error::{ContextKind, ContextValue};
+    use clap::{CommandFactory, ValueEnum};
+    if args.get(1).is_none_or(|word| word != "run") {
+        return None;
+    }
+    let words: Vec<&[u8]> = args[2..]
+        .iter()
+        .map(|word| word.as_encoded_bytes())
+        .take_while(|word| *word != b"--")
+        .collect();
+    // Which word the parser refused.
+    let refused = |word: &[u8]| match err.kind() {
+        // The parser names an option without the value joined to it with `=`.
+        ErrorKind::UnknownArgument => matches!(
+            err.get(ContextKind::InvalidArg),
+            Some(ContextValue::String(arg))
+                if arg.as_bytes() == word
+                    || word.strip_prefix(arg.as_bytes()).is_some_and(|v| v.starts_with(b"="))
+        ),
+        ErrorKind::MissingRequiredArgument => word == b"--model" || word.starts_with(b"--model="),
+        _ => false,
+    };
+    let cli = Cli::command();
+    let run = cli.find_subcommand("run")?;
+    let takes_value = |is_it: &dyn Fn(&clap::Arg) -> bool| {
+        run.get_arguments()
+            .any(|arg| arg.get_action().takes_values() && is_it(arg))
+    };
+    let mut at = 0;
+    while let Some(&word) = words.get(at) {
+        if let Some(long) = word.strip_prefix(b"--") {
+            let has_value = long.contains(&b'=');
+            if !has_value
+                && takes_value(&|arg| arg.get_long().is_some_and(|l| l.as_bytes() == long))
+            {
+                at += 1;
+            }
+        } else if let [b'-', short, rest @ ..] = word {
+            if rest.is_empty() && takes_value(&|arg| arg.get_short() == Some(char::from(*short))) {
+                at += 1;
+            }
+        } else {
+            // The first word that is no option is the agent, and only words behind it count.
+            let agent = std::str::from_utf8(word)
+                .ok()
+                .and_then(|word| PresetKind::from_str(word, false).ok())?;
+            let word = words[at + 1..].iter().find(|w| refused(w))?;
+            let word = String::from_utf8_lossy(word);
+            let word = word.split_once('=').map_or(&*word, |(name, _)| name);
+            return Some((agent, word.to_owned()));
+        }
+        at += 1;
+    }
+    None
+}
+
 /// Parses and executes `argv`, preserving `--help`/`--version` (exit 0), converting every invalid
 /// command into a structured `sandyard: refused:` error, and escaping any control characters before
 /// writing to `stderr`.
@@ -1064,10 +1152,29 @@ where
                 ));
                 write_refusal(&refusal, stderr)
             }
+            _ if let Some((agent, word)) = agent_of_refused_word(&raw_args, &err) => {
+                // The parser's own advice, such as a similar option, would point elsewhere.
+                let word = escape_control_chars(&word, false);
+                let detail = match err.kind() {
+                    ErrorKind::MissingRequiredArgument => format!(
+                        "`{word}` of `sandyard run` chooses a model of `--model-server`, which is \
+                         not given."
+                    ),
+                    _ if word.starts_with('-') => {
+                        format!("`sandyard run` has no option `{word}`.")
+                    }
+                    _ => format!("`sandyard run {agent}` takes no more words, such as `{word}`."),
+                };
+                let refusal = Refusal::new(RefusalKind::InvalidCommand, detail).with_hint(format!(
+                    "Words for the agent itself come after --, as in: sandyard run {agent} -- ... \
+                     (`sandyard run --help` lists the options of Sandyard)."
+                ));
+                write_refusal(&refusal, stderr)
+            }
             // Every command line of `prune` that it cannot read is refused before anything is
             // looked at, as one it can read and refuses.
             _ if raw_args.get(1).is_some_and(|word| word == "prune") => {
-                prune_parse_error(&err, &raw_args, stderr)
+                prune_parse_error(&err, &raw_args, stdout, stderr)
             }
             // The bare word `sandyard`.
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
@@ -1283,6 +1390,7 @@ fn believes(command: &Command) -> bool {
         | Command::Admit { .. }
         | Command::Diff { .. }
         | Command::Result { .. }
+        | Command::Compare { .. }
         | Command::Land { .. }
         | Command::Prune { .. }
         | Command::Exec { .. }
@@ -1369,7 +1477,7 @@ fn dispatch_with_output(
                     args.json, stdout, stderr, &refusal,
                 ))
             }
-            Command::Prune { json, .. } => Ok(refuse_prune(refusal, *json, stderr)),
+            Command::Prune { json, .. } => Ok(refuse_prune(refusal, *json, stdout, stderr)),
             Command::Check { json: true, .. }
             | Command::Prove { json: true, .. }
             | Command::Delete { json: true, .. }
@@ -1384,10 +1492,14 @@ fn dispatch_with_output(
         };
     }
     // `run` and `delete` do this themselves, at the right place.
-    if let Command::Admit { .. } | Command::Diff { .. } | Command::Land { .. } = cli.command {
+    if let Command::Admit { .. } | Command::Diff { json: false, .. } | Command::Land { .. } =
+        cli.command
+    {
         run::clean_up(paths);
     }
-    if let Command::Result { .. } = cli.command {
+    if let Command::Result { .. } | Command::Compare { .. } | Command::Diff { json: true, .. } =
+        cli.command
+    {
         run::clean_up_quietly(paths);
     }
     if let Some(place) = cli.command.place() {
@@ -1397,6 +1509,7 @@ fn dispatch_with_output(
     } else if let Command::Test(args) = &cli.command {
         printed::set_project(args.project.as_deref());
     } else if let Command::Run { project, .. }
+    | Command::Compare { project, .. }
     | Command::Approve { project, .. }
     | Command::Deny { project, .. }
     | Command::Push {
@@ -1591,6 +1704,15 @@ fn dispatch_with_output(
             crate::result::run_result_command(paths, project, yard)?;
             Ok(0)
         }
+        Command::Compare {
+            first,
+            second,
+            project,
+        } => {
+            let yards = [&first, &second];
+            crate::result::compare::run_compare_command(paths, project.as_deref(), yards)?;
+            Ok(0)
+        }
         Command::Land { place } => {
             let _result =
                 land::run_land_command(paths, place.project.as_deref(), place.yard.as_ref())?;
@@ -1646,7 +1768,7 @@ fn dispatch_with_output(
             force,
             tokens,
         } => match crate::prune::request(dry_run, yes, force.is_some(), &tokens) {
-            Err(refusal) => Ok(refuse_prune(refusal, json, stderr)),
+            Err(refusal) => Ok(refuse_prune(refusal, json, stdout, stderr)),
             Ok(None) => crate::prune::run_prune_command(paths, json).map(|()| 0),
             Ok(Some(tokens)) if json => crate::json_commands::prune_removal(paths, &tokens),
             Ok(Some(tokens)) => crate::prune::run_removal(paths, &tokens),
@@ -1980,7 +2102,11 @@ fn parse_with_unit(
     let text = raw.trim().to_ascii_lowercase();
     let unit = text.trim_start_matches(|c: char| c.is_ascii_digit());
     let (number, unit) = text.split_at(text.len() - unit.len());
-    let value = number.parse::<u64>().ok().zip(factor(unit));
+    // Sandyard itself shows a size as `6 GiB`.
+    let value = number
+        .parse::<u64>()
+        .ok()
+        .zip(factor(unit.trim_start_matches(' ')));
     match value.and_then(|(n, factor)| n.checked_mul(factor)) {
         Some(n) if n > 0 => Ok(n),
         _ => Err(Refusal::new(
@@ -3620,5 +3746,207 @@ mod tests {
         assert!(reached, "setup did not go on: {err}");
         assert!(!err.contains("unsupported-system"), "{err}");
         assert!(!err.contains(WSL_SENTENCE), "{err}");
+    }
+
+    /// An option or a word of the agent's own behind its name, without `--`, is refused with the
+    /// hint that such words come after `--`. The controls: the same mistakes before the agent, or
+    /// with no agent, get the usual hint, and the same words after `--` are no mistake.
+    #[test]
+    fn words_of_an_agent_behind_its_name_say_that_they_come_after_the_separator() {
+        let after = |agent: &str| {
+            format!("Words for the agent itself come after --, as in: sandyard run {agent} -- ...")
+        };
+        for (words, agent) in [
+            (&["run", "claude", "--model", "sonnet"][..], "claude"),
+            (&["run", "claude", "--continue"], "claude"),
+            (&["run", "claude", "Fix the typo"], "claude"),
+            (&["run", "--memory", "3G", "codex", "--full-auto"], "codex"),
+            (&["run", "-e", "A=1", "grok", "resume"], "grok"),
+            (&["run", "claude", "--permission-mode=plan"], "claude"),
+            (&["run", "claude", "--model=sonnet"], "claude"),
+        ] {
+            let (code, _out, err) = said(words);
+            assert_eq!(code, REFUSAL_EXIT_CODE, "{words:?}: {err}");
+            assert!(err.contains(&after(agent)), "{words:?}: {err}");
+            // No other advice of the parser beside it, such as a similar option or its usage.
+            for other in ["tip:", "Usage:", "--rm", "--help'"] {
+                assert!(!err.contains(other), "{words:?}: {err}");
+            }
+            let word = words[words.iter().position(|w| *w == agent).unwrap() + 1];
+            let word = word.split('=').next().unwrap();
+            assert!(err.contains(&format!("`{word}`")), "{words:?}: {err}");
+        }
+        for words in [
+            &["run", "--continue", "claude"][..],
+            &["run", "--model", "sonnet", "claude"],
+            &["run", "--continue", "--", "/usr/bin/true"],
+            &["ls", "--continue"],
+        ] {
+            let (code, _out, err) = said(words);
+            assert_eq!(code, REFUSAL_EXIT_CODE, "{words:?}: {err}");
+            assert!(!err.contains("come after --"), "{words:?}: {err}");
+            assert!(
+                err.contains("`sandyard --help` lists the commands."),
+                "{words:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_json_keeps_throwaway_notice_like_result_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (dir, paths) = test_paths();
+        let signs_dir = dir.path().join("signs");
+        fs::create_dir(&signs_dir).unwrap();
+        let (osrelease, version) = linux_signs(&signs_dir);
+        let signs = (osrelease.as_path(), version.as_path());
+
+        let non_git = dir.path().join("not-a-repo");
+        fs::create_dir(&non_git).unwrap();
+        let non_git_word = non_git.to_str().unwrap();
+
+        let yard = YardId::new("yard-lost").unwrap();
+        let run = RunId::new("run-lost-notice").unwrap();
+        let yard_dir = paths.yard_dir(&yard);
+        crate::folders::ensure_private_dir(&paths.yards_dir).unwrap();
+        crate::folders::ensure_private_dir(&yard_dir).unwrap();
+        let lock_path = yard_dir.join(".lock");
+        let lock_file = fs::File::create(&lock_path).unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let lock_id = crate::folders::inode(&lock_file).unwrap();
+        drop(lock_file);
+
+        let mut writer = crate::log::open_run_log(&paths, &run).unwrap();
+        crate::log::record_event(
+            &mut writer,
+            crate::types::LogEvent::Start {
+                time: crate::types::Timestamp::from_unix_ms(1_000),
+                run_id: run.clone(),
+                yard: yard.clone(),
+                preset: None,
+                version: "0.10.0".into(),
+                allowed_servers: vec![],
+                limits: crate::types::YardLimits::default(),
+                worktree_id: None,
+                shared_cpu_quota_percent: None,
+                rules_checksum: "0".repeat(64),
+            },
+        )
+        .unwrap();
+        drop(writer);
+        crate::log::finish_run_log(
+            &paths,
+            &run,
+            crate::types::EndReason::CommandExited,
+            Some(0),
+        )
+        .unwrap();
+
+        let throwaway = paths.logs_dir.parent().unwrap().join("throwaway");
+        crate::folders::ensure_private_dir(&throwaway).unwrap();
+        let note_path = throwaway.join(format!("{run}.json"));
+        let note = serde_json::json!({
+            "run": run.as_str(),
+            "yard": yard.as_str(),
+            "lock": [lock_id.0, lock_id.1],
+            "project": non_git,
+            "place": {"project": null, "yard": null, "agent": null, "json": false},
+        });
+        fs::write(&note_path, serde_json::to_vec(&note).unwrap()).unwrap();
+        fs::set_permissions(&note_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Positive control: `result --json` uses `clean_up_quietly` and preserves the notice.
+        let _ = said_on(
+            &["result", "--json", "--project", non_git_word],
+            &paths,
+            signs,
+        );
+        assert!(
+            note_path.exists(),
+            "positive control: result --json must preserve throwaway notice"
+        );
+
+        // `diff --json` is for a program and must not consume the owner's one-time notice.
+        let _ = said_on(
+            &["diff", "--json", "--project", non_git_word],
+            &paths,
+            signs,
+        );
+        assert!(
+            note_path.exists(),
+            "diff --json consumed and deleted the owner's one-time throwaway notice"
+        );
+
+        // Interactive `diff` (without `--json`) still delivers and removes the one-time notice.
+        let _ = said_on(&["diff", "--project", non_git_word], &paths, signs);
+        assert!(
+            !note_path.exists(),
+            "interactive diff must still deliver and clear the one-time throwaway notice"
+        );
+    }
+
+    #[test]
+    fn prune_json_refusal_reports_storage_full_once_and_keeps_exit_code_and_quiet_pipe() {
+        struct FailingWriter {
+            kind: std::io::ErrorKind,
+            limit: usize,
+            buf: Vec<u8>,
+        }
+        impl Write for FailingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let room = self.limit.saturating_sub(self.buf.len());
+                if room == 0 {
+                    return Err(std::io::Error::from(self.kind));
+                }
+                let n = room.min(data.len());
+                self.buf.extend_from_slice(&data[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from(self.kind))
+            }
+        }
+
+        let (_dir, paths) = test_paths();
+        let argv = ["sandyard", "prune", "--json", "--yes", "not-a-token"];
+
+        // 1. StorageFull mid-JSON keeps exit code 2, prints one refusal, and reports the write error.
+        let mut full = FailingWriter {
+            kind: std::io::ErrorKind::StorageFull,
+            limit: 16,
+            buf: Vec::new(),
+        };
+        let mut err = Vec::new();
+        let code = run_with_args(argv, &paths, &mut full, &mut err);
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(code, crate::prune::USAGE_EXIT_CODE, "{err_text}");
+        assert_eq!(full.buf.len(), 16);
+        assert_eq!(
+            err_text.matches("sandyard: refused:").count(),
+            1,
+            "refusal must not be printed twice: {err_text}"
+        );
+        assert_eq!(
+            err_text.matches("Could not write the data:").count(),
+            1,
+            "StorageFull must be reported once on stderr: {err_text}"
+        );
+
+        // 2. BrokenPipe keeps exit code 2 and stays quiet about the closed pipe.
+        let mut pipe = FailingWriter {
+            kind: std::io::ErrorKind::BrokenPipe,
+            limit: 0,
+            buf: Vec::new(),
+        };
+        let mut err = Vec::new();
+        let code = run_with_args(argv, &paths, &mut pipe, &mut err);
+        let err_text = String::from_utf8(err).unwrap();
+        assert_eq!(code, crate::prune::USAGE_EXIT_CODE, "{err_text}");
+        assert_eq!(err_text.matches("sandyard: refused:").count(), 1);
+        assert!(
+            !err_text.contains("Could not write the data:"),
+            "{err_text}"
+        );
     }
 }

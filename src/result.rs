@@ -5,6 +5,8 @@
 //!
 //! **It says no word that the yard has chosen.** There are only numbers, commit numbers, times, names
 //! that Sandyard has made, and words of Sandyard: no file, branch, message or server.
+pub mod compare;
+
 use crate::{
     handover::{Checked, owner_tip, with_checked_commits},
     land,
@@ -126,6 +128,30 @@ pub(crate) struct LookedResult {
     pub facts: Option<siblings::Facts>,
     /// Where the owner's branch ended. The base of the work follows from it.
     pub owner_tip: String,
+    /// The note of this look for other yards, only when the service could not save it, for example on a full
+    /// disk.
+    #[serde(default)]
+    pub note: Option<siblings::Note>,
+    /// That note was too large for the answer, so it was left out, and the overlap is not known.
+    #[serde(default)]
+    pub note_too_large: bool,
+}
+
+/// Only a note that could not be saved goes with the answer, which has a smaller limit than a note.
+fn unsaved_note(layout: &YardLayout, checked: &Checked) -> Option<siblings::Note> {
+    let saved = siblings::read_note(layout).ok();
+    checked
+        .note()
+        .filter(|note| saved.as_ref() != Some(*note))
+        .cloned()
+}
+
+/// A note can name many files with long names. Without it the answer still has the counts.
+fn fit_the_note(looked: &mut LookedResult) {
+    if looked.note.is_some() && !crate::offline::fits_a_reply(looked) {
+        looked.note = None;
+        looked.note_too_large = true;
+    }
 }
 
 /// Only for the offline service, under its lock of the yard.
@@ -138,16 +164,21 @@ pub(crate) fn facts_locked(
     binary: &KeptNono,
 ) -> SandyardResult<LookedResult> {
     yards::check_run_copy(layout, None)?;
-    let (counted, owner_tip) =
+    let (counted, owner_tip, note) =
         with_checked_commits(layout, lock, limits, binary, true, |checked| {
-            Ok((count(checked)?, checked.owner_tip.clone()))
+            let note = unsaved_note(layout, checked);
+            Ok((count(checked)?, checked.owner_tip.clone(), note))
         })?;
-    Ok(LookedResult {
+    let mut looked = LookedResult {
         result: facts(paths, project, layout, counted)?,
         copy_name: file_name(layout).to_owned(),
         facts: siblings::Facts::of(layout).ok(),
         owner_tip,
-    })
+        note,
+        note_too_large: false,
+    };
+    fit_the_note(&mut looked);
+    Ok(looked)
 }
 
 /// The name of the folder of the copy.
@@ -542,7 +573,14 @@ fn answer(
         last => last.clone(),
     };
     result.worktree_id = Some(WorktreeId::new(&project.worktree_id)?);
-    let other = compare_other_yards(paths, layout, &result, now);
+    let other = match looked.note_too_large {
+        // The saved note can be older, and the one of this look did not fit into the answer.
+        true => compare_other_yards(paths, layout, &result, None, now).map_err(|why| match why {
+            siblings::Why::ChangedDuring => siblings::Why::CannotBeRead,
+            why => why,
+        }),
+        false => compare_other_yards(paths, layout, &result, looked.note.as_ref(), now),
+    };
     result.other_yards = other.as_ref().ok().copied();
     Ok((result, other.err(), last, true))
 }
@@ -621,6 +659,7 @@ fn compare_other_yards(
     paths: &SandyardPaths,
     layout: &YardLayout,
     result: &YardResult,
+    looked: Option<&siblings::Note>,
     now: &Stamp,
 ) -> Result<OtherYards, siblings::Why> {
     use siblings::Why;
@@ -629,11 +668,17 @@ fn compare_other_yards(
     if yards::is_in_use(&layout.yard_dir).map_err(|_| Why::CannotBeRead)? {
         return Err(Why::RunsNow);
     }
-    let note = siblings::read_note(layout)?;
     // It can begin before the base of the result, or after it: see [`siblings::Note::work`].
-    if note.work.to != result.head_commit {
-        return Err(Why::ChangedDuring);
-    }
+    let is_of_result = |note: &siblings::Note| note.work.to == result.head_commit;
+    let note = match siblings::read_note(layout) {
+        Ok(note) if is_of_result(&note) => note,
+        // The service could not save the note of its look. It is checked against the yard of now below,
+        // as the saved one is.
+        saved => match looked.filter(|note| is_of_result(note)) {
+            Some(note) => note.clone(),
+            None => return Err(saved.map_or_else(|why| why, |_| Why::ChangedDuring)),
+        },
+    };
     let from = note.work.from.clone();
     let files = note.looked(&now.facts);
     if let siblings::Looked::NotKnown { why, .. } = files {
@@ -894,7 +939,7 @@ pub(crate) mod tests {
     }
 
     /// Somebody does this once, as soon as `result` comes to this place.
-    fn plan(place: &'static str, event: impl FnOnce() + 'static) {
+    pub(super) fn plan(place: &'static str, event: impl FnOnce() + 'static) {
         MEANWHILE.set(Some((place, Box::new(event))));
     }
 
@@ -1320,7 +1365,7 @@ pub(crate) mod tests {
         let said = |change: fn(&mut ReviewReport)| {
             let mut report = empty.clone();
             change(&mut report);
-            crate::report::short_text(&report)
+            crate::report::short_text(&report, false)
         };
         assert_eq!(said(|_| ()), "No new commits.\n");
         // Files that Git ignores are no work, also for `delete`.
@@ -1948,11 +1993,13 @@ pub(crate) mod tests {
                 copy_name,
                 facts,
                 owner_tip: case.git.head(&case.git.owner),
+                note: None,
+                note_too_large: false,
             }
         };
         let compare = |looked: &LookedResult| {
             let now = Stamp::of(&case.layout).unwrap();
-            compare_other_yards(&case.paths, &case.layout, &looked.result, &now)
+            compare_other_yards(&case.paths, &case.layout, &looked.result, None, &now)
         };
 
         // Run 1 of yard A leaves `x` uncommitted; record its looked state under lock.
@@ -2040,7 +2087,7 @@ pub(crate) mod tests {
             let limits = YardLimits::default();
             let (report, _) =
                 lend(&case.layout, &case.lock, &limits, &no_walls(), false, count).unwrap();
-            crate::report::short_text(&report)
+            crate::report::short_text(&report, false)
         };
         write(&format!("{{\"draft.env\":[\"{}\"]}}", "0".repeat(64)));
         let (good, _) = (case.result().unwrap().not_committed, short());
@@ -2119,7 +2166,7 @@ pub(crate) mod tests {
     }
 
     /// `diff` of this copy, without the walls around Git.
-    fn review(layout: &YardLayout, lock: &YardLock) -> String {
+    pub(super) fn review(layout: &YardLayout, lock: &YardLock) -> String {
         use crate::handover::{HandoverOutcome, handover_outcome_for_test};
         let limits = YardLimits::default();
         let outcome = handover_outcome_for_test(layout, lock, &limits, &no_walls()).unwrap();
@@ -2139,6 +2186,8 @@ pub(crate) mod tests {
                 copy_name: file_name(&self.layout).to_owned(),
                 facts: siblings::Facts::of(&self.layout).ok(),
                 owner_tip: self.git.head(&self.git.owner),
+                note: None,
+                note_too_large: false,
             }
         }
 
@@ -3345,5 +3394,133 @@ pub(crate) mod tests {
         assert_eq!(says(&unknown), None);
         fs::remove_file(&ends).unwrap();
         assert_eq!(all(), [Some(true), Some(true), Some(false)]);
+    }
+
+    /// On a full disk the service cannot save the note of its look, and the saved one is of an older commit.
+    /// Nothing has changed, so one look is enough, and it compares with the note of that look. The control:
+    /// an answer without that note is not known, after all the looks.
+    #[test]
+    fn a_note_that_could_not_be_saved_is_no_change_during_the_look() {
+        let case = Case::new();
+        case.agent("first");
+        case.result().unwrap();
+        let saved = siblings::read_note(&case.layout).unwrap();
+        case.agent("second");
+        let looked = case.answer();
+        let note = siblings::read_note(&case.layout).unwrap();
+        assert_ne!(note.work.to, saved.work.to);
+        // As if writing the new note had failed.
+        siblings::write_note(&case.layout, &saved).unwrap();
+        yards::tests::release(case.lock);
+        let settle = |looked: &LookedResult| {
+            let mut calls = 0;
+            let answer = look_until_settled(&case.paths, &case.project, &case.layout, || {
+                calls += 1;
+                Ok(looked.clone())
+            });
+            let (result, why, _, _) = answer.unwrap();
+            (calls, result.other_yards.is_some(), why)
+        };
+        let without = settle(&looked);
+        assert_eq!(without, (LOOKS, false, Some(siblings::Why::ChangedDuring)));
+        let with = LookedResult {
+            note: Some(note),
+            ..looked
+        };
+        assert_eq!(settle(&with), (1, true, None));
+    }
+
+    /// A note that is too large for the answer of the service does not cost the whole result: the service
+    /// leaves it out and says so, the counts stay, the overlap with other yards is not known, and that takes
+    /// one look, not the three of a change. The control: a note of ordinary size goes with the answer.
+    #[test]
+    fn a_note_too_large_for_the_answer_leaves_the_counts_and_the_overlap_unknown() {
+        let case = Case::new();
+        case.agent("first");
+        case.result().unwrap();
+        let saved = siblings::read_note(&case.layout).unwrap();
+        case.agent("second");
+        let base = case.answer();
+        let small = siblings::read_note(&case.layout).unwrap();
+        // As if the service could not save the note of its look.
+        siblings::write_note(&case.layout, &saved).unwrap();
+        yards::tests::release(case.lock);
+        let answer = |note: siblings::Note| {
+            let mut looked = LookedResult {
+                note: Some(note),
+                ..base.clone()
+            };
+            fit_the_note(&mut looked);
+            looked
+        };
+        let control = answer(small.clone());
+        assert!(
+            control.note.is_some() && !control.note_too_large,
+            "the control"
+        );
+        let mut large = small;
+        let name = "n".repeat(600);
+        large.files.committed = (0..8000).map(|i| format!("{name}{i}").into()).collect();
+        let looked = answer(large);
+        assert!(looked.note.is_none() && looked.note_too_large);
+        assert!(crate::offline::fits_a_reply(&looked));
+        let mut calls = 0;
+        let (result, why, _, _) =
+            look_until_settled(&case.paths, &case.project, &case.layout, || {
+                calls += 1;
+                Ok(looked.clone())
+            })
+            .unwrap();
+        assert_eq!((calls, why), (1, Some(siblings::Why::CannotBeRead)));
+        assert_eq!(result.commits, 2);
+        assert!(result.other_yards.is_none());
+    }
+
+    /// The service sends the note of its look only when it could not save it, and the note comes through the
+    /// answer whole. The control: a saved note is not sent.
+    #[test]
+    fn the_service_sends_only_a_note_that_it_could_not_save() {
+        let case = Case::new();
+        case.agent("first");
+        let limits = YardLimits::default();
+        let look = || {
+            crate::handover::lend(
+                &case.layout,
+                &case.lock,
+                &limits,
+                &no_walls(),
+                true,
+                |checked| Ok(unsaved_note(&case.layout, checked)),
+            )
+            .unwrap()
+        };
+        assert_eq!(look(), None, "the control: the look saved its note");
+        // A note of an older commit stays on the disk, as when the new one could not be written.
+        let old = siblings::read_note(&case.layout).unwrap();
+        case.agent("second");
+        let sent = std::cell::RefCell::new(None);
+        crate::handover::lend(
+            &case.layout,
+            &case.lock,
+            &limits,
+            &no_walls(),
+            true,
+            |checked| {
+                siblings::write_note(&case.layout, &old).unwrap();
+                *sent.borrow_mut() = unsaved_note(&case.layout, checked);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let sent = sent.into_inner().expect("the note of the look");
+        assert_ne!(sent.work.to, old.work.to);
+        let looked = LookedResult {
+            note: Some(sent.clone()),
+            ..case.answer()
+        };
+        assert!(crate::offline::fits_a_reply(&looked));
+        let back: LookedResult =
+            serde_json::from_slice(&serde_json::to_vec(&looked).unwrap()).unwrap();
+        assert_eq!(back.note, Some(sent));
     }
 }
