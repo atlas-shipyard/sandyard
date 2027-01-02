@@ -3,6 +3,8 @@ use super::terminal::Guard;
 use std::{
     fs,
     process::Command,
+    sync::mpsc::{RecvTimeoutError, channel},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -39,7 +41,7 @@ pub fn wait_for_memory(before: u64) {
             Instant::now() < end,
             "usable memory did not return in {SOON:?} ({before} MiB before, {now} MiB now)"
         );
-        std::thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -90,6 +92,53 @@ while True:
         ];
         let left = names.map(|name| format!("{name} {} MiB", of(name)));
         assert!(Instant::now() < end, "still too much memory: {left:?}");
-        std::thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Waits until the available memory has stayed below this for a whole second. What earlier tests had comes
+/// back late, and [`outside_leaves`] takes it then. Returns the last number, in MiB.
+#[track_caller]
+pub fn stays_below(mib: u64, outside: &mut Guard) -> u64 {
+    let end = Instant::now() + SOON;
+    let mut since = Instant::now();
+    loop {
+        let (now, _) = free_mib();
+        if now >= mib {
+            since = Instant::now();
+        } else if since.elapsed() >= Duration::from_secs(1) {
+            return now;
+        }
+        let ended = outside.0.try_wait().unwrap();
+        assert!(ended.is_none(), "the program outside has ended: {ended:?}");
+        assert!(
+            Instant::now() < end,
+            "available memory did not stay below {mib} MiB in {SOON:?} ({now} MiB now)"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Does this, and says how much memory was available at most meanwhile, in MiB. It looks about once in a
+/// millisecond.
+pub fn most_available<T>(during: impl FnOnce() -> T) -> (T, u64) {
+    let (works, ended) = channel::<()>();
+    thread::scope(|scope| {
+        let looks = scope.spawn(move || {
+            let mut most = 0;
+            loop {
+                // The last look comes after the end.
+                let last = ended.recv_timeout(Duration::from_millis(1));
+                most = most.max(free_mib().0);
+                if last == Err(RecvTimeoutError::Disconnected) {
+                    return most;
+                }
+            }
+        });
+        // It also goes when `during` panics, and then the looks end.
+        let works = works;
+        let done = during();
+        drop(works);
+        (done, looks.join().unwrap())
+    })
 }
