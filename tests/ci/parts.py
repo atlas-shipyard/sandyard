@@ -293,7 +293,7 @@ def pull_request_head():
 
 
 def os_release_system():
-    """ID and VERSION_ID of this computer, as `/etc/os-release` writes them."""
+    """ID and VERSION_ID of this computer, as `/etc/os-release` writes them, and its processor when it is no PC."""
     try:
         text = Path("/etc/os-release").read_text(encoding="utf-8")
     except OSError:
@@ -306,7 +306,9 @@ def os_release_system():
         values[key] = raw.strip().strip('"')
     ident, version = values.get("ID"), values.get("VERSION_ID")
     if ident and version:
-        return f"{ident} {version}"
+        # The release asks for an Ubuntu release on a PC. So the log of another processor never stands for one.
+        machine = os.uname().machine
+        return f"{ident} {version}" + ("" if machine == "x86_64" else f"-{machine}")
     return None
 
 

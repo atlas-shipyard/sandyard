@@ -255,18 +255,54 @@ class Parts(unittest.TestCase):
         self.assertTrue(flow["concurrency"]["group"].endswith(system))
         # `on` is a yes in YAML. A pull request and a push to main run the parts, and the one job runs only when a
         # person asks.
-        self.assertEqual(set(flow[True]), {"pull_request", "push", "workflow_dispatch"})
+        self.assertEqual(set(flow[True]), {"pull_request", "push", "workflow_dispatch", "workflow_call"})
         self.assertEqual((flow[True]["pull_request"], flow[True]["push"]), ({"branches": ["main"]}, {"branches": ["main"]}))
         choice = flow[True]["workflow_dispatch"]["inputs"]["system"]
         self.assertEqual((choice["type"], choice["options"], choice["default"]),
                          ("choice", ["ubuntu-24.04", "ubuntu-26.04"], "ubuntu-24.04"))
         self.assertEqual(whole[True], {"workflow_dispatch": None})
 
+    def test_arm64_runs_the_same_parts_and_says_so(self):
+        flow = yaml.safe_load((parts.ROOT / ".github/workflows/arm64.yml").read_text(encoding="utf-8"))
+        # Nothing but the call, so there is no second list of steps. Two with one group would end each other.
+        self.assertEqual(set(flow), {"name", True, "permissions", "jobs"})
+        [job] = flow["jobs"].values()
+        self.assertEqual((job["uses"], job["with"]), ("./.github/workflows/parts.yml", {"system": "ubuntu-24.04-arm"}))
+        called = yaml.safe_load((parts.ROOT / ".github/workflows/parts.yml").read_text(encoding="utf-8"))
+        asked = called[True]["workflow_call"]["inputs"]
+        self.assertEqual({name: (one["type"], one["required"]) for name, one in asked.items()}, {"system": ("string", True)})
+        # By hand, and for a change of what it runs, but not for every pull request and no push.
+        self.assertEqual(set(flow[True]), {"workflow_dispatch", "pull_request"})
+        files = flow[True]["pull_request"]["paths"]
+        self.assertEqual(files, [f".github/workflows/{name}.yml" for name in ("arm64", "parts", "ci")] + ["tests/ci/parts.py"])
+        for file in files:
+            self.assertTrue((parts.ROOT / file).is_file(), file)
+
+    def test_the_log_of_an_arm64_computer_is_none_of_a_pc(self):
+        for machine, system, same in [("x86_64", "ubuntu-24.04", True), ("aarch64", "ubuntu-24.04-aarch64", False)]:
+            with mock.patch.object(parts.os, "uname", return_value=mock.Mock(machine=machine)), \
+                    mock.patch.object(Path, "read_text", return_value='ID=ubuntu\nVERSION_ID="24.04"\n'):
+                said = parts.os_release_system()
+            line = f"=== system {said}"
+            self.assertEqual("-".join(gate_ci.CI_SYSTEM_RE.match(line).groups()), system)
+            commit = "a" * 40
+            with tempfile.TemporaryDirectory() as folder:
+                # The raw log of one part, which does not name its job.
+                log = Path(folder) / "log"
+                log.write_text(f"Part checks of ci.yml begins.\n=== commit {commit}\n{line}\nok, exit code 0, 1 s: Run tests\n", encoding="utf-8")
+                read = lambda: gate_ci.parse_ci_logs([log], system="ubuntu-24.04", commit=commit)
+                if same:
+                    self.assertEqual(read()["result"], "passed")
+                else:
+                    with self.assertRaisesRegex(gate_ci.GateCiError, "belongs to system 'ubuntu-24.04-aarch64'"):
+                        read()
+
     def test_no_workflow_gives_the_code_of_a_stranger_a_right(self):
         for file in sorted((parts.ROOT / ".github/workflows").iterdir()):
             text = file.read_text(encoding="utf-8")
             flow = yaml.safe_load(text)
-            self.assertLessEqual(set(flow[True]), {"pull_request", "push", "workflow_dispatch"}, file.name)
+            # A call gives no more rights than the caller has, and only a workflow of this folder is called.
+            self.assertLessEqual(set(flow[True]), {"pull_request", "push", "workflow_dispatch", "workflow_call"}, file.name)
             self.assertEqual(flow["permissions"], {"contents": "read"}, file.name)
             # Nobody has put a secret there yet, and none may come without a look at this. The words of a stranger,
             # like a title or the name of a branch, must not become part of a command either.
@@ -274,7 +310,12 @@ class Parts(unittest.TestCase):
             for name, job in flow["jobs"].items():
                 self.assertNotIn("secrets", job, name)
                 if "permissions" in job:
-                    self.assertEqual((file.name, name), ("parts.yml", "before"))
+                    self.assertIn((file.name, name), [("parts.yml", "before"), ("arm64.yml", "arm64")])
+                    self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+                if "uses" in job:
+                    self.assertEqual(job["uses"], "./.github/workflows/parts.yml")
+                    self.assertNotIn("steps", job)
+                    continue
                 for step in job["steps"]:
                     self.assertNotIn("github.event.", step.get("run", ""), step["name"])
                     if "uses" in step:
@@ -377,7 +418,9 @@ class Parts(unittest.TestCase):
                 ident = line.split("=", 1)[1].strip().strip('"')
             elif line.startswith("VERSION_ID="):
                 version = line.split("=", 1)[1].strip().strip('"')
-        self.assertEqual(lines[1], f"=== system {ident} {version}")
+        # Only the log of another processor than that of a PC names it.
+        processor = {"x86_64": ""}.get(os.uname().machine, f"-{os.uname().machine}")
+        self.assertEqual(lines[1], f"=== system {ident} {version}{processor}")
         if lines[0] != parts.UNKNOWN_COMMIT:
             self.assertTrue(gate_ci.CI_COMMIT_RE.match(lines[0]))
         self.assertTrue(gate_ci.CI_SYSTEM_RE.match(lines[1]))
@@ -829,7 +872,7 @@ class NothingFound(unittest.TestCase):
         for file in sorted((parts.ROOT / ".github/workflows").iterdir()):
             for job in yaml.safe_load(file.read_text(encoding="utf-8"))["jobs"].values():
                 # What only prints after a red step judges nothing.
-                found += [(file.name, step.get("name"), line) for step in job["steps"] if step.get("if") != "failure()"
+                found += [(file.name, step.get("name"), line) for step in job.get("steps", []) if step.get("if") != "failure()"
                           for line in hiding(step.get("run", ""))]
         git = ["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "ls-files", "-z", "*.sh"]
         scripts = subprocess.run(git, cwd=parts.ROOT, stdout=subprocess.PIPE, text=True, check=True).stdout.split("\0")[:-1]

@@ -8,6 +8,10 @@
 # when a person asks for it. tests/ci/parts.py reads them here, so this is the only list. This job runs all
 # of them one after the other, as in the Ubuntu machine, and on GitHub only when a person asks for it. That
 # takes hours.
+#
+# arm64.yml runs the same parts on GitHub's Arm64 computers, so a change here counts for both. Where the processor
+# asks for something else, a step looks at `uname -m`: other programs with their own checksums, and a build that
+# allows Arm64. Every ordinary build refuses it.
 name: CI in one job
 
 on:
@@ -54,6 +58,12 @@ jobs:
             ubuntu:24.04|ubuntu:26.04) echo "UBUNTU_VERSION=$VERSION_ID" >>"$GITHUB_ENV" ;;
             *) echo "Unexpected test system: $ID $VERSION_ID" >&2; exit 1 ;;
           esac
+          case "$(uname -m):$VERSION_ID:$(getconf PAGESIZE)" in
+            x86_64:*) ;;
+            # The one Arm64 system that Sandyard can allow.
+            aarch64:24.04:4096) echo "SANDYARD_ARM64_SUPPORTED=1" >>"$GITHUB_ENV" ;;
+            *) echo "Unexpected processor: $(uname -m), with pages of $(getconf PAGESIZE) bytes" >&2; exit 1 ;;
+          esac
 
       - name: Verify pinned Rust toolchain
         run: |
@@ -89,6 +99,8 @@ jobs:
           # One test of the yards needs a disk that takes capital and small letters for the same.
           # linux-libc-dev-armhf-cross supplies the 32-bit Arm kernel headers for the syscall table test.
           packages=(bubblewrap curl tcpdump strace python3-venv brotli ntfs-3g screen linux-libc-dev-armhf-cross)
+          # A test builds a 32-bit program and tries the calls with it. Only on Arm64 that needs another compiler.
+          if [[ "$(uname -m)" == aarch64 ]]; then packages+=(gcc-arm-linux-gnueabihf); fi
           # This takes less than a minute, but apt once hung here for more than an hour. So a try ends after five
           # minutes, and there is one more. What the first left half done is finished before it. A second failure is red.
           try() {
@@ -113,9 +125,14 @@ jobs:
           NONO_BIN_SHA256: "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3"
         run: |
           set -euo pipefail
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            NONO_ARCHIVE_URL="https://github.com/nolabs-ai/nono/releases/download/v0.83.0/nono-v0.83.0-aarch64-unknown-linux-gnu.tar.gz"
+            NONO_ARCHIVE_SHA256="32916356a4c3a4d73a0ebe49586fddab0e8bd9d09652add359785ea02da5bed2"
+            NONO_BIN_SHA256="60bcd7192048e11ea586064e3d2c7cb224a1502b3c99387849ec5b4ab0963b20"
+          fi
           dest="${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/nono"
           mkdir -p "$dest"
-          archive="$dest/nono-v0.83.0-x86_64-unknown-linux-gnu.tar.gz"
+          archive="$dest/${NONO_ARCHIVE_URL##*/}"
           curl --fail --silent --show-error --location --retry 10 --retry-connrefused --proto '=https' --tlsv1.2 \
             "$NONO_ARCHIVE_URL" -o "$archive"
           printf '%s  %s\n' "$NONO_ARCHIVE_SHA256" "$archive" | sha256sum -c -
@@ -132,9 +149,14 @@ jobs:
           PIXI_BIN_SHA256: "51d801ebdaec6e04d8f3c50bc1d011b3781124314d9847ad46ce84034d9f4723"
         run: |
           set -euo pipefail
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            PIXI_ARCHIVE_URL="https://github.com/prefix-dev/pixi/releases/download/v0.87.0/pixi-aarch64-unknown-linux-musl.tar.gz"
+            PIXI_ARCHIVE_SHA256="d30d089b12d00802d01cb5c87a5a74b2259feee045b4fef75956249910c08f34"
+            PIXI_BIN_SHA256="39a8fd90434903cf8f6cdab1542129054071e9879eec0e88223c91fcc2f13ec0"
+          fi
           dest="${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/pixi"
           mkdir -p "$dest"
-          archive="$dest/pixi-x86_64-unknown-linux-musl.tar.gz"
+          archive="$dest/${PIXI_ARCHIVE_URL##*/}"
           curl --fail --silent --show-error --location --retry 10 --retry-connrefused --proto '=https' --tlsv1.2 \
             "$PIXI_ARCHIVE_URL" -o "$archive"
           printf '%s  %s\n' "$PIXI_ARCHIVE_SHA256" "$archive" | sha256sum -c -
@@ -151,6 +173,10 @@ jobs:
           SHA512: "Q6rFxBhRL4snF1iEsAVkDXGYQbSEDjgkbDmmtCBhFHYt1N3v0k7AB0R6MZFbqkUBvRclX5RD9lDNfYMqrPrM8w=="
         run: |
           set -euo pipefail
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            URL="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.346.tgz"
+            SHA512="iQs5/P0ZcPgI3pkT8wN3m1eQFGrIO9YotOAGJic7Zsx5YNJzMxi2oBroNsj1SJgcY7f2nyQeDj5T/qaYw+lYcA=="
+          fi
           mkdir -p target/claude-code
           curl --fail --silent --show-error --location --retry 10 --retry-connrefused --proto '=https' --tlsv1.2 \
             "$URL" -o target/claude.tgz
@@ -161,10 +187,15 @@ jobs:
       - name: Download and check Codex 0.177.3
         run: |
           set -euo pipefail
+          url=https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-x64.tgz
+          sha512="l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=="
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            url=https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-arm64.tgz
+            sha512="UKpOueFYuSQzb9g004tLHgrGbTTBSQ9NVU5AOLxI+urQkaXayKKrEUj5SJtnmdmm8ADSboSICNIT3EUplwoXPA=="
+          fi
           mkdir -p target/codex
           curl --fail --silent --show-error --location --retry 10 --retry-connrefused --proto '=https' --tlsv1.2 \
-            https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-x64.tgz -o target/codex.tgz
-          sha512="l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=="
+            "$url" -o target/codex.tgz
           test "$(openssl dgst -sha512 -binary target/codex.tgz | base64 -w0)" = "$sha512"
           tar -xzf target/codex.tgz -C target/codex
 
@@ -172,10 +203,16 @@ jobs:
       - name: Download and check OMP 19.6.1
         run: |
           set -euo pipefail
+          url=https://github.com/can1357/oh-my-pi/releases/download/v19.6.1/omp-linux-x64
+          sha256=ce184ced5af38482d20be7ae5dabe8080ef175e30c1befe7cd6667887bd255a3
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            url=https://github.com/can1357/oh-my-pi/releases/download/v19.6.1/omp-linux-arm64
+            sha256=c0c5c4c24bbfb9134e600f4514e52ed91bd5e86d2f45cb225aeac5272dc544a7
+          fi
           mkdir -p target/omp/bin
           curl --fail --silent --show-error --location --retry 10 --retry-connrefused --proto '=https' --tlsv1.2 \
-            https://github.com/can1357/oh-my-pi/releases/download/v19.6.1/omp-linux-x64 -o target/omp/bin/omp
-          echo 'ce184ced5af38482d20be7ae5dabe8080ef175e30c1befe7cd6667887bd255a3  target/omp/bin/omp' | sha256sum -c -
+            "$url" -o target/omp/bin/omp
+          echo "$sha256  target/omp/bin/omp" | sha256sum -c -
           chmod 0755 target/omp/bin/omp
 
       - name: Download and check Grok Build 1.0.112
@@ -185,6 +222,11 @@ jobs:
           BIN_SHA256: "ceafd11e39f97a608b7ff467bc7830a4f2102ae5ca2465445f032c12e2233145"
         run: |
           set -euo pipefail
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            URL="https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.112.tgz"
+            SHA512="lj3UxzzAGOtnpsr0s8ntjgmRzlJjyd5uTSUxQryQVc4YQorvGeAljDjZh68C5BcN6CY3GNDX6WdV5BLdh4ObaA=="
+            BIN_SHA256="9c6df4f65f27989298260b52bc206404472b2b878b803cf094115fbac07b9d27"
+          fi
           mkdir -p target/grok/bin
           curl --fail --silent --show-error --location --retry 10 --retry-connrefused --proto '=https' --tlsv1.2 \
             "$URL" -o target/grok.tgz
@@ -209,6 +251,8 @@ jobs:
 
       - name: Test the release script
         run: |
+          # The release script refuses a caller that has this set, as it is here on Arm64.
+          unset SANDYARD_ARM64_SUPPORTED
           PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py packaging/evidence.py packaging/first_try.py packaging/first_try_judge.py packaging/gate_ci.py tests/release/run.py tests/release/starts.py tests/release/user_login.py tests/release/debian_session.py tests/release/measure.py tests/release/test_release.py tests/release/test_evidence.py tests/release/test_first_try.py tests/release/test_measure.py tests/ten_yards/player.py tests/ten_yards/marker.py tests/ten_yards/observe.py tests/ten_yards/judge.py tests/ten_yards/controls.py tests/ten_yards/test_tools.py tests/ten_yards/tape.py tests/ten_yards/pretend.py tests/ten_yards/runs.py tests/ten_yards/judge_runs.py tests/ten_yards/test_runs.py tests/ten_yards/turns.py tests/arm_emulation/machine.py tests/arm_emulation/guest_suite.py tests/arm_emulation/judge.py tests/arm_emulation/run.py tests/arm_emulation/test_emulation.py tests/next_start_loads/strace_parser.py tests/next_start_loads/mutate_in_yard.py tests/next_start_loads/judge.py tests/next_start_loads/pc_suite.py tests/next_start_loads/arm64_run.py tests/next_start_loads/test_next_start_loads.py tests/ci/parts.py tests/ci/test_parts.py
           python3 -B tests/release/test_release.py -v
           python3 -B tests/release/test_evidence.py -v
@@ -224,15 +268,24 @@ jobs:
             echo "Ubuntu 26.04 does not build the release archive. Releases are built on 24.04."
             exit 0
           fi
-          rm -rf target/fresh-cargo target/dist target/fresh-archive
+          rm -rf target/fresh-cargo target/dist target/fresh-archive target/arm64-install.sh
           mkdir -p target/fresh-cargo target/fresh-archive
-          trap 'rm -rf target/fresh-cargo target/dist target/fresh-archive' EXIT
-          CARGO_HOME="$PWD/target/fresh-cargo" sh packaging/archive.sh target/fresh-archive
-          test -f target/fresh-archive/sandyard-x86_64-linux.tar.gz
-          test -f target/fresh-archive/sandyard-x86_64-linux.tar.gz.sha256
-          (cd target/fresh-archive && sha256sum -c sandyard-x86_64-linux.tar.gz.sha256)
+          trap 'rm -rf target/fresh-cargo target/dist target/fresh-archive target/arm64-library-*' EXIT
+          archive="sandyard-$(uname -m)-linux.tar.gz"
+          trial=()
+          if [[ "$(uname -m)" == aarch64 ]]; then trial=(--arm64-trial); fi
+          CARGO_HOME="$PWD/target/fresh-cargo" sh packaging/archive.sh "${trial[@]}" target/fresh-archive
+          test -f "target/fresh-archive/$archive"
+          test -f "target/fresh-archive/$archive.sha256"
+          (cd target/fresh-archive && sha256sum -c "$archive.sha256")
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            test -f "target/fresh-archive/$archive.build-info"
+            (cd target/fresh-archive && sha256sum -c install.sh.sha256)
+            # The tests of the installer take this one. It is packaging/install.sh with Arm64 allowed.
+            install -m644 target/fresh-archive/install.sh target/arm64-install.sh
+          fi
           # The number stays the same between two releases, so the program names its source too.
-          tar -xzf target/fresh-archive/sandyard-x86_64-linux.tar.gz -C target/fresh-archive sandyard
+          tar -xzf "target/fresh-archive/$archive" -C target/fresh-archive sandyard
           source=$(sh packaging/archive.sh --source)
           version=$(target/fresh-archive/sandyard --version)
           echo "$version"
@@ -256,6 +309,10 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck packaging/install.sh packaging/archive.sh tests/bwrap.sh tests/ci/none.sh
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            export SANDYARD_TEST_INSTALLER="$PWD/target/arm64-install.sh"
+            shellcheck "$SANDYARD_TEST_INSTALLER"
+          fi
           # The only place where this file runs.
           SANDYARD_DISPOSABLE_INSTALL=1 cargo test --test install -- --show-output 2>&1 | tee target/log
           bash tests/ci/none.sh grep SKIPPED target/log
@@ -425,7 +482,7 @@ jobs:
         run: |
           set -euo pipefail
           export SANDYARD_TEST_CLAUDE="$PWD/target/claude-code/package/claude"
-          export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
+          export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/$(uname -m)-unknown-linux-musl/bin/codex"
           export SANDYARD_TEST_GROK="$PWD/target/grok/bin/grok"
           cargo test --test claude --test codex --test grok -- --show-output 2>&1 | tee target/log
           grep -F 'offline grok ok' target/log
@@ -694,7 +751,7 @@ jobs:
           "$attack_bin" --test-threads=1 --show-output 2>&1 | tee target/log
           bash tests/ci/none.sh grep SKIPPED target/log
           cargo test --features model-trial --target-dir target/trial --lib cli::tests::the_version_names_the_source_when_the_build_knows_it
-          export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
+          export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/$(uname -m)-unknown-linux-musl/bin/codex"
           cargo test --test codex -- --ignored --exact --show-output codex_welcome_screen_and_stop 2>&1 | tee target/log
           grep -F '1 passed' target/log
           bash tests/ci/none.sh grep SKIPPED target/log
@@ -912,6 +969,8 @@ jobs:
           system=$(. /etc/os-release && echo "$ID")
           ubuntu=
           if [[ "$system" == ubuntu ]]; then ubuntu=1; fi
+          pc=
+          if [[ "$(uname -m)" == x86_64 ]]; then pc=1; fi
 
           runtime="/run/user/$(id -u)"
           sudo systemd-run --unit="sandyard-check-$GITHUB_RUN_ID" -p User="$(id -un)" -p PAMName=login \
@@ -922,7 +981,8 @@ jobs:
           # The control: with everything in place, nothing fails.
           "$PWD/target/debug/sandyard" check
 
-          # Only the launcher sees the Debian fixture. Keep the Ubuntu checks as well.
+          # Only the launcher sees the Debian fixture. Keep the Ubuntu checks as well. On Arm64 Sandyard refuses
+          # Debian, see the end of this step.
           printf 'ID=debian\nVERSION_ID="13"\n' > "$trial/os-release"
           git init -q --template= -b main "$trial/project"
           git -C "$trial/project" -c user.name=Owner -c user.email=owner@example.invalid commit -q --allow-empty -m first
@@ -937,14 +997,17 @@ jobs:
           binary="$PWD/target/debug/sandyard"
           agent=("$binary" run --memory 512M --max-processes 128 --cpus 1 --time-limit 60s -- /bin/sh -c 'touch ~/ran')
           marker="$trial/.local/share/sandyard/yards/yard-1/home/ran"
-          debian "$binary" check | grep -Fx 'system: passed (debian 13 (x86_64))'
-          debian "$binary" setup | grep -Fx 'Nothing to do. Only Ubuntu needs Sandyard setup.'
-          debian "$binary" setup --remove | grep -Fx 'Nothing to do. Only Ubuntu needs Sandyard setup.'
-          debian "${agent[@]}" </dev/null
-          rm "$marker"
+          if [[ "$pc" ]]; then
+            debian "$binary" check | grep -Fx 'system: passed (debian 13 (x86_64))'
+            debian "$binary" setup | grep -Fx 'Nothing to do. Only Ubuntu needs Sandyard setup.'
+            debian "$binary" setup --remove | grep -Fx 'Nothing to do. Only Ubuntu needs Sandyard setup.'
+            debian "${agent[@]}" </dev/null
+            rm "$marker"
+          fi
           expect_both() {
             local lines=$1 reason=$2 code=0 out
             expect "$@"
+            if [[ ! "$pc" ]]; then return; fi
             expect "$@" debian
             out=$(debian "${agent[@]}" </dev/null 2>&1) || code=$?
             printf '%s\n' "$out"
@@ -1052,16 +1115,40 @@ jobs:
           expect disk-reserve 'Keep at least 1024000000 MiB' '^  Free space on this disk' \
             env XDG_CONFIG_HOME="$PWD/target/rules"
 
-          while read -r name text; do
-            printf "$text\n" > target/os-release
-            sudo mount --bind target/os-release /etc/os-release
-            expect system "Unsupported system ${name/_/ } " '^  Use Arch, Omarchy, Debian 13, Ubuntu 24\.04 or Ubuntu 26\.04 on a 64-bit PC\.$'
-            sudo umount /etc/os-release
-          done <<'END'
+          # A PC makes the other checks too. Another processor is refused before the first one.
+          refused_first() {
+            local code=0 out
+            out=$("$PWD/target/debug/sandyard" check 2>&1) || code=$?
+            printf '\n%s\n' "$out"
+            test "$code" = 1
+            test "$out" = "sandyard: refused: unsupported-system
+          Unsupported system $1 ($(uname -m)).
+          Use Ubuntu 24.04 with 4 KiB pages on 64-bit Arm64, or Arch, Omarchy, Debian 13, Ubuntu 24.04 or Ubuntu 26.04 on a 64-bit PC."
+          }
+          unsupported() {
+            local name text
+            while read -r name text; do
+              printf "$text\n" > target/os-release
+              sudo mount --bind target/os-release /etc/os-release
+              if [[ "$pc" ]]; then
+                expect system "Unsupported system ${name/_/ } " '^  Use Arch, Omarchy, Debian 13, Ubuntu 24\.04 or Ubuntu 26\.04 on a 64-bit PC\.$'
+              else
+                refused_first "${name/_/ }"
+              fi
+              sudo umount /etc/os-release
+            done
+          }
+          unsupported <<'END'
           debian_12 ID=debian\nVERSION_ID="12"
           ubuntu_26.10 ID=ubuntu\nVERSION_ID="26.10"
           another ID=another\nID_LIKE=arch
           END
+          if [[ ! "$pc" ]]; then
+            unsupported <<'END'
+          debian_13 ID=debian\nVERSION_ID="13"
+          ubuntu_26.04 ID=ubuntu\nVERSION_ID="26.04"
+          END
+          fi
 
       # This step spoils the installation, so it comes last of its group.
       - name: Check with the normal rule and a rule that grants too much
@@ -1333,7 +1420,10 @@ jobs:
           CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
         run: |
           set -euo pipefail
-          archive="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          if [[ "$(uname -m)" == aarch64 ]]; then
+            CARGO_DENY_SHA256="7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d"
+          fi
+          archive="cargo-deny-${CARGO_DENY_VERSION}-$(uname -m)-unknown-linux-musl.tar.gz"
           url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${archive}"
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
@@ -1341,7 +1431,7 @@ jobs:
             "$url" -o "$tmpdir/$archive"
           printf '%s  %s\n' "$CARGO_DENY_SHA256" "$tmpdir/$archive" | sha256sum -c -
           tar -xzf "$tmpdir/$archive" -C "$tmpdir"
-          install -m 0755 "$tmpdir/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          install -m 0755 "$tmpdir/cargo-deny-${CARGO_DENY_VERSION}-$(uname -m)-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
           cargo deny --version
           cargo deny check
 
