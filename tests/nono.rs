@@ -417,7 +417,18 @@ impl Plan<'_> {
             .collect();
         let mut add = |more: &[&str]| words.extend(more.iter().map(Into::into));
         for name in ["bin", "lib", "lib64", "sbin"] {
-            let link = fs::read_link(Path::new("/").join(name)).unwrap();
+            let link = match fs::read_link(Path::new("/").join(name)) {
+                // Ubuntu on Arm64 has no such folder. The root folder of a real yard has the link
+                // there too, and it leads nowhere.
+                Err(e)
+                    if cfg!(target_arch = "aarch64")
+                        && name == "lib64"
+                        && e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    "usr/lib64".into()
+                }
+                link => link.unwrap(),
+            };
             add(&["--symlink", link.to_str().unwrap(), &format!("/{name}")]);
         }
         for (name, value) in nono_environment() {
