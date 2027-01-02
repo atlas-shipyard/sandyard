@@ -773,7 +773,8 @@ impl<'a, W: Write> FollowState<'a, W> {
                         ..
                     }
                 );
-                if is_blocked {
+                // Only the text names a command, and the question reads every yard.
+                if is_blocked && !self.json {
                     monitor.before_advice();
                 }
                 let is_end = matches!(event, LogEvent::End { .. });
@@ -3398,6 +3399,63 @@ mod tests {
         assert!(!text.contains("sandyard allow"), "{text}");
         let why = no_command("its yard is gone or cannot be read");
         assert_eq!(text.matches(&why).count(), 1, "{text}");
+    }
+
+    /// The text can name a command for each blocked server, so the yard is asked for before each. The JSON
+    /// names none, and a run can have thousands of these lines, so there it is not asked at all.
+    #[test]
+    fn only_the_text_asks_for_the_yard_before_a_blocked_server() {
+        struct Asked(usize);
+        impl RunMonitor for Asked {
+            fn before_advice(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let blocked = |event: &LogEvent| {
+            matches!(
+                event,
+                LogEvent::Connection {
+                    decision: ConnectionDecision::Blocked,
+                    ..
+                }
+            )
+        };
+        let mut events = vec![sample_start()];
+        let all = all_valid_events();
+        for _ in 0..3 {
+            events.extend(all.iter().filter(|event| blocked(event)).cloned());
+        }
+        let expected = events.len() - 1;
+        assert!(expected >= 3, "the control");
+        events.push(dummy_end());
+        for json in [false, true] {
+            let lines = events.iter().map(|event| {
+                let mut line = serde_json::to_vec(event).unwrap();
+                line.push(b'\n');
+                line
+            });
+            let mut source = PieceReader {
+                chunks: lines.collect(),
+            };
+            let mut out = Vec::new();
+            let mut asked = Asked(0);
+            follow_source(
+                &mut source,
+                &mut out,
+                json,
+                0,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                &mut asked,
+            )
+            .unwrap();
+            assert_eq!(asked.0, if json { 0 } else { expected }, "json: {json}");
+            let out = String::from_utf8(out).unwrap();
+            if json {
+                assert_eq!(out.lines().count(), events.len(), "{out}");
+            }
+        }
     }
 
     /// The look at the output while nothing comes: the write end of a pipe says that its reader has gone

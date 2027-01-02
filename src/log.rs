@@ -1077,7 +1077,8 @@ fn open_task_output_file_with(
         // `ls --waiting` names the output of the last run of each copy, so it stays. There are only as
         // many of those as copies, and the file times would not say which one is new after the clock of
         // the computer has gone back.
-        // When a note cannot be read, nobody knows which output is named, and nothing goes this time.
+        // When a note is missing or cannot be read, nobody knows which output is named, and nothing goes
+        // this time.
         match crate::ls::last_runs_of_copies(paths) {
             Ok(named) => {
                 let kept = |run: &RunId| is_active(run) || named.contains(run);
@@ -1147,8 +1148,9 @@ fn prune_task_outputs_with(
     drop(dir_lock);
 }
 
-/// The one line when the old outputs were left, because a yard or the note of one could not be read.
-/// It names nothing of that yard: a task or a test can belong to another project.
+/// The one line when the old outputs were left, because a yard or the note of a copy could not be read, or
+/// a copy is without its note. It names nothing of that yard: a task or a test can belong to another
+/// project.
 pub(crate) const SKIPPED_CLEANUP: &str = "sandyard: warning: Sandyard could not check all yards, so it kept old outputs. Check `sandyard ls` for details.";
 
 fn prune_task_outputs_in_dir(
@@ -3965,12 +3967,13 @@ mod tests {
         assert!(there(60) && !there(1), "the others oldest first");
     }
 
-    /// When a note of a copy cannot be read, nobody knows which output the list of waiting work names, so this
-    /// time nothing is removed. The control: the same outputs with a readable note lose the oldest.
+    /// When a note of a copy cannot be read or is missing, or the one of a new copy waits for its place,
+    /// nobody knows which output the list of waiting work names, so this time nothing is removed. The
+    /// control: the same outputs with a readable note lose the oldest.
     #[test]
     fn no_output_goes_while_a_note_of_a_copy_cannot_be_read() {
         use std::os::unix::fs::PermissionsExt;
-        for readable in [true, false] {
+        for state in ["readable", "unreadable", "missing", "waiting"] {
             let case = crate::result::tests::Case::new();
             let paths = &case.paths;
             ensure_private_dir(&paths.logs_dir).unwrap();
@@ -3981,8 +3984,15 @@ mod tests {
                 fs::write(run_output_path(paths, &run), format!("output-{i}\n")).unwrap();
             }
             let note = &case.layout.copy_meta_file;
-            if !readable {
-                fs::set_permissions(note, fs::Permissions::from_mode(0o000)).unwrap();
+            match state {
+                "unreadable" => {
+                    fs::set_permissions(note, fs::Permissions::from_mode(0o000)).unwrap()
+                }
+                "missing" => fs::remove_file(note).unwrap(),
+                "waiting" => {
+                    fs::copy(note, note.with_extension("swap-1.merged")).unwrap();
+                }
+                _ => {}
             }
             let next = gen_run_id(26);
             drop(write_start_log(paths, &next, &yard));
@@ -3994,23 +4004,25 @@ mod tests {
                 |_| false,
                 &mut warn,
             );
-            fs::set_permissions(note, fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(opened.is_some());
+            if state == "unreadable" {
+                fs::set_permissions(note, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(opened.is_some(), "{state}");
             let left = (1..=26u64)
                 .filter(|i| run_output_path(paths, &gen_run_id(*i)).exists())
                 .count();
             let warned = String::from_utf8(warn).unwrap();
             let name = note.file_name().unwrap().to_str().unwrap();
-            match readable {
-                true => {
+            match state {
+                "readable" => {
                     assert_eq!(left, MAX_TASK_OUTPUT_FILES, "the control");
                     assert!(warned.is_empty(), "{warned}");
                 }
-                false => {
-                    assert_eq!(left, 26);
+                _ => {
+                    assert_eq!(left, 26, "{state}");
                     // One fixed line: no path, no name of a file and no error text of another yard.
                     let line = "sandyard: warning: Sandyard could not check all yards, so it kept old outputs. Check `sandyard ls` for details.\n";
-                    assert_eq!(warned, line);
+                    assert_eq!(warned, line, "{state}");
                     assert!(!warned.contains(name) && !warned.contains('/'), "{warned}");
                 }
             }

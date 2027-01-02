@@ -897,8 +897,8 @@ impl Copies {
     }
 }
 
-/// The last run of every copy of every yard, whose output `ls --waiting` names. Otherwise what cannot be
-/// read, a yard or the note of a copy, because then nobody knows which output is named.
+/// The last run of every copy of every yard, whose output `ls --waiting` names. Otherwise why nobody knows
+/// which output is named: a yard or the note of a copy cannot be read, or a copy does not have its note.
 pub(crate) fn last_runs_of_copies(
     paths: &SandyardPaths,
 ) -> Result<std::collections::HashSet<RunId>, String> {
@@ -923,6 +923,12 @@ pub(crate) fn last_runs_of_copies(
         let copies = read_copies(&dir, &path);
         if let Some(problem) = copies.problems.first() {
             return Err(format!("{}/{problem}", shown(&path)));
+        }
+        if !copies.is_whole {
+            return Err(format!(
+                "{}: the list of copies is incomplete",
+                shown(&path)
+            ));
         }
         runs.extend(
             copies
