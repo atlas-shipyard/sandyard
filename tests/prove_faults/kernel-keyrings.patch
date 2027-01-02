@@ -1,0 +1,13 @@
+diff --git a/src/calls.rs b/src/calls.rs
+index a4efee59..321c5c5f 100644
+--- a/src/calls.rs
++++ b/src/calls.rs
+@@ -260,7 +260,7 @@ pub const fn wall_filter(table: &Processor) -> Filter<MAX_WALL_LINES> {
+     f.push(line(EQUAL, table.native.socket, 10 + s, 0));
+     f.push(line(EQUAL, table.native.socketpair, 9 + s, 0));
+     f.push(line(AT_LEAST, table.native.add_key, 0, 13 + s));
+-    f.push(line(ABOVE, table.native.keyctl, 12 + s, 6 + s));
++    f.push(line(ABOVE, table.native.keyctl, 12 + s, 12 + s));
+     // Compat 32-bit ABI (false -> NO_KEYRING)
+     f.push(line(EQUAL, table.compat.arch, 0, 5 + s));
+     f.push(line(LOAD, 0, 0, 0));

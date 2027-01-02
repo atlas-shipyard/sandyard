@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admit;
 use crate::copy::branch_and_commit;
+use crate::delete::witness::{Claim, Owned};
 use crate::escape::{escape_untrusted, shell_name};
 use crate::folders::{
     anchor, at, child, ensure_private_dir, error, inode, mkdir, open_checked_dir, owned, pinned,
@@ -379,6 +380,8 @@ pub(crate) struct Saved {
     pub(crate) no_work: Vec<Kept>,
     /// The old copies that can hold work.
     pub(crate) old_work: Vec<Kept>,
+    /// The landings of old copies that count as saved, because a branch or tag of the owner has them.
+    pub(crate) held: Vec<Claim>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -829,39 +832,53 @@ pub(crate) fn restored_note(mut saved: CopyMetadata, mut current: CopyMetadata) 
 /// and only after the ordinary check for the commits themselves found them missing.
 /// A tag at a different commit or the same tree on an unrelated branch is no proof.
 pub(crate) fn tree_arrived(meta: &CopyMetadata) -> bool {
-    let Some(landed) = &meta.landed else {
-        return false;
-    };
-    if land::check_note(meta).is_err() {
-        return false;
-    }
+    arrived_in(meta).is_some()
+}
+
+/// The commit on a branch that has the files of the landing.
+fn arrived_in(meta: &CopyMetadata) -> Option<String> {
+    let landed = meta.landed.as_ref()?;
+    land::check_note(meta).ok()?;
     let tip = format!("{}^{{tree}}", landed.to);
     let git = || SafeGit::owner(&meta.place);
-    let Ok(tree) = git().args(["rev-parse", "--verify", &tip]).read() else {
-        return false;
-    };
+    let tree = git().args(["rev-parse", "--verify", &tip]).read().ok()?;
     let tree = tree.trim_ascii();
+    if tree.len() != 40 || !tree.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     // rev-list writes a "commit …" header and then just the tree number on its own line.
-    tree.len() == 40
-        && tree.iter().all(u8::is_ascii_hexdigit)
-        && git()
-            .args([
-                "rev-list",
-                "--format=%T",
-                "--ancestry-path",
-                "--branches",
-                "--not",
-                &landed.from,
-                "--",
-            ])
-            .read()
-            .is_ok_and(|output| output.split(|b| *b == b'\n').any(|line| line == tree))
+    let output = git()
+        .args([
+            "rev-list",
+            "--format=%T",
+            "--ancestry-path",
+            "--branches",
+            "--not",
+            &landed.from,
+            "--",
+        ])
+        .read()
+        .ok()?;
+    let mut commit = None;
+    for line in output.split(|b| *b == b'\n') {
+        if let Some(number) = line.strip_prefix(b"commit ") {
+            commit = std::str::from_utf8(number).ok();
+        } else if line == tree {
+            return commit.map(str::to_owned);
+        }
+    }
+    None
 }
 
 /// The files have not changed since the old copy was kept, but the owner's branches
 /// and tags can have moved. Ask once per worktree, then count only missing landings.
 /// The answer belongs to this look only. Never write it into the old note.
 fn lost_landings(entries: &[StoredCheckpoint]) -> BTreeMap<String, land::Gone> {
+    lost_and_held(entries).0
+}
+
+/// The same, and the commits that a branch or tag holds for the others.
+fn lost_and_held(entries: &[StoredCheckpoint]) -> (BTreeMap<String, land::Gone>, Vec<Claim>) {
     let mut groups = BTreeMap::new();
     for entry in entries {
         let meta = &entry.note.meta;
@@ -877,19 +894,31 @@ fn lost_landings(entries: &[StoredCheckpoint]) -> BTreeMap<String, land::Gone> {
         }
     }
     let mut lost = BTreeMap::new();
+    let mut held = vec![];
     for group in groups.values() {
         let missing = land::unkept(&group[0].0.note.meta, group.iter().map(|&(_, tip)| tip));
         for &(entry, tip) in group {
             let meta = &entry.note.meta;
-            if (missing.contains_key(tip) || land::check_note(meta).is_err())
-                && !(entry.note.kept.is_some() && tree_arrived(meta))
-                && let Some(gone) = land::landed_gone(meta)
-            {
-                lost.insert(entry.id.clone(), gone);
+            let there = !missing.contains_key(tip) && land::check_note(meta).is_ok();
+            let arrived = match there {
+                true => Some(tip.to_owned()),
+                false => entry.note.kept.as_ref().and_then(|_| arrived_in(meta)),
+            };
+            let owned = Owned {
+                landed: arrived.into_iter().collect(),
+                ..Owned::default()
+            };
+            match Claim::all(meta, &owned) {
+                Ok(claims) if !claims.is_empty() => held.extend(claims),
+                _ => {
+                    if let Some(gone) = land::landed_gone(meta) {
+                        lost.insert(entry.id.clone(), gone);
+                    }
+                }
             }
         }
     }
-    lost
+    (lost, held)
 }
 
 /// Everything that is saved in a yard. Report lost landings separately so that
@@ -911,9 +940,11 @@ pub(crate) fn checkpoint_summary(
         newest: None,
         no_work: vec![],
         old_work: vec![],
+        held: vec![],
     };
     let entries = list_checkpoints(&checkpoints_fd, &checkpoints_path)?;
-    let lost = lost_landings(&entries);
+    let (lost, held) = lost_and_held(&entries);
+    saved.held = held;
     for StoredCheckpoint { id, mut note } in entries {
         saved.all += 1;
         // As for the live copy, the owner can delete a yard after removing its
@@ -934,6 +965,24 @@ pub(crate) fn checkpoint_summary(
                 "Checkpoint"
             };
             *advice += &format!(" {kind} {id} records {}.", gone.advice());
+        }
+        // What you gave to an old copy can be its last copy, as for the present one. `delete` asks
+        // about each right before the yard goes, see `delete::witness`. A worktree without its
+        // `.git` asks nothing: the folder is gone, empty, or its Git has moved away. One whose
+        // `.git` is there and does not answer keeps the yard, and so does any other error.
+        let gone = note.meta.place.worktree.join(".git").symlink_metadata();
+        let gone = gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        if let Some(holds) = note.kept.as_mut().filter(|_| !gone) {
+            let meta = &note.meta;
+            let given = meta.given.iter().chain(&meta.offers);
+            let owned = Owned {
+                delivered: given.filter(|c| **c != meta.base_commit).cloned().collect(),
+                ..Owned::default()
+            };
+            match Claim::all(meta, &owned) {
+                Ok(claims) => saved.held.extend(claims),
+                Err(_) => holds.work.push("a delivery to check".into()),
+            }
         }
         match Kept::of(id.clone(), &note) {
             // Such files do not stop the deletion of the agent's present copy either.
@@ -2345,7 +2394,7 @@ pub(crate) fn duplicate_with_reserve(
             Action::Undo => "The checkpoint could not be duplicated into a fresh copy.",
             Action::Test => "A folder of the yard could not be duplicated for the test.",
         };
-        let detail = escape_untrusted(output.stderr.trim_ascii(), 1000);
+        let detail = crate::report::said_by_git(&output.stderr, 1000);
         let message = if detail.is_empty() {
             what.to_owned()
         } else {
@@ -3571,6 +3620,16 @@ pub(crate) mod tests {
         let base = git(owner, &["rev-parse", "HEAD"]);
         let (tip, _) = rewritten_landing(&case, 1, "change");
         let tree = git(owner, &["rev-parse", &format!("{tip}^{{tree}}")]);
+        // What holds it must still hold it when the yard goes, see `delete::witness`.
+        let held = |commit: Option<&str>| {
+            let saved = checkpoint_summary(&case.spec.layout, &mut String::new());
+            let held = saved.unwrap().unwrap().held;
+            let held: Vec<_> = held
+                .iter()
+                .map(|claim| (&*claim.commit, claim.landed))
+                .collect();
+            assert_eq!(held, Vec::from_iter(commit.map(|commit| (commit, true))));
+        };
         let lost = || {
             let mut advice = String::new();
             let saved = checkpoint_summary(&case.spec.layout, &mut advice)
@@ -3584,6 +3643,7 @@ pub(crate) mod tests {
             !advice.is_empty()
         };
         assert!(lost());
+        held(None);
         let unrelated = git(owner, &["commit-tree", &tree, "-m", "Orphan"]);
         git(owner, &["branch", "unrelated", &unrelated]);
         assert!(lost());
@@ -3595,10 +3655,12 @@ pub(crate) mod tests {
         assert!(lost());
         git(owner, &["branch", "other", &same]);
         assert!(!lost());
+        held(Some(&same));
         git(owner, &["branch", "-D", "other"]);
         assert!(lost());
         git(owner, &["tag", "original", &tip]);
         assert!(!lost());
+        held(Some(&tip));
     }
 
     #[test]

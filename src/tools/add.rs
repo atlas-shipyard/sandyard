@@ -13,15 +13,16 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
-use super::{Owner, unknown, validate_tool_dirs};
+use super::{Owner, refuse_tools_in_the_project, unknown, validate_tool_dirs};
 use crate::escape::{escape_untrusted, is_plain_name, shell_name};
 use crate::folders::refuse;
-use crate::presets::{agent_program, get_preset, way_to};
+use crate::presets::{agent_program, find_agent_program, get_preset, way_to};
 use crate::project_settings::{PromptIo, confirm_prompt};
 use crate::rules::{add_global_tool_dirs, load_rules_of_the_files};
 use crate::types::{
     CheckedDir, PresetKind, Refusal, RefusalKind, SandyardPaths, SandyardResult, shown_path,
 };
+use crate::yards::identify_project_to_use;
 
 /// How many names of a folder the question shows.
 const MAX_NAMES: usize = 10;
@@ -256,10 +257,10 @@ fn agents(
     new: &[CheckedDir],
     warnings: &mut String,
 ) -> SandyardResult<Vec<String>> {
-    let all: Vec<_> = (listed.iter().chain(new))
+    let all_paths: Vec<_> = (listed.iter().chain(new))
         .map(|dir| dir.path().to_owned())
         .collect();
-    let all = validate_tool_dirs(&all, owner)?;
+    let all = validate_tool_dirs(&all_paths, owner)?;
     let mut notes = Vec::new();
     for &kind in PresetKind::value_variants() {
         let preset = get_preset(kind)?;
@@ -275,9 +276,17 @@ fn agents(
                 .filter(|project| !new.iter().any(|dir| dir.path().starts_with(project)))
                 .collect();
             for project in projects {
+                // The same steps as a start in this project, so that the words are true.
+                let start = identify_project_to_use(&owner.paths, project).and_then(|id| {
+                    let there = Owner::from_env(&owner.paths)?.starting_in(&id);
+                    refuse_tools_in_the_project(&all, &there)?;
+                    let search = std::env::var_os("PATH");
+                    find_agent_program(&preset, &all, &there, search.as_deref())
+                });
+                let does = if start.is_err() { "refuses" } else { "warns" };
                 *warnings += &format!(
                     "\nWARNING: {then:?} leads into the Git project {project:?}. `sandyard run {kind}` \
-                     refuses there, and work of an agent that you land there could put another program \
+                     {does} there, and work of an agent that you land there could put another program \
                      in its place for the yards of all other projects.\n"
                 );
             }
@@ -318,7 +327,7 @@ pub(crate) fn command(dirs: &[PathBuf], way: &[PathBuf], owner: &Owner) -> Optio
 /// The Git projects that a folder is or lies in: worktrees, and Git folders of another name. The home,
 /// and what is above it, does not count: many owners keep their settings in such a one. A place that
 /// cannot be looked at counts.
-fn projects_around<'a>(dir: &'a Path, home: &'a Path) -> impl Iterator<Item = &'a Path> {
+pub(crate) fn projects_around<'a>(dir: &'a Path, home: &'a Path) -> impl Iterator<Item = &'a Path> {
     let has = |dir: &Path, name: &str| {
         let there = dir.join(name).symlink_metadata();
         !there.is_err_and(|e| e.kind() == ErrorKind::NotFound)

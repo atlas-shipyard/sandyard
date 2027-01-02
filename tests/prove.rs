@@ -1393,6 +1393,78 @@ fn a_broken_control_or_a_missing_wall_is_never_held() {
     assert_eq!(counts.len(), 1, "{counts:?}");
 }
 
+#[cfg(debug_assertions)]
+const QUIET: &str = "Try again when the computer is quiet.";
+
+/// A whole try with this plan, which is about these three attempts. All others say what they always say.
+#[cfg(debug_assertions)]
+#[track_caller]
+fn with_this_plan(
+    plan: &str,
+    memory: (&str, &str),
+    time: (&str, &str),
+    filter: (&str, &str),
+) -> bool {
+    let Some(owner) = Owner::new() else {
+        return false;
+    };
+    const IN_THE_SECOND: [&str; 4] = ["stop", "exec-ends", "published-server", "published-ports"];
+    fs::write(owner.base.join("fail"), plan).unwrap();
+    let (code, value) = answer(&owner);
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{plan}: {value}");
+    assert_eq!(value["error"]["code"], "failed-proof", "{plan}");
+    let results = results(&value["data"]);
+    for (name, _) in ATTEMPTS {
+        let (word, reason) = match name {
+            "memory" => memory,
+            "processor-and-time" => time,
+            "filter-dies" => filter,
+            _ if memory.0 != "held" && IN_THE_SECOND.contains(&name) => ("invalid", ""),
+            _ => ("held", ""),
+        };
+        assert_eq!(results[name].0, word, "{name}, {plan}: {results:?}");
+        assert!(
+            results[name].1.contains(reason),
+            "{name}, {plan}: {results:?}"
+        );
+    }
+    nothing_is_left(&owner);
+    true
+}
+
+/// On a slow computer `sandyard run` can end long after its yard. That is no work in the yard. The
+/// second yard that ends beside it still counts.
+#[cfg(debug_assertions)]
+#[test]
+fn a_slow_launcher_is_no_open_wall() {
+    let _turn = turn();
+    let _ = with_this_plan(
+        "prove a slow launcher\nprove the second yard dies",
+        ("not held", "Seen for: an end of the second yard."),
+        ("held", "ended when it was over"),
+        ("held", "ended when this command killed its filter"),
+    ) && with_this_plan(
+        "prove a stuck launcher",
+        ("held", ""),
+        ("invalid", QUIET),
+        ("invalid", QUIET),
+    );
+}
+
+/// A yard that works on without its filter is never hidden by what else ends meanwhile: the yard
+/// beside it, whose time is over after some seconds, and the second yard at its own time limit.
+#[cfg(debug_assertions)]
+#[test]
+fn work_without_a_wall_is_seen_on_a_slow_computer_too() {
+    let _turn = turn();
+    with_this_plan(
+        "prove a slow first yard\nprove the filter lives",
+        ("invalid", QUIET),
+        ("held", ""),
+        ("not held", "Seen for: work without the filter."),
+    );
+}
+
 /// The answer with the server of ci.yml, which stands for one on the internet.
 #[track_caller]
 fn answer_with(owner: &Owner, name: &str) -> (Option<i32>, Value) {

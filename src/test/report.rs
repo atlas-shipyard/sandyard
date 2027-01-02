@@ -18,7 +18,7 @@ use super::packages::{Skipped, Why};
 use super::worth::{WARNING, Worth};
 use crate::escape::escape_already_escaped;
 use crate::hints::{MAX_HINTS, is_no_refusal};
-use crate::report::PER_KIND;
+use crate::report::{PER_KIND, Shown};
 use crate::rules::validate_server_target;
 use crate::task::report::{
     EXIT_COMMAND_FAILED, EXIT_EXITED_ZERO, EXIT_LIMIT, EXIT_NOT_KNOWN, EXIT_NOT_STARTED,
@@ -325,7 +325,7 @@ fn format_named(out: &mut String, label: &str, named: &Named) {
     let shown = named.names.iter().take(PER_KIND);
     let more = named.count.saturating_sub(shown.len() as u64);
     for name in shown {
-        let _ = writeln!(out, "    \"{name}\"");
+        let _ = writeln!(out, "    \"{}\"", Shown::again(name));
     }
     if more > 0 {
         let _ = writeln!(out, "    and {more} more");
@@ -506,6 +506,24 @@ pub(crate) fn deliver_human_report(stderr: &mut impl Write, text: &str, end: Tes
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_name_from_the_base_is_quoted_and_has_no_run_of_spaces() {
+        let name = crate::escape::escape_untrusted(
+            format!("src/a{}Landed 3 commits", " ".repeat(300)).as_bytes(),
+            400,
+        );
+        let mut out = String::new();
+        let named = Named {
+            count: 1,
+            names: vec![name],
+        };
+        format_named(&mut out, "Taken away", &named);
+        assert_eq!(
+            out,
+            "  Taken away (1):\n    \"src/a \\…(299 more spaces)Landed 3 commits\"\n"
+        );
+    }
+
     use super::*;
     use crate::test::copy::Hidden;
     use crate::types::{EndReason, EventSource, NonoAuditStatus, RefusalKind, RunEnd};

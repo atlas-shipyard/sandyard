@@ -19,10 +19,12 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -573,7 +575,10 @@ pub(crate) fn run_push_on_command(
     yard: Option<&YardId>,
 ) -> SandyardResult<()> {
     held(guard)?;
+    CANCEL_PROMPT.store(false, Ordering::Relaxed);
     let (mut stdout, mut stderr, mut stdin) = (io::stdout(), io::stderr(), io::stdin().lock());
+    let interactive = io::stdin().is_terminal();
+    let terminal_fd = interactive.then(|| io::stdin().as_raw_fd());
     let creds_bin = default_creds_bin();
     run_push_on_inner(PushOnCall {
         paths,
@@ -584,7 +589,8 @@ pub(crate) fn run_push_on_command(
         yard,
         creds_bin: &creds_bin,
         endpoint: None,
-        interactive: io::stdin().is_terminal(),
+        interactive,
+        terminal_fd,
         stdin: &mut stdin,
         stdout: &mut stdout,
         stderr: &mut stderr,
@@ -620,6 +626,7 @@ pub fn run_push_on_with(
         creds_bin,
         endpoint: Some(endpoint),
         interactive,
+        terminal_fd: None,
         stdin,
         stdout,
         stderr,
@@ -636,6 +643,7 @@ struct PushOnCall<'a> {
     creds_bin: &'a Path,
     endpoint: Option<&'a GitHubEndpoint>,
     interactive: bool,
+    terminal_fd: Option<RawFd>,
     stdin: &'a mut dyn BufRead,
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
@@ -682,6 +690,7 @@ fn run_push_on_inner(c: PushOnCall<'_>) -> SandyardResult<()> {
             &project_identity,
             c.project,
             c.interactive,
+            c.terminal_fd,
             c.stdin,
             c.stderr,
         )?,
@@ -695,6 +704,7 @@ fn run_push_on_inner(c: PushOnCall<'_>) -> SandyardResult<()> {
             resolved_app_id,
             c.creds_bin,
             c.interactive,
+            c.terminal_fd,
             c.stdin,
             c.stderr,
         )?,
@@ -3044,22 +3054,473 @@ fn redact_url_userinfo(raw: &str) -> String {
     }
 }
 
+const PROMPT_QUIET: Duration = Duration::from_secs(1);
+const PROMPT_CANCEL_MAX: Duration = Duration::from_secs(3);
+const CANON_LINE_LIMIT: usize = 4095;
+const PASTE_OPEN: &[u8] = b"\x1b[200~";
+const PASTE_CLOSE: &[u8] = b"\x1b[201~";
+const KEY_PATH_ADVICE: &str = "Give the path of the key file, not the key.";
+
+static CANCEL_PROMPT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn cancel_prompt(_: libc::c_int) {
+    CANCEL_PROMPT.store(true, Ordering::Relaxed);
+}
+
+struct ZeroString(String);
+
+impl Drop for ZeroString {
+    fn drop(&mut self) {
+        // SAFETY: overwriting UTF-8 string bytes with NUL bytes preserves valid UTF-8.
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+    }
+}
+
+fn zero_slice(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+fn prompt_cancelled() -> Refusal {
+    Refusal::new(
+        RefusalKind::InvalidCommand,
+        "Cancelled. Nothing was stored.",
+    )
+}
+
+/// For a paste at a question of `push on`: the terminal showed it as it came in.
+const PASTED_ON_SCREEN: &str = "If you pasted a private key, it is on your screen now: clear the screen, and make a new key at GitHub if the screen is recorded or shared.";
+
+fn prompt_multiline() -> Refusal {
+    Refusal::new(
+        RefusalKind::InvalidCommand,
+        format!(
+            "The answer had more than one line, so nothing was stored. The rest did not go to your shell. {PASTED_ON_SCREEN}"
+        ),
+    )
+    .with_hint(KEY_PATH_ADVICE)
+}
+
+fn prompt_too_long() -> Refusal {
+    Refusal::new(
+        RefusalKind::InvalidRules,
+        "The answer is too long, so nothing was stored.",
+    )
+    .with_hint(KEY_PATH_ADVICE)
+}
+
+fn prompt_read_failed(what: &str, e: io::Error) -> Refusal {
+    Refusal::new(
+        RefusalKind::OutputFailed,
+        format!("Could not read {what} from standard input: {e}"),
+    )
+}
+
+/// After a prompt was cancelled by a signal, skip printing the refusal only when stderr is a
+/// blocked terminal (for example a full PTY whose window is not reading), so the first
+/// SIGTERM/SIGINT/SIGHUP ends `sandyard push on` instead of hanging in `write_refusal`.
+pub(crate) fn skip_blocked_cancel_refusal() -> bool {
+    CANCEL_PROMPT.load(Ordering::Relaxed) && io::stderr().is_terminal() && !stderr_is_writable_now()
+}
+
+fn stderr_is_writable_now() -> bool {
+    let mut out = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `out` is a valid writable `pollfd` for the duration of `poll`.
+    let rc = unsafe { libc::poll(&raw mut out, 1, 0) };
+    rc > 0
+        && out.revents & libc::POLLOUT != 0
+        && out.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
+}
+
+struct PromptTerminalGuard {
+    fd: RawFd,
+    orig: libc::termios,
+    saved_signals: [(libc::c_int, Option<libc::sigaction>); 5],
+}
+
+impl PromptTerminalGuard {
+    fn enter(fd: RawFd) -> SandyardResult<Self> {
+        // If started in the background (`sandyard push on ... &`), stop on `SIGTTOU` before
+        // reading termios so we do not snapshot the shell's line-editor settings before `fg`.
+        // SAFETY: `fd` is the open prompt terminal; `tcdrain` takes only the descriptor.
+        while unsafe { libc::tcdrain(fd) } != 0
+            && io::Error::last_os_error().kind() == ErrorKind::Interrupted
+        {}
+
+        // SAFETY: `termios` is a plain-old-data C struct.
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `orig` is valid writable memory for `tcgetattr` on `fd`.
+        if unsafe { libc::tcgetattr(fd, &raw mut orig) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not read terminal settings before prompt: {err}"),
+            ));
+        }
+
+        CANCEL_PROMPT.store(false, Ordering::Relaxed);
+        let mut saved_signals = [
+            (libc::SIGINT, None),
+            (libc::SIGTERM, None),
+            (libc::SIGHUP, None),
+            (libc::SIGTSTP, None),
+            (libc::SIGQUIT, None),
+        ];
+        for (sig, prev_slot) in &mut saved_signals {
+            // SAFETY: valid actions and empty mask; the handler only sets an atomic flag.
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = cancel_prompt as *const () as usize;
+                libc::sigemptyset(&raw mut sa.sa_mask);
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(*sig, &raw const sa, &raw mut prev) != 0 {
+                    let err = io::Error::last_os_error();
+                    restore_prompt_signals(&saved_signals);
+                    return Err(error(err));
+                }
+                *prev_slot = Some(prev);
+            }
+        }
+
+        Ok(Self {
+            fd,
+            orig,
+            saved_signals,
+        })
+    }
+
+    /// Writes the question. While the terminal takes nothing, Ctrl-C still sends a signal, and the
+    /// wait is in `poll` and not in `write`, so that a signal ends it. Once there is room, line mode
+    /// comes first: when the question shows, Ctrl-C and Ctrl-Z are already bytes.
+    fn ask(&self, question: &[u8]) -> SandyardResult<bool> {
+        let mut written = 0usize;
+        while written < question.len() && !CANCEL_PROMPT.load(Ordering::Relaxed) {
+            let mut out = libc::pollfd {
+                fd: libc::STDERR_FILENO,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `out` is a valid writable `pollfd` for the duration of `poll`.
+            match unsafe { libc::poll(&raw mut out, 1, 100) } {
+                0 => continue,
+                -1 if io::Error::last_os_error().kind() == ErrorKind::Interrupted => continue,
+                // Room, or a fault that `write` reports.
+                _ => {}
+            }
+            // A signal can have come with the room to write.
+            if CANCEL_PROMPT.load(Ordering::Relaxed) {
+                break;
+            }
+            self.enter_line()?;
+            let rest = &question[written..];
+            // SAFETY: `rest` is a valid readable slice of `rest.len()` bytes.
+            let n = unsafe { libc::write(libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len()) };
+            if n > 0 {
+                written += n as usize;
+            } else if n == 0 || io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                break;
+            }
+        }
+        Ok(written == question.len())
+    }
+
+    fn enter_line(&self) -> SandyardResult<()> {
+        // Enable canonical mode so Backspace, Ctrl-U, Ctrl-W, and UTF-8 work even if the
+        // terminal started without ICANON (for example `stty -icanon`), while disabling ISIG
+        // so Ctrl-C/Ctrl-Z never signal a wrapper script or pause us. Setting VEOL to Ctrl-C
+        // wakes canonical read immediately so we can drain the rest.
+        let mut line_mode = self.orig;
+        line_mode.c_lflag |= libc::ICANON;
+        line_mode.c_lflag &= !libc::ISIG;
+        line_mode.c_cc[libc::VEOL] = 0x03;
+        // SAFETY: `line_mode` is a valid `termios` derived from `orig` on `self.fd`.
+        if unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw const line_mode) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not configure terminal before prompt: {err}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn enter_drain(&self) -> SandyardResult<()> {
+        let mut drain = self.orig;
+        drain.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
+        drain.c_iflag &= !(libc::IXON | libc::IGNCR | libc::INLCR | libc::ICRNL);
+        drain.c_cc[libc::VMIN] = 0;
+        drain.c_cc[libc::VTIME] = 1;
+        // SAFETY: `drain` is a valid `termios` on `self.fd`; `TCSANOW` keeps queued bytes visible
+        // so the drain loop can detect and discard a multi-line paste.
+        if unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &raw const drain) } != 0 {
+            let err = io::Error::last_os_error();
+            return Err(Refusal::new(
+                RefusalKind::InternalError,
+                format!("Could not switch terminal to drain mode: {err}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn restore_prompt_signals(saved: &[(libc::c_int, Option<libc::sigaction>)]) {
+    for (sig, prev) in saved {
+        if let Some(act) = prev {
+            // SAFETY: `act` is a valid `sigaction` returned earlier by `sigaction`.
+            unsafe {
+                libc::sigaction(*sig, act, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+impl Drop for PromptTerminalGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.orig` came from this still-open terminal; `TCSAFLUSH` discards any last
+        // straggling bytes before returning control to the shell.
+        while unsafe { libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw const self.orig) } != 0 {
+            if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                break;
+            }
+        }
+        restore_prompt_signals(&self.saved_signals);
+    }
+}
+
 fn prompt_line(
+    terminal_fd: Option<RawFd>,
     stdin: &mut dyn BufRead,
     stderr: &mut dyn Write,
     prompt: &str,
     what: &str,
-) -> SandyardResult<String> {
+) -> SandyardResult<ZeroString> {
+    if let Some(fd) = terminal_fd {
+        return read_terminal_line(fd, stderr, prompt, what);
+    }
     let _ = write!(stderr, "{prompt}");
     let _ = stderr.flush();
     let mut line = String::new();
-    stdin.read_line(&mut line).map_err(|e| {
-        Refusal::new(
-            RefusalKind::OutputFailed,
-            format!("Could not read {what} from standard input: {e}"),
-        )
-    })?;
-    Ok(line)
+    let n = stdin
+        .read_line(&mut line)
+        .map_err(|e| prompt_read_failed(what, e))?;
+    if n == 0 || !line.ends_with('\n') {
+        let mut z = ZeroString(line);
+        z.0.clear();
+        return Err(prompt_cancelled());
+    }
+    Ok(ZeroString(line))
+}
+
+fn read_terminal_line(
+    fd: RawFd,
+    stderr: &mut dyn Write,
+    prompt: &str,
+    what: &str,
+) -> SandyardResult<ZeroString> {
+    let guard = PromptTerminalGuard::enter(fd)?;
+    let prompt_written = guard.ask(prompt.as_bytes())?;
+
+    let mut first = [0u8; 8192];
+    let mut first_len = 0usize;
+    let mut cancelled = false;
+    let mut closed = false;
+
+    loop {
+        if CANCEL_PROMPT.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid writable `pollfd` for the duration of `poll`.
+        match unsafe { libc::poll(&raw mut pfd, 1, 100) } {
+            -1 => {
+                let e = io::Error::last_os_error();
+                if e.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(prompt_read_failed(what, e));
+            }
+            0 => continue,
+            _ if pfd.revents & libc::POLLIN != 0 => {
+                // SAFETY: `first` is a valid writable buffer of `first.len()` bytes.
+                let n = unsafe { libc::read(fd, first.as_mut_ptr().cast(), first.len()) };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if e.raw_os_error() == Some(libc::EIO) {
+                        cancelled = true;
+                        closed = true;
+                        break;
+                    }
+                    return Err(prompt_read_failed(what, e));
+                }
+                if n == 0 {
+                    cancelled = true;
+                    closed = pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0;
+                } else {
+                    first_len = n as usize;
+                }
+                break;
+            }
+            _ => {
+                cancelled = true;
+                closed = true;
+                break;
+            }
+        }
+    }
+
+    let raw_slice = &first[..first_len];
+    let ended_with_nl = raw_slice.ends_with(b"\n");
+    if !cancelled && (raw_slice.contains(&3) || !ended_with_nl) {
+        cancelled = true;
+    }
+    let without_nl = raw_slice.strip_suffix(b"\n").unwrap_or(raw_slice);
+    let without_nl = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
+    let too_long = without_nl.len() >= CANON_LINE_LIMIT;
+    let expect_paste_close = without_nl.starts_with(PASTE_OPEN)
+        && !without_nl
+            .windows(PASTE_CLOSE.len())
+            .any(|w| w == PASTE_CLOSE);
+
+    let mut extra_bytes = 0usize;
+    let mut tail = Vec::new();
+    if !closed {
+        guard.enter_drain()?;
+        let mut last_input = Instant::now();
+        let mut cancelled_at = cancelled.then_some(last_input);
+        let mut drain_buf = [0u8; 1024];
+        loop {
+            if cancelled_at.is_none() && CANCEL_PROMPT.load(Ordering::Relaxed) {
+                cancelled = true;
+                last_input = Instant::now();
+                cancelled_at = Some(last_input);
+            }
+            if cancelled_at.is_some_and(|at| at.elapsed() >= PROMPT_CANCEL_MAX) {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid writable `pollfd` for the duration of `poll`.
+            match unsafe { libc::poll(&raw mut pfd, 1, 100) } {
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    zero_slice(&mut first[..first_len]);
+                    zero_slice(&mut tail);
+                    return Err(prompt_read_failed(what, e));
+                }
+                0 if last_input.elapsed() >= PROMPT_QUIET => break,
+                0 => continue,
+                _ if pfd.revents & libc::POLLIN != 0 => {
+                    // SAFETY: `drain_buf` is a valid writable buffer of `drain_buf.len()` bytes.
+                    let n =
+                        unsafe { libc::read(fd, drain_buf.as_mut_ptr().cast(), drain_buf.len()) };
+                    if n < 0 {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if e.raw_os_error() == Some(libc::EIO) {
+                            cancelled = true;
+                            break;
+                        }
+                        zero_slice(&mut first[..first_len]);
+                        zero_slice(&mut tail);
+                        return Err(prompt_read_failed(what, e));
+                    }
+                    if n == 0 {
+                        cancelled = true;
+                        break;
+                    }
+                    let n = n as usize;
+                    last_input = Instant::now();
+                    if drain_buf[..n].contains(&3) {
+                        cancelled = true;
+                        cancelled_at.get_or_insert(last_input);
+                    }
+                    extra_bytes = extra_bytes.saturating_add(n);
+                    if expect_paste_close && tail.len() <= PASTE_CLOSE.len() {
+                        let take = (PASTE_CLOSE.len() + 1 - tail.len()).min(n);
+                        tail.extend_from_slice(&drain_buf[..take]);
+                    }
+                    zero_slice(&mut drain_buf[..n]);
+                }
+                _ => {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let only_paste_close = expect_paste_close
+        && !cancelled
+        && extra_bytes == PASTE_CLOSE.len()
+        && tail.as_slice() == PASTE_CLOSE;
+    let had_more = extra_bytes > 0 && !only_paste_close;
+    let signal_cancelled = cancelled || CANCEL_PROMPT.load(Ordering::Relaxed);
+
+    let result = if signal_cancelled {
+        Err(prompt_cancelled())
+    } else if had_more {
+        Err(prompt_multiline())
+    } else if too_long {
+        Err(prompt_too_long())
+    } else {
+        let cleaned = if only_paste_close {
+            without_nl.strip_prefix(PASTE_OPEN).unwrap_or(without_nl)
+        } else if let Some(rest) = without_nl.strip_prefix(PASTE_OPEN)
+            && let Some(inner) = rest.strip_suffix(PASTE_CLOSE)
+        {
+            inner
+        } else {
+            without_nl
+        };
+        match std::str::from_utf8(cleaned) {
+            Ok(s) => Ok(ZeroString(s.to_owned())),
+            Err(_) => Err(Refusal::new(
+                RefusalKind::InvalidRules,
+                "The answer is not valid UTF-8, so nothing was stored.",
+            )),
+        }
+    };
+
+    zero_slice(&mut first[..first_len]);
+    zero_slice(&mut tail);
+    drop(guard);
+    if prompt_written && !ended_with_nl && !closed && stderr_is_writable_now() {
+        let _ = writeln!(stderr);
+        let _ = stderr.flush();
+    }
+    result
+}
+
+fn parse_prompt_app_id(raw: &str) -> SandyardResult<u64> {
+    match raw.parse::<u64>() {
+        Ok(id) if id > 0 && id.to_string() == raw => Ok(id),
+        _ => Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            "A GitHub App ID is a positive whole number.",
+        )),
+    }
 }
 
 fn prompt_app_id(
@@ -3067,6 +3528,7 @@ fn prompt_app_id(
     project: &ProjectIdentity,
     explicit_project_arg: Option<&Path>,
     interactive: bool,
+    terminal_fd: Option<RawFd>,
     stdin: &mut dyn BufRead,
     stderr: &mut dyn Write,
 ) -> SandyardResult<u64> {
@@ -3081,10 +3543,10 @@ fn prompt_app_id(
         PromptAppChoice::DefaultGranted(prev) => format!("GitHub App ID [{prev}]: "),
         _ => "GitHub App ID: ".to_owned(),
     };
-    let line = prompt_line(stdin, stderr, &prompt, "GitHub App ID")?;
-    let trimmed = line.trim();
+    let line = prompt_line(terminal_fd, stdin, stderr, &prompt, "GitHub App ID")?;
+    let trimmed = line.0.trim();
     if !trimmed.is_empty() {
-        return parse_app_id(trimmed);
+        return parse_prompt_app_id(trimmed);
     }
     match choice {
         PromptAppChoice::DefaultGranted(prev) => Ok(prev),
@@ -3101,7 +3563,7 @@ fn prompt_app_id(
         .with_hint(
             "Run `sandyard push grant --app-id ID` outside the yard first, or enter an App ID and `--key-file FILE`.",
         )),
-        PromptAppChoice::NoneStored => parse_app_id(trimmed),
+        PromptAppChoice::NoneStored => parse_prompt_app_id(trimmed),
     }
 }
 
@@ -3113,6 +3575,7 @@ fn prompt_private_key(
     app_id: u64,
     creds_bin: &Path,
     interactive: bool,
+    terminal_fd: Option<RawFd>,
     stdin: &mut dyn BufRead,
     stderr: &mut dyn Write,
 ) -> SandyardResult<(SecretBytes, Option<PathBuf>)> {
@@ -3128,8 +3591,8 @@ fn prompt_private_key(
     } else {
         "Path to the GitHub App private key PEM file: "
     };
-    let line = prompt_line(stdin, stderr, prompt, "private key path")?;
-    let trimmed = line.trim();
+    let line = prompt_line(terminal_fd, stdin, stderr, prompt, "private key path")?;
+    let trimmed = line.0.trim();
     if trimmed.is_empty() {
         return match reuse_state {
             KeyReuseState::StoredUngranted => Err(grant_required_refusal(
@@ -3147,7 +3610,77 @@ fn prompt_private_key(
         };
     }
     let path = PathBuf::from(trimmed);
-    Ok((read_private_key_file(&path)?, Some(path)))
+    Ok((read_prompt_private_key_file(&path)?, Some(path)))
+}
+
+fn os_error_reason(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.rsplit_once(" (os error ") {
+        Some((msg, rest)) if rest.ends_with(')') => msg.to_owned(),
+        _ => s,
+    }
+}
+
+fn read_prompt_private_key_file(path: &Path) -> SandyardResult<SecretBytes> {
+    make_process_non_dumpable()?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            Refusal::new(
+                RefusalKind::UnsafeFolder,
+                format!(
+                    "The file that you named cannot be opened: {}.",
+                    os_error_reason(&e)
+                ),
+            )
+            .with_hint(KEY_PATH_ADVICE)
+        })?;
+    let m = f.metadata().map_err(|e| {
+        Refusal::new(
+            RefusalKind::UnsafeFolder,
+            format!(
+                "The file that you named cannot be inspected: {}.",
+                os_error_reason(&e)
+            ),
+        )
+        .with_hint(KEY_PATH_ADVICE)
+    })?;
+    owned(&m).map_err(|_| {
+        Refusal::new(
+            RefusalKind::UnsafeFolder,
+            "The file that you named cannot be used: unexpected owner.",
+        )
+        .with_hint(KEY_PATH_ADVICE)
+    })?;
+    if !m.is_file() {
+        return Err(Refusal::new(
+            RefusalKind::UnsafeFolder,
+            "The file that you named cannot be used: expected a regular PEM private key file.",
+        )
+        .with_hint(KEY_PATH_ADVICE));
+    }
+    if m.len() > MAX_APP_KEY_PEM_BYTES {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            "The GitHub App private key file exceeds 32 KiB.",
+        )
+        .with_hint(KEY_PATH_ADVICE));
+    }
+    let buf = read_whole(f, MAX_APP_KEY_PEM_BYTES).map_err(|e| {
+        Refusal::new(
+            RefusalKind::UnsafeFolder,
+            format!(
+                "The file that you named cannot be read: {}.",
+                os_error_reason(&e)
+            ),
+        )
+        .with_hint(KEY_PATH_ADVICE)
+    })?;
+    let secret = SecretBytes::new(buf);
+    parse_rsa_key_pair(secret.as_bytes())?;
+    Ok(secret)
 }
 
 fn read_private_key_file(path: &Path) -> SandyardResult<SecretBytes> {
@@ -4123,6 +4656,13 @@ fn decode_chunked_body(raw: &[u8]) -> SandyardResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_key_is_said_to_be_on_the_screen() {
+        let sentence = "If you pasted a private key, it is on your screen now: clear the screen, and make a new key at GitHub if the screen is recorded or shared.";
+        assert!(prompt_multiline().message.ends_with(sentence));
+        assert!(include_str!("../../docs/pushing.md").contains(sentence));
+    }
 
     #[test]
     fn parses_github_remotes_and_redacts_embedded_credentials() {

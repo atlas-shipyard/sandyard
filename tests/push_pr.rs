@@ -1783,7 +1783,8 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
     assert!(resp.starts_with("HTTP/1.1 201 Created\r\n"), "{resp}");
     let rendered = render_log(&events);
     assert!(
-        rendered.contains("pull   opened: acme/widget, branch agent/yard-1/uncertain, number 77."),
+        rendered
+            .contains("pull   opened: acme/widget, branch \"agent/yard-1/uncertain\", number 77."),
         "expected opened log line, got: {rendered}"
     );
     assert!(
@@ -1831,7 +1832,7 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
         let rendered = render_log(&events);
         assert!(
             rendered.contains(
-                "pull   REFUSED: acme/widget, branch agent/yard-1/uncertain. Why: github-request-failed."
+                "pull   REFUSED: acme/widget, branch \"agent/yard-1/uncertain\". Why: github-request-failed."
             ),
             "{label} log text: {rendered}"
         );
@@ -1900,7 +1901,7 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
         let rendered = render_log(&events);
         assert!(
             rendered.contains(
-                "pull   REFUSED: acme/widget, branch agent/yard-1/uncertain. Why: github-request-failed."
+                "pull   REFUSED: acme/widget, branch \"agent/yard-1/uncertain\". Why: github-request-failed."
             ),
             "conn-refused-on-post log text: {rendered}"
         );
@@ -1952,7 +1953,7 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
     let rendered = render_log(&events);
     assert!(
         rendered.contains(
-            "pull   REFUSED: acme/widget, branch agent/yard-1/uncertain. Why: github-redirect-refused."
+            "pull   REFUSED: acme/widget, branch \"agent/yard-1/uncertain\". Why: github-redirect-refused."
         ),
         "redirect-on-post log text: {rendered}"
     );
@@ -2039,7 +2040,7 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
         let rendered = render_log(&events);
         assert!(
             rendered.contains(&format!(
-                "pull   result unknown: acme/widget, branch agent/yard-1/uncertain. Why: {want_reason}."
+                "pull   result unknown: acme/widget, branch \"agent/yard-1/uncertain\". Why: {want_reason}."
             )),
             "{label}: expected `pull   result unknown:` in log, got: {rendered}"
         );
@@ -2076,7 +2077,7 @@ fn logs_uncertain_outcome_as_allowed_not_blocked_after_post_reaches_github() {
     let rendered = render_log(&events);
     assert!(
         rendered.contains(
-            "pull   REFUSED: acme/widget, branch agent/yard-1/uncertain. Why: github-rejected."
+            "pull   REFUSED: acme/widget, branch \"agent/yard-1/uncertain\". Why: github-rejected."
         ),
         "422 control log text: {rendered}"
     );

@@ -333,7 +333,7 @@ pub(crate) fn leaves(
     if answer.status_code != 0 {
         return Err(Refusal::new(
             RefusalKind::GitFailed,
-            escape_untrusted(answer.stderr.trim_ascii(), 1000),
+            crate::report::said_by_git(&answer.stderr, 1000),
         ));
     }
     let ignored = answer.stdout.split(|b| *b == 0).filter(|name| {
@@ -439,7 +439,7 @@ impl Update<'_> {
             _ if nothing && args.starts_with(&["rev-parse", "-q"]) => Ok(vec![]),
             _ => Err(Refusal::new(
                 RefusalKind::GitFailed,
-                escape_untrusted(answer.stderr.trim_ascii(), 1000),
+                crate::report::said_by_git(&answer.stderr, 1000),
             )),
         }
     }
@@ -770,7 +770,7 @@ impl Update<'_> {
                 RefusalKind::UnsafeFolder,
                 format!(
                     "The agent's copy could not be duplicated, so your new commits cannot go into it.\n{}",
-                    escape_untrusted(copied.stderr.trim_ascii(), 1000)
+                    crate::report::said_by_git(&copied.stderr, 1000)
                 ),
             )
             .with_hint(format!(
@@ -824,7 +824,7 @@ impl Update<'_> {
         let merged = self.offline(OfflinePlan::Merge(bundle), new, command, |reader| {
             offline::bounded(reader, MAX_LIST)
         })?;
-        let reason = || escape_untrusted(merged.stderr.trim_ascii(), 1000);
+        let reason = || crate::report::said_by_git(&merged.stderr, 1000);
         match merged.status_code {
             0 => (),
             _ if matches!(how, How::Give | How::Busy) => {
@@ -909,9 +909,9 @@ impl Update<'_> {
             let unchanged = base.get(name) == now.get(name);
             if !as_committed && !(unchanged && same(was, is)) {
                 let what = format!(
-                    "\"{}\" is a protected file, and after the merge it does not hold \
+                    "{} is a protected file, and after the merge it does not hold \
                      what you have committed.",
-                    escape_untrusted(name, 300)
+                    crate::report::quoted_name(name, 300)
                 );
                 return Err(self.in_the_way(&what));
             }
@@ -1378,7 +1378,7 @@ impl Update<'_> {
             0 => Ok(answer.stdout),
             _ => Err(Refusal::new(
                 RefusalKind::GitFailed,
-                escape_untrusted(answer.stderr.trim_ascii(), 1000),
+                crate::report::said_by_git(&answer.stderr, 1000),
             )),
         }
     }
@@ -1682,7 +1682,7 @@ fn names<'a>(files: impl Iterator<Item = &'a [u8]>, more: bool) -> String {
     let files: Vec<_> = files.filter(|file| !file.is_empty()).collect();
     let mut text = String::new();
     for file in files.iter().take(MAX_SHOWN) {
-        text += &format!("\n  {}", escape_untrusted(file, 300));
+        text += &format!("\n  {}", crate::report::quoted_name(file, 300));
     }
     let hidden = files.len().saturating_sub(MAX_SHOWN);
     text + &match (more, hidden) {
@@ -1694,6 +1694,15 @@ fn names<'a>(files: impl Iterator<Item = &'a [u8]>, more: bool) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_listed_name_is_quoted_and_has_no_run_of_spaces() {
+        let name = format!("src/a{}Landed 3 commits", " ".repeat(200));
+        assert_eq!(
+            names(std::iter::once(name.as_bytes()), false),
+            "\n  \"src/a \\…(199 more spaces)Landed 3 commits\""
+        );
+    }
+
     use super::*;
     use crate::folders::ensure_private_dir;
     use crate::ls::Moment;
@@ -1788,9 +1797,9 @@ pub(crate) mod tests {
             file.extend(inputs.bytes());
             inputs.case(&file);
             let line = names(std::iter::once(file.as_slice()), false);
-            assert!(line.starts_with(&format!("\n  file-{i}\\n")));
+            assert!(line.starts_with(&format!("\n  \"file-{i}\\n")));
             crate::generated::plain(&line[1..]);
-            assert_eq!(line[3..], escape_untrusted(&file, 300));
+            assert_eq!(line[3..], crate::report::quoted_name(&file, 300));
         }
         for count in 0..=MAX_SHOWN + 4 {
             let mut files = vec![Vec::new()];
@@ -1817,7 +1826,7 @@ pub(crate) mod tests {
                     if width > 300 {
                         expected += &format!("\\…({} more bytes)", width - 300);
                     }
-                    assert_eq!(line[2..], expected);
+                    assert_eq!(line[2..], format!("\"{expected}\""));
                 }
                 inputs.case((count, more));
                 if more {
@@ -2046,6 +2055,168 @@ pub(crate) mod tests {
         fn note(&self, id: &str) -> serde_json::Value {
             let file = self.store().join(format!("{id}.json"));
             serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+        }
+    }
+
+    /// You sync a commit on a side branch, the agent leaves only an ignored file, and you change the
+    /// branch. The old copy keeps the commit. After `git branch -D` and `git gc` it is its last copy,
+    /// so what `delete` asks before the yard goes refuses. The control: while your project still has
+    /// the commit, the yard may go, and the answer names it.
+    /// The same old copy, whose worktree you have removed with `git worktree remove`, or whose whole
+    /// project you have deleted. As for its landings, nothing is asked about what you gave to it, so
+    /// nothing stops the deletion. The control: while the worktree is there, the question is asked.
+    #[test]
+    fn an_old_copy_of_a_folder_that_is_gone_asks_nothing() {
+        use crate::delete::witness::Held;
+        use std::time::{Duration, Instant};
+        let cases = [
+            "there",
+            "worktree removed",
+            "project removed",
+            "empty folder in its place",
+            "its .git moved away",
+            "Git there and without an answer",
+        ];
+        for what in cases {
+            let case = Case::new();
+            let owner = case.owner.clone();
+            let linked = owner.with_file_name("linked");
+            git(
+                &owner,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "side",
+                    linked.to_str().unwrap(),
+                ],
+            );
+            let tree = git(&owner, &["rev-parse", "HEAD^{tree}"]);
+            let given = git(
+                &owner,
+                &["commit-tree", &tree, "-p", "HEAD", "-m", "delivered"],
+            );
+            git(&owner, &["branch", "topic", &given]);
+            git(
+                case.copy(),
+                &["fetch", "-q", owner.to_str().unwrap(), &given],
+            );
+            let file = &case.spec.layout.copy_meta_file;
+            let mut note = yards::read_copy_metadata(file).unwrap();
+            note.offers.push(given.clone());
+            yards::write_copy_metadata(file, &note).unwrap();
+            case.leave(What::Ignored);
+            case.change(Change::Branch("other"));
+            case.start();
+            // The old copy belongs to the linked worktree.
+            let saved = case.store().join("000001.json");
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+            let place = crate::safe_git::record_place(&yards::identify_project(&linked).unwrap());
+            old["meta"]["place"] = serde_json::to_value(place.unwrap()).unwrap();
+            fs::write(&saved, old.to_string()).unwrap();
+            match what {
+                "worktree removed" => drop(git(
+                    &owner,
+                    &["worktree", "remove", "--force", linked.to_str().unwrap()],
+                )),
+                "project removed" => {
+                    fs::remove_dir_all(&linked).unwrap();
+                    fs::remove_dir_all(&owner).unwrap();
+                }
+                "empty folder in its place" => {
+                    git(
+                        &owner,
+                        &["worktree", "remove", "--force", linked.to_str().unwrap()],
+                    );
+                    fs::create_dir(&linked).unwrap();
+                }
+                "its .git moved away" => {
+                    fs::rename(linked.join(".git"), owner.join("away")).unwrap()
+                }
+                "Git there and without an answer" => {
+                    fs::write(linked.join(".git"), "gitdir: /nonexistent/git\n").unwrap()
+                }
+                _ => {}
+            }
+            let layout = &case.spec.layout;
+            let saved = crate::checkpoint::checkpoint_summary(layout, &mut String::new());
+            let saved = saved.unwrap().unwrap();
+            assert_eq!(saved.may_be_work, 0, "{what}");
+            let claims: Vec<_> = saved
+                .held
+                .into_iter()
+                .filter(|c| c.commit == given)
+                .collect();
+            // Only a worktree whose `.git` is there is asked, and one that does not answer keeps the yard.
+            let asked = what == "there" || what == "Git there and without an answer";
+            assert_eq!(claims.len(), usize::from(asked), "{what}: {claims:?}");
+            let mut held = Held::new(claims, Instant::now() + Duration::from_secs(60), false);
+            let found = held.find();
+            let answers = what != "Git there and without an answer";
+            assert_eq!(found.is_ok(), answers, "{what}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_copy_with_the_last_copy_of_a_delivery_keeps_the_yard() {
+        use crate::delete::witness::Held;
+        use std::time::{Duration, Instant};
+        for collected in [false, true] {
+            let case = Case::new();
+            let owner = &case.owner;
+            let tree = git(owner, &["rev-parse", "HEAD^{tree}"]);
+            let side = git(
+                owner,
+                &["commit-tree", &tree, "-p", "HEAD", "-m", "delivered"],
+            );
+            git(owner, &["branch", "topic", &side]);
+            git(
+                case.copy(),
+                &["fetch", "-q", owner.to_str().unwrap(), &side],
+            );
+            let file = &case.spec.layout.copy_meta_file;
+            let mut note = yards::read_copy_metadata(file).unwrap();
+            note.offers.push(side.clone());
+            yards::write_copy_metadata(file, &note).unwrap();
+            case.leave(What::Ignored);
+            case.change(Change::Branch("other"));
+            case.start();
+            git(owner, &["branch", "-D", "topic"]);
+            if collected {
+                git(owner, &["reflog", "expire", "--expire=now", "--all"]);
+                git(owner, &["gc", "-q", "--prune=now"]);
+                let mut asked = crate::handover::fixtures::test_git::git_command_with(
+                    owner,
+                    &crate::handover::fixtures::git_program(),
+                );
+                let asked = asked.args(["cat-file", "-e", &side]).output().unwrap();
+                assert!(!asked.status.success(), "the control: gc kept it");
+            }
+            let layout = &case.spec.layout;
+            let saved = crate::checkpoint::checkpoint_summary(layout, &mut String::new());
+            let saved = saved.unwrap().unwrap();
+            // The old copy counts as no work, as before: only the question below keeps the yard.
+            assert_eq!(saved.may_be_work, 0);
+            let claims: Vec<_> = saved
+                .held
+                .into_iter()
+                .filter(|c| c.commit == side)
+                .collect();
+            assert_eq!(claims.len(), 1);
+            let mut held = Held::new(claims, Instant::now() + Duration::from_secs(60), false);
+            match collected {
+                false => {
+                    held.find().unwrap();
+                    assert_eq!(held.gone.len(), 1);
+                }
+                true => {
+                    let e = held.find().unwrap_err();
+                    assert_eq!(e.kind, RefusalKind::UnlandedCommits, "{e:?}");
+                    assert!(e.message.contains(&side), "{e:?}");
+                }
+            }
         }
     }
 

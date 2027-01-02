@@ -413,6 +413,8 @@ pub struct LaunchPlan {
     pub excluded: Vec<ExcludedServer>,
     /// `(key name, server)` of each key route.
     pub key_routes: Vec<(String, AllowedServer)>,
+    /// `(key name, what is said of it)` for the routes whose key no request can use.
+    unusable_keys: Vec<(String, String)>,
     /// The active `--model-server` route metadata, if this invocation names one.
     pub model_route: Option<PresetModelRoute>,
     /// `sandyard push on` gives this run a route for pushing.
@@ -643,6 +645,8 @@ fn resolve(
             _ => None,
         })
         .collect();
+    let (unusable_keys, skipped_keys) =
+        unusable_keys(paths, project, &key_routes, &routes.skipped)?;
     let pulls = routes
         .routes
         .iter()
@@ -657,14 +661,18 @@ fn resolve(
         live: request.live,
         sockets: crate::socket_wall::SocketWall::Blocked(crate::socket_wall::WhyBlocked::NotTried),
         allowed_servers,
-        excluded_notice: crate::rules::start_notice(&excluded, &key_routes),
+        excluded_notice: crate::rules::start_notice(
+            &excluded,
+            &usable(&key_routes, &unusable_keys),
+        ),
         excluded,
         key_routes,
+        unusable_keys,
         model_route: routes.model_route().cloned(),
         push: routes.pushing_target.is_some(),
         pulls,
         push_without_grant,
-        skipped_keys: routes.skipped.clone(),
+        skipped_keys,
         memory_notice,
         cpu_notices,
         limits: effective_rules.rules.limits.clone(),
@@ -683,6 +691,63 @@ fn resolve(
         owner,
         tool_dirs,
     })
+}
+
+/// `(key name, what is said of it)`.
+type UnusableKeys = Vec<(String, String)>;
+
+/// The keys of `key_routes` that no request can use, each with what is said of it in place of a
+/// line that says it serves; and `skipped` without the claim that such a key serves a server.
+fn unusable_keys(
+    paths: &SandyardPaths,
+    project: &ProjectIdentity,
+    key_routes: &[(String, AllowedServer)],
+    skipped: &[(String, SkippedKey)],
+) -> SandyardResult<(UnusableKeys, Vec<(String, SkippedKey)>)> {
+    if key_routes.is_empty() {
+        return Ok((Vec::new(), skipped.to_vec()));
+    }
+    let names: Vec<&str> = key_routes.iter().map(|(name, _)| name.as_str()).collect();
+    let lines: UnusableKeys = crate::keys::unusable_keys(paths, &names, &project.worktree_root)?
+        .into_iter()
+        .filter_map(|key| {
+            let (_, server) = key_routes.iter().find(|(name, _)| *name == key.name)?;
+            let server = match server.port {
+                443 => server.host.clone(),
+                _ => server.to_string(),
+            };
+            let line = texts::key_unusable(&key, &server);
+            Some((key.name, line))
+        })
+        .collect();
+    let skipped = skipped
+        .iter()
+        .map(|(name, what)| {
+            let what = match what {
+                SkippedKey::Others(server, others) => {
+                    let mut others = others.clone();
+                    others.retain(|other| !lines.iter().any(|(name, _)| name == other));
+                    match others.is_empty() {
+                        true => SkippedKey::NoUsable(server.clone()),
+                        false => SkippedKey::Others(server.clone(), others),
+                    }
+                }
+                other => other.clone(),
+            };
+            (name.clone(), what)
+        })
+        .collect();
+    Ok((lines, skipped))
+}
+
+/// `key_routes` without those whose key no request can use.
+fn usable(
+    key_routes: &[(String, AllowedServer)],
+    unusable: &[(String, String)],
+) -> Vec<(String, AllowedServer)> {
+    let mut routes = key_routes.to_vec();
+    routes.retain(|(key, _)| !unusable.iter().any(|(name, _)| name == key));
+    routes
 }
 
 /// What of a start comes from the approved settings of the project, next to what
@@ -861,6 +926,7 @@ struct Ready {
     model_route: Option<PresetModelRoute>,
     /// All active key routes `(key_name, target_server)` for the start message.
     key_routes: Vec<(String, AllowedServer)>,
+    unusable_keys: UnusableKeys,
     /// Whether the GitHub push route (`sandyard push on`) is active for this run.
     push_route: bool,
     /// The run's allowed servers after removing any closed by a route (`F69`/`F78`), matching
@@ -870,6 +936,8 @@ struct Ready {
     variables: Vec<String>,
     /// About another program of the same name, see [`crate::presets::passed_over`].
     other_program: Option<String>,
+    /// Warning when the agent program leads into a Git project where agents work.
+    program_warning: Option<String>,
     /// What the owner's exclusions took off the list.
     excluded: Vec<ExcludedServer>,
     /// What the owner has to know before the run starts, if a logout would end it.
@@ -918,6 +986,7 @@ fn prepare(
     let LaunchPlan {
         allowed_servers,
         key_routes,
+        unusable_keys,
         model_route,
         push: push_route,
         variables,
@@ -932,9 +1001,11 @@ fn prepare(
         ..
     } = plan;
     let mut other_program = None;
+    let mut program_warning = None;
     if let Some(preset) = &preset {
         let program = agent_program(preset, &tool_dirs, &owner)?;
         other_program = program.other;
+        program_warning = program.warning;
         command[0] = program.path;
     }
     let read_only = read_only.into_iter().map(|(folder, _)| folder).collect();
@@ -1011,10 +1082,12 @@ fn prepare(
         model_route,
         excluded,
         key_routes,
+        unusable_keys,
         push_route,
         allowed_servers,
         variables,
         other_program,
+        program_warning,
         logout_warning,
     })
 }
@@ -1833,6 +1906,16 @@ fn launch(
     };
     throwaway.iter().for_each(Throwaway::warn);
     // Nothing runs yet, so there is still time to change it.
+    if let Some(warning) = &ready.program_warning {
+        match waiting {
+            // A program that waits hears nothing that is said to an owner, but this it hears, and
+            // now: after its run it would be hours late.
+            Some(_) => {
+                let _ = io::stderr().write_all(texts::warning(warning).as_bytes());
+            }
+            None => warn(warning),
+        }
+    }
     if let Some(warning) = &ready.logout_warning {
         warn(warning);
     }
@@ -1844,6 +1927,7 @@ fn launch(
         socket_path: start.socket_path.clone(),
     };
     let mut input_failed = false;
+    let mut output_lost = false;
     let run = || {
         if let Some(waiting) = waiting.as_deref_mut() {
             waiting.listen()?;
@@ -1866,6 +1950,12 @@ fn launch(
                     words: texts::input_failed(e),
                     tell_supervisor: true,
                 })
+            },
+            // The supervisor stops the run then, so that the end says what happened and not that
+            // the terminal was closed. A run that goes on without its launcher goes on.
+            || {
+                output_lost = true;
+                start.mode == RunMode::Interactive
             },
         )
     };
@@ -1960,7 +2050,8 @@ fn launch(
         if let Some(dropped) = dropped {
             tell(&dropped.text());
         }
-        let is_cut = dropped.is_some();
+        // What could not be written is missing too.
+        let is_cut = dropped.is_some() || output_lost;
         tell(&texts::end(
             &start.run_id,
             start.mode,
@@ -2094,7 +2185,8 @@ fn start_message(ready: &Ready, state: &ReadyState) -> String {
     // An `allow` during the start can have cleared an exclusion, and then the list has the server.
     let mut excluded = ready.excluded.clone();
     excluded.retain(|entry| !allowed_servers.contains(&entry.server));
-    let excluded_notice = crate::rules::start_notice(&excluded, &ready.key_routes);
+    let reached = usable(&ready.key_routes, &ready.unusable_keys);
+    let excluded_notice = crate::rules::start_notice(&excluded, &reached);
     let details = texts::Start {
         run: &start.run_id,
         yard: &layout.yard_id,
@@ -2112,6 +2204,7 @@ fn start_message(ready: &Ready, state: &ReadyState) -> String {
         model_route: ready.model_route.as_ref(),
         model_turned_off: state.model_turned_off,
         key_routes: &ready.key_routes,
+        unusable_keys: &ready.unusable_keys,
         push_route: ready.push_route,
         allowed_servers,
         rules: &start.effective_rules.rules,

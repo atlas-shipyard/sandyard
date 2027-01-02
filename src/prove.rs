@@ -72,7 +72,7 @@ const ROOM: u64 = 2 * YARD_MIB * MIB;
 /// The main yard ends by itself after this time, also when nobody waits for it any more.
 const YARD_TIME: &str = "60s";
 /// The same for the second yard, which waits for the control and for the main yard.
-const SECOND_TIME: &str = "240s";
+const SECOND_TIME: (&str, Duration) = ("240s", Duration::from_secs(240));
 /// So long the second yard may take until it waits.
 const START_TIME: Duration = Duration::from_secs(60);
 /// A child that has not ended by then is stopped, and its attempts are invalid. While it waits for the
@@ -361,7 +361,7 @@ fn with_steps_in<T>(
     work: impl FnOnce(&Place) -> SandyardResult<T>,
 ) -> SandyardResult<T> {
     let session = folders::real_place(session)?;
-    with_both_folders(steps, home, &session, work).map_err(|mut e| {
+    with_both_folders(steps, home, &session, SYSTEMCTL, work).map_err(|mut e| {
         // The name of our own folder comes on top, so less is left than for the other commands.
         let ours = SOCKETS.len() + 1;
         if let Some(hint) = too_long_for_a_socket(&e.message, Some(&session), ours) {
@@ -375,6 +375,7 @@ fn with_both_folders<T>(
     steps: &[&str],
     home: &Path,
     session: &Path,
+    systemctl: &str,
     work: impl FnOnce(&Place) -> SandyardResult<T>,
 ) -> SandyardResult<T> {
     // The way to the home may lead over a link. Below it, `place` follows none.
@@ -393,17 +394,13 @@ fn with_both_folders<T>(
     let sockets = folder.entries();
     let sockets = match sockets.and_then(|_| Folder::open(&runtime, &SOCKET_NAMES)) {
         Ok(sockets) => sockets,
-        Err(e) => {
-            // Only when it is empty, so what an earlier try has left stays for the next one.
-            let _ = folder.remove();
-            return Err(nothing_tried(e));
-        }
+        Err(e) => return Err(let_go(nothing_tried(e), [(folder, &base)])),
     };
-    let clear = |folder: &Folder| folder.clear(|| end_services(SYSTEMCTL, &base, &runtime));
+    let clear = |folder: &Folder| folder.clear(|| end_services(systemctl, &base, &runtime));
     let ready = sockets.entries().and_then(|_| clear(&folder));
     if let Err(e) = ready.and_then(|()| clear(&sockets)) {
-        let _ = (folder.remove(), sockets.remove());
-        return Err(nothing_tried(e));
+        let folders = [(folder, &base), (sockets, &runtime)];
+        return Err(let_go(nothing_tried(e), folders));
     }
     let result = new_word()
         .map_err(failed("make a word for the planted file"))
@@ -425,13 +422,40 @@ fn with_both_folders<T>(
     if let Err(e) = &removed
         && (result.is_err() || asked_to_end().is_err())
     {
-        let _ = writeln!(io::stderr(), "sandyard: warning: {}", e.message);
-        if let Some(hint) = &e.hint {
-            let _ = writeln!(io::stderr(), "{hint}");
-        }
+        warn(e);
     }
     let result = result?;
     removed.map(|()| result)
+}
+
+fn warn(e: &Refusal) {
+    let _ = writeln!(io::stderr(), "sandyard: warning: {}", e.message);
+    if let Some(hint) = &e.hint {
+        let _ = writeln!(io::stderr(), "{hint}");
+    }
+}
+
+/// After a refusal before the try. Each folder goes only when it is empty, so what an earlier try has
+/// left stays for the next one. The refusal says which stays, and after Ctrl-C at once, because the
+/// signal ends us before the caller can show it.
+fn let_go<const N: usize>(mut e: Refusal, folders: [(Folder, &PathBuf); N]) -> Refusal {
+    let mut stays = false;
+    for (folder, at) in folders {
+        let retry = folder.can_retry();
+        if folder.remove().is_ok() {
+            continue;
+        }
+        stays = true;
+        let at = escape_untrusted(at.as_os_str().as_encoded_bytes(), 300);
+        e.message += &format!(" The folder {at} stays.");
+        if retry {
+            e.message += " The next `sandyard prove` tries it again.";
+        }
+    }
+    if stays && asked_to_end().is_err() {
+        warn(&e);
+    }
+    e
 }
 
 /// Try both even after an error. A problem with either can prevent the next try from starting.
@@ -747,6 +771,9 @@ fn read_what_is_there(mut file: &File, all: &mut Vec<u8>) {
 /// The second yard, and what it has said. Dropping it ends its launcher.
 struct SecondYard {
     launcher: Child,
+    /// When it was started, and the time limit of its yard.
+    began: Instant,
+    limit: Duration,
     /// What this terminal shows without a yard.
     control: Said,
     answer: Yard,
@@ -1192,13 +1219,20 @@ impl Place {
         let mut command = self.command()?;
         command.env("XDG_CONFIG_HOME", self.at("config-second"));
         command.args(["run", "--yard", SECOND, "--memory", &format!("{YARD_MIB}M")]);
-        command.args(["--cpus", "1", "--time-limit", SECOND_TIME]);
+        let (time, limit) = match planned("a slow first yard") {
+            true => ("90s", Duration::from_secs(90)),
+            false => SECOND_TIME,
+        };
+        command.args(["--cpus", "1", "--time-limit", time]);
         command.args(["--max-processes", &PROCESSES.to_string(), "claude"]);
         use_terminal(&mut command, &things.terminal.1).map_err(failed())?;
         dies_with_this_process(&mut command);
+        let began = Instant::now();
         let launcher = command.spawn().map_err(failed())?;
         let mut second = SecondYard {
             launcher,
+            began,
+            limit,
             control,
             answer: Yard::Broken("it did not begin in time".into()),
             found: None,
@@ -1669,6 +1703,44 @@ mod tests {
             e.message,
             "User systemd did not answer within five seconds."
         );
+        dir.close().unwrap();
+    }
+
+    /// Before the try, what an earlier one has left stays when systemd does not answer or the other folder
+    /// is not ours. The refusal says so.
+    #[test]
+    fn a_refusal_before_the_try_names_the_folder_that_stays() {
+        let (dir, home, session) = false_home();
+        let (base, runtime) = (home.join(PLACE), session.join(SOCKETS));
+        let tool = home.join("systemctl");
+        write_program(&tool, "#!/usr/bin/sh\nexit 124\n");
+        drop(Folder::open(&base, &NAMES).unwrap());
+        fs::create_dir(base.join("home")).unwrap();
+        let said = |e: Refusal| {
+            let stays = format!("The folder {} stays.", base.display());
+            let again = "The next `sandyard prove` tries it again.";
+            assert!(e.message.contains(&format!("{stays} {again}")), "{e}");
+            assert!(base.join("home").is_dir());
+            e
+        };
+        let tried = |tool: &Path| {
+            let tool = tool.to_str().unwrap();
+            with_both_folders(&STEPS, &home, &session, tool, |_| -> SandyardResult<()> {
+                panic!("it went on")
+            })
+            .unwrap_err()
+        };
+        // systemd does not answer.
+        let e = said(tried(&tool));
+        let late = "User systemd did not answer within five seconds.";
+        assert!(e.message.starts_with(late), "{e}");
+        assert!(!runtime.exists());
+        // The other folder is not ours.
+        fs::write(&runtime, "of the user").unwrap();
+        let e = said(tried(Path::new("/nowhere")));
+        assert_eq!(e.kind, RefusalKind::UnsafeFolder, "{e}");
+        assert!(e.message.contains(runtime.to_str().unwrap()), "{e}");
+        assert_eq!(fs::read_to_string(&runtime).unwrap(), "of the user");
         dir.close().unwrap();
     }
 

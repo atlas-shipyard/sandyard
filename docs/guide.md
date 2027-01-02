@@ -237,7 +237,7 @@ If you prefer to have the agent push to its own `agent/YARD/...` branch on GitHu
 
 If you made new commits on your branch while the yard was stopped, the next start merges them into the yard's copy automatically. If your commits and the agent's work conflict, Sandyard refuses to start and keeps both sides; start with `sandyard run --resolve ...` to give the agent your commits as `yours/BRANCH` so it can merge them.
 
-If you have changed to another branch or rewritten yours (`git commit --amend`, a rebase), and the agent has no work of its own, the next start makes a new copy. An old copy with ignored files or commits that no branch names is kept, and `sandyard undo` brings it back (see [Going back](going-back.md#old-copies-after-a-change-of-branch)). Files that you had admitted are not in the new copy, so admit them again.
+If you have changed to another branch or rewritten yours (`git commit --amend`, a rebase), and the agent has no work of its own, the next start makes a new copy. An old copy with ignored files or commits that no branch names is kept, and `sandyard undo` brings it back (see [Going back](going-back.md#old-copies-after-a-change-of-branch)). The exception: a commit that came with `sandyard sync` and is on no branch or tag of yours can go with a replaced copy (see [Limits](limits.md#other-practical-limits)). Files that you had admitted are not in the new copy, so admit them again.
 
 ## 8. Run a second yard
 

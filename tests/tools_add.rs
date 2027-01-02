@@ -5,6 +5,7 @@
 mod helpers;
 
 use helpers::{
+    failpoints::skipped,
     git::git_command,
     owner::end,
     terminal::{Window, until},
@@ -802,4 +803,622 @@ fn an_agent_that_leads_into_the_project_is_refused_with_the_reason() {
     // Outside of all this, nothing was wrong with the second folder.
     home.rules(&format!("tool_dirs = {:?}\n", [&tools]));
     starts(&start(&scripts, "four"));
+}
+
+/// An agent program that leads into another Git project with a yard warns in `check --agent`
+/// (plain text and JSON) and still passes. The warning names `tool_dirs` only when a listed
+/// folder lies in that project. Linked worktrees, submodules, and programs placed into a listed
+/// folder after `tools add` all warn; the control outside every project does not.
+#[test]
+fn check_agent_warns_when_program_leads_into_another_project_with_a_yard() {
+    let home = Home::new();
+    let paths = SandyardPaths {
+        config_file: home.config(),
+        yards_dir: home.home.join(".local/share/sandyard/yards"),
+        reviews_dir: home.home.join(".local/share/sandyard/reviews"),
+        logs_dir: home.home.join(".local/state/sandyard/logs"),
+        runtime_dir: home.runtime.join("sandyard"),
+    };
+    let make_yard = |project: &Path, name: &str| {
+        let identity = yards::identify_project(project).unwrap();
+        let id = YardId::new(name).unwrap();
+        let (yard, lock) =
+            yards::acquire_yard(&paths, &identity, Some(PresetKind::Claude), Some(&id)).unwrap();
+        yards::finalize_staging_yard(&yard).unwrap();
+        drop(lock);
+    };
+
+    let shop = home.project("shop");
+    let work = home.dir("work");
+    let other = home.project("work/other");
+    make_yard(&other, "other-yard");
+
+    // A linked worktree of `other` shares its project identity.
+    let linked = home.home.join("linked");
+    let mut git = git_command(&other);
+    git.args(["worktree", "add", "-q", "--detach"]).arg(&linked);
+    assert!(git.status().unwrap().success());
+
+    // A project with a yard that holds both a real Git submodule and a nested Git repo.
+    let outer = home.project("outer");
+    let sub_origin = home.project("sub-origin");
+    let identity = [
+        "-c",
+        "user.name=Owner",
+        "-c",
+        "user.email=owner@example.invalid",
+    ];
+    let mut git = git_command(&outer);
+    git.args(identity)
+        .args(["-c", "protocol.file.allow=always", "submodule", "-q", "add"])
+        .arg(&sub_origin)
+        .arg("sub");
+    assert!(git.status().unwrap().success());
+    let mut git = git_command(&outer);
+    git.args(identity).args(["commit", "-q", "-m", "sub"]);
+    assert!(git.status().unwrap().success());
+    let sub = outer.join("sub");
+    let nested = home.project("outer/nested");
+    make_yard(&outer, "outer-yard");
+
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/schema/check.json")).unwrap();
+    let check = |cwd: &Path| {
+        let (_, plain_out, plain_err) = end(home
+            .sandyard(&["check", "--agent", "claude"])
+            .current_dir(cwd));
+        let (_, json_out, json_err) = end(home
+            .sandyard(&["check", "--agent", "claude", "--json"])
+            .current_dir(cwd));
+        let parsed: serde_json::Value = serde_json::from_str(&json_out)
+            .unwrap_or_else(|e| panic!("invalid JSON: {e}: {json_out}{json_err}"));
+        assert!(jsonschema::is_valid(&schema, &parsed), "{parsed}");
+        (plain_out, plain_err, parsed)
+    };
+    let expected_warning = |program: &Path, project: &Path, listed: Option<&Path>| {
+        let mut text = format!(
+            "sandyard: warning: Claude Code starts from {program:?}, which leads into your \
+             project {project:?}. Agents work there too, and what you land there can change this \
+             program for your yards.\nTo avoid that, install Claude Code outside your projects."
+        );
+        if let Some(dir) = listed {
+            text += &format!(" If {dir:?} is in tool_dirs, take it out.");
+        }
+        text
+    };
+    let assert_warns = |what: &str, program: &Path, project: &Path, listed: Option<&Path>| {
+        let want = expected_warning(program, project, listed);
+        let (plain_out, plain_err, parsed) = check(&shop);
+        let agent = &parsed["data"]["agent"];
+        assert_eq!(agent["passed"], true, "{what}: {parsed}");
+        assert_eq!(agent["program"], program.to_str().unwrap(), "{what}");
+        assert_eq!(agent["note"], want, "{what}: {parsed}");
+        let indented = want.replace('\n', "\n  ");
+        assert!(
+            plain_out.contains("agent claude: passed (") && plain_out.contains(&indented),
+            "{what}:\nwant:\n{indented}\ngot:\n{plain_out}{plain_err}"
+        );
+    };
+
+    // Control: a program outside every project passes with no warning.
+    let tools = home.dir("tools");
+    let clean = home.program("tools/claude");
+    home.rules(&format!("tool_dirs = [{tools:?}]\n"));
+    let (plain_out, _, parsed) = check(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert_eq!(parsed["data"]["agent"]["program"], clean.to_str().unwrap());
+    assert!(parsed["data"]["agent"]["note"].is_null(), "{parsed}");
+    assert!(!plain_out.contains("warning"), "{plain_out}");
+
+    // 1. Direct program in another project with a yard, with its folder listed in `tool_dirs`.
+    let other_bin = other.join("bin");
+    let direct = home.program(other_bin.join("claude"));
+    home.rules(&format!("tool_dirs = [{other_bin:?}]\n"));
+    assert_warns("direct", &direct, &other, Some(&other_bin));
+
+    // 2. Symlink from a holding folder (`~/work`) into `other`: `~/work` does not lie in `other`,
+    //    so the `tool_dirs` removal sentence is omitted.
+    let link = work.join("claude");
+    symlink("other/bin/claude", &link).unwrap();
+    home.rules(&format!("tool_dirs = [{work:?}]\n"));
+    assert_warns("symlink", &link, &other, None);
+    fs::remove_file(&link).unwrap();
+
+    // 3. One script whose interpreter lies in `other`, with `other/bin` listed in `tool_dirs`.
+    let runner = home.program(other_bin.join("run"));
+    let script = work.join("claude");
+    helpers::write(&script, format!("#!{}\n", runner.display()), 0o755);
+    home.rules(&format!("tool_dirs = [{work:?}, {other_bin:?}]\n"));
+    assert_warns("first script", &script, &other, Some(&other_bin));
+    fs::remove_file(&script).unwrap();
+
+    // 4. Linked worktree of `other`.
+    let linked_bin = linked.join("bin");
+    let in_linked = home.program(linked_bin.join("claude"));
+    home.rules(&format!("tool_dirs = [{linked_bin:?}]\n"));
+    assert_warns("linked worktree", &in_linked, &linked, Some(&linked_bin));
+
+    // 5. Git submodule and nested repo inside `outer`, which has a yard.
+    let sub_bin = sub.join("bin");
+    let in_sub = home.program(sub_bin.join("claude"));
+    home.rules(&format!("tool_dirs = [{sub_bin:?}]\n"));
+    assert_warns("submodule", &in_sub, &outer, Some(&sub_bin));
+
+    let nested_bin = nested.join("bin");
+    let in_nested = home.program(nested_bin.join("claude"));
+    home.rules(&format!("tool_dirs = [{nested_bin:?}]\n"));
+    assert_warns("nested repo", &in_nested, &outer, Some(&nested_bin));
+
+    // 6. A folder added cleanly with `tools add`, into which a link to `other` arrives later.
+    let late = home.dir("late");
+    let late_other = home.project("late/proj");
+    make_yard(&late_other, "late-yard");
+    let target = home.program(late_other.join("bin/claude"));
+    fs::remove_file(home.config()).unwrap();
+    let (code, shown, after) = home.answer(&mut home.add(&[&late]), || (), "yes\r");
+    assert_eq!(code, Some(0), "{shown}{after}");
+    assert!(!shown.contains("WARNING"), "{shown}");
+    let arrived = late.join("claude");
+    symlink(&target, &arrived).unwrap();
+    assert_warns("arrived after tools add", &arrived, &late_other, None);
+
+    // 7. Own project direct, link and first script remain refused, not merely warned.
+    let shop_bin = shop.join("bin");
+    home.program(shop_bin.join("claude"));
+    home.rules(&format!("tool_dirs = [{shop_bin:?}]\n"));
+    let (_, _, parsed) = check(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], false, "{parsed}");
+}
+
+/// Up to five chained scripts and full paths on `#!` lines (including after `env -S` and through
+/// symlinks in the middle) warn without refusing — including in the own project before its first
+/// yard. First-script own-project refusals stay refused, a second script whose interpreter lives
+/// only in the yard's `~/env` is not refused, and `tools add` sees the same ways.
+#[test]
+fn scripts_up_to_five_and_shebang_paths_warn_without_refusing() {
+    let home = Home::new();
+    let paths = SandyardPaths {
+        config_file: home.config(),
+        yards_dir: home.home.join(".local/share/sandyard/yards"),
+        reviews_dir: home.home.join(".local/share/sandyard/reviews"),
+        logs_dir: home.home.join(".local/state/sandyard/logs"),
+        runtime_dir: home.runtime.join("sandyard"),
+    };
+
+    let work = home.dir("work");
+    // `shop` has NO yards at all: own project must still warn before its first yard.
+    let shop = home.project("work/shop");
+    let other = home.project("work/other");
+    {
+        let identity = yards::identify_project(&other).unwrap();
+        let id = YardId::new("other-yard").unwrap();
+        let (yard, lock) =
+            yards::acquire_yard(&paths, &identity, Some(PresetKind::Claude), Some(&id)).unwrap();
+        yards::finalize_staging_yard(&yard).unwrap();
+        drop(lock);
+    }
+
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/schema/check.json")).unwrap();
+    let check_json = |cwd: &Path| -> serde_json::Value {
+        let (_, out, err) = end(home
+            .sandyard(&["check", "--agent", "claude", "--json"])
+            .current_dir(cwd));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}: {out}{err}"));
+        assert!(jsonschema::is_valid(&schema, &parsed), "{parsed}");
+        parsed
+    };
+    let expected_warning = |program: &Path, project: &Path| {
+        format!(
+            "sandyard: warning: Claude Code starts from {program:?}, which leads into your \
+             project {project:?}. Agents work there too, and what you land there can change this \
+             program for your yards.\nTo avoid that, install Claude Code outside your projects."
+        )
+    };
+    let write_exec = |path: &Path, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        helpers::write(path, text, 0o755);
+    };
+
+    home.rules(&format!("tool_dirs = [{work:?}]\n"));
+    let agent = work.join("claude");
+
+    // Control: five chained scripts all outside every project -> passes with no warning.
+    let clean = home.dir("work/clean");
+    let c5 = clean.join("s5");
+    write_exec(&c5, "#!/bin/sh\nexit 0\n");
+    let c4 = clean.join("s4");
+    write_exec(&c4, &format!("#!{}\n", c5.display()));
+    let c3 = clean.join("s3");
+    write_exec(&c3, &format!("#!{}\n", c4.display()));
+    let c2 = clean.join("s2");
+    write_exec(&c2, &format!("#!{}\n", c3.display()));
+    write_exec(&agent, &format!("#!{}\n", c2.display()));
+    let parsed = check_json(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert!(parsed["data"]["agent"]["note"].is_null(), "{parsed}");
+
+    // Chains of 2, 3, 4 and 5 scripts ending in `shop` (own project, zero yards) and in `other`.
+    for (target_name, project) in [("own project (no yard)", &shop), ("other project", &other)] {
+        for depth in 2..=5 {
+            let mut prev = project.join(format!("end-{depth}"));
+            write_exec(&prev, "#!/bin/sh\nexit 0\n");
+            for step in (2..depth).rev() {
+                let next = clean.join(format!("step-{depth}-{step}"));
+                write_exec(&next, &format!("#!{}\n", prev.display()));
+                prev = next;
+            }
+            let first = clean.join(format!("first-{depth}"));
+            write_exec(&first, &format!("#!{}\n", prev.display()));
+            write_exec(&agent, &format!("#!{}\n", first.display()));
+
+            let parsed = check_json(&shop);
+            let want = expected_warning(&agent, project);
+            assert_eq!(
+                parsed["data"]["agent"]["passed"], true,
+                "{target_name} depth {depth}: {parsed}"
+            );
+            assert_eq!(
+                parsed["data"]["agent"]["note"], want,
+                "{target_name} depth {depth}: {parsed}"
+            );
+        }
+    }
+
+    // Symlink in the middle of a script chain into `shop`.
+    let mid_link = work.join("mid-link");
+    symlink(&shop, &mid_link).unwrap();
+    let in_shop = shop.join("leaf");
+    write_exec(&in_shop, "#!/bin/sh\nexit 0\n");
+    let step2 = clean.join("via-link");
+    write_exec(&step2, &format!("#!{}/leaf\n", mid_link.display()));
+    write_exec(&agent, &format!("#!{}\n", step2.display()));
+    let parsed = check_json(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert_eq!(
+        parsed["data"]["agent"]["note"],
+        expected_warning(&agent, &shop),
+        "{parsed}"
+    );
+    fs::remove_file(&mid_link).unwrap();
+
+    // Full path on the first line (non-executable data/script file), direct and after `env -S`.
+    let shop_py = shop.join("x.py");
+    helpers::write(&shop_py, "print('ok')\n", 0o644);
+    let other_py = other.join("x.py");
+    helpers::write(&other_py, "print('ok')\n", 0o644);
+    for (what, header, project) in [
+        (
+            "direct interpreter with full path in own project",
+            format!("#!/bin/sh {}\n", shop_py.display()),
+            &shop,
+        ),
+        (
+            "env -S with full path in own project",
+            format!("#!/usr/bin/env -S sh {}\n", shop_py.display()),
+            &shop,
+        ),
+        (
+            "env -S with full path in other project",
+            format!("#!/usr/bin/env -S sh {}\n", other_py.display()),
+            &other,
+        ),
+        (
+            "env -S and the program in one word",
+            format!("#!/usr/bin/env -S{}\n", other.join("end-2").display()),
+            &other,
+        ),
+        (
+            "env --split-string and the program in one word",
+            format!(
+                "#!/usr/bin/env --split-string={}\n",
+                other.join("end-2").display()
+            ),
+            &other,
+        ),
+    ] {
+        write_exec(&agent, &header);
+        let parsed = check_json(&shop);
+        assert_eq!(parsed["data"]["agent"]["passed"], true, "{what}: {parsed}");
+        assert_eq!(
+            parsed["data"]["agent"]["note"],
+            expected_warning(&agent, project),
+            "{what}: {parsed}"
+        );
+    }
+
+    // A second script whose interpreter lives only in the agent's own `~/env` is not refused.
+    let env_step = clean.join("yard-env-step");
+    write_exec(&env_step, "#!/usr/bin/env sandyard-only-in-yard-env\n");
+    write_exec(&agent, &format!("#!{}\n", env_step.display()));
+    let parsed = check_json(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert!(parsed["data"]["agent"]["note"].is_null(), "{parsed}");
+
+    // And if that second script also names a full path in `shop`, it warns without refusing.
+    write_exec(
+        &env_step,
+        &format!(
+            "#!/usr/bin/env -S sandyard-only-in-yard-env {}\n",
+            shop_py.display()
+        ),
+    );
+    let parsed = check_json(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert_eq!(
+        parsed["data"]["agent"]["note"],
+        expected_warning(&agent, &shop),
+        "{parsed}"
+    );
+
+    // First-script refusal in own project stays refused.
+    write_exec(&agent, &format!("#!{}\n", in_shop.display()));
+    let parsed = check_json(&shop);
+    assert_eq!(parsed["data"]["agent"]["passed"], false, "{parsed}");
+
+    // `sandyard tools add` sees the same multi-script and shebang-path ways.
+    fs::remove_file(home.config()).unwrap();
+    let box_dir = home.dir("add-box");
+    let inner = home.project("add-box/inner");
+    let ask = || {
+        let (code, shown, _) = home.answer(&mut home.add(&[&box_dir]), || (), "no\r");
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{shown}");
+        shown
+    };
+    let box_grok = box_dir.join("grok");
+
+    // Control: plain script in `add-box` does not warn.
+    write_exec(&box_grok, "#!/bin/sh\nexit 0\n");
+    let shown = ask();
+    assert!(!shown.contains("WARNING"), "{shown}");
+
+    // What `tools add` says of a start in that project is what such a start does.
+    let says = |does: &str| {
+        format!(
+            "WARNING: {box_grok:?} leads into the Git project {inner:?}. `sandyard run grok` \
+             {does} there, and work of an agent"
+        )
+    };
+
+    // 2-script chain into `add-box/inner` warns in `tools add`. A start there only warns.
+    let inner_end = inner.join("end");
+    write_exec(&inner_end, "#!/bin/sh\nexit 0\n");
+    let box_s2 = box_dir.join("s2");
+    write_exec(&box_s2, &format!("#!{}\n", inner_end.display()));
+    write_exec(&box_grok, &format!("#!{}\n", box_s2.display()));
+    let shown = ask();
+    assert!(shown.contains(&says("warns")), "{shown}");
+
+    // `env -S` full path into `add-box/inner` warns in `tools add`.
+    let inner_py = inner.join("x.py");
+    helpers::write(&inner_py, "print('ok')\n", 0o644);
+    write_exec(
+        &box_grok,
+        &format!("#!/usr/bin/env -S sh {}\n", inner_py.display()),
+    );
+    let shown = ask();
+    assert!(shown.contains(&says("warns")), "{shown}");
+
+    // Control: with the program of the first script in that project, a start there is refused.
+    write_exec(&box_grok, &format!("#!{}\n", inner_end.display()));
+    let shown = ask();
+    assert!(shown.contains(&says("refuses")), "{shown}");
+}
+
+impl Home {
+    /// A yard for `project`, made as a first start makes it.
+    fn yard_for(&self, project: &Path, name: &str) {
+        let paths = SandyardPaths {
+            config_file: self.config(),
+            yards_dir: self.yards(),
+            reviews_dir: self.home.join(".local/share/sandyard/reviews"),
+            logs_dir: self.home.join(".local/state/sandyard/logs"),
+            runtime_dir: self.runtime.join("sandyard"),
+        };
+        let identity = yards::identify_project(project).unwrap();
+        let id = YardId::new(name).unwrap();
+        let (yard, lock) =
+            yards::acquire_yard(&paths, &identity, Some(PresetKind::Claude), Some(&id)).unwrap();
+        yards::finalize_staging_yard(&yard).unwrap();
+        drop(lock);
+    }
+
+    fn yards(&self) -> PathBuf {
+        self.home.join(".local/share/sandyard/yards")
+    }
+
+    /// What `check --agent claude` in `project` says of the program besides that it passes.
+    fn note(&self, project: &Path) -> Option<String> {
+        let (_, out, err) = end(self
+            .sandyard(&["check", "--agent", "claude", "--json"])
+            .current_dir(project));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}: {out}{err}"));
+        let agent = &parsed["data"]["agent"];
+        assert_eq!(agent["passed"], true, "{parsed}");
+        agent["note"].as_str().map(str::to_owned)
+    }
+}
+
+/// The warning about a program that leads into a project where agents work.
+fn agents_work_there(program: &Path, project: &Path) -> String {
+    format!(
+        "sandyard: warning: Claude Code starts from {program:?}, which leads into your project \
+         {project:?}. Agents work there too, and what you land there can change this program for \
+         your yards.\nTo avoid that, install Claude Code outside your projects."
+    )
+}
+
+/// No start makes a yard for a Git folder that Sandyard cannot use: a `.git` or an `objects` that
+/// is a link, a worktree that is left over from a deleted project. So no agent works there, unless
+/// a yard was made for it before, or unless the yards cannot be read.
+#[test]
+fn a_git_folder_that_sandyard_cannot_use_warns_only_if_agents_can_work_there() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    home.yard_for(&home.project("other"), "other-yard");
+    let claude_in = |project: &Path| {
+        let program = project.join("bin/claude");
+        home.program(&program);
+        home.rules(&format!("tool_dirs = [{:?}]\n", project.join("bin")));
+        program
+    };
+    // Moves a folder away and leaves a link in its place.
+    let link_away = |folder: PathBuf, name: &str| {
+        let aside = home.home.join(name);
+        fs::rename(&folder, &aside).unwrap();
+        symlink(&aside, &folder).unwrap();
+    };
+
+    let linked_git = home.project("linked-git");
+    link_away(linked_git.join(".git"), "git-aside");
+
+    let linked_objects = home.project("linked-objects");
+    link_away(linked_objects.join(".git/objects"), "objects-aside");
+
+    let gone = home.project("gone");
+    let left_over = home.home.join("left-over");
+    let mut git = git_command(&gone);
+    git.args(["worktree", "add", "-q", "--detach"])
+        .arg(&left_over);
+    assert!(git.status().unwrap().success());
+    fs::remove_dir_all(&gone).unwrap();
+
+    for project in [&linked_git, &linked_objects, &left_over] {
+        assert!(yards::identify_project(project).is_err(), "{project:?}");
+        claude_in(project);
+        assert_eq!(home.note(&shop), None, "{project:?}");
+    }
+
+    // A yard that was made while Sandyard could still use the folder names it.
+    let had_a_yard = home.project("had-a-yard");
+    home.yard_for(&had_a_yard, "old-yard");
+    link_away(had_a_yard.join(".git"), "old-git-aside");
+    let program = claude_in(&had_a_yard);
+    let note = home.note(&shop).unwrap();
+    assert!(
+        note.starts_with(&agents_work_there(&program, &had_a_yard)),
+        "{note}"
+    );
+
+    fs::set_permissions(home.yards(), Permissions::from_mode(0o000)).unwrap();
+    claude_in(&linked_git);
+    let note = home.note(&shop);
+    fs::set_permissions(home.yards(), Permissions::from_mode(0o700)).unwrap();
+    let note = note.unwrap();
+    let says = format!(
+        "leads into the Git project {linked_git:?}. Sandyard cannot read all yards, so agents may \
+         work there"
+    );
+    assert!(note.contains(&says), "{note}");
+}
+
+/// A damaged yard makes every Git project on the way a possible place of work. If another project on
+/// the way surely has a yard, the warning is about that one, whichever of them comes first.
+#[test]
+fn a_damaged_yard_does_not_hide_a_project_where_agents_surely_work() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let other = home.project("other");
+    let quiet = home.project("quiet");
+    home.yard_for(&other, "other-yard");
+    fs::create_dir(home.yards().join("damaged")).unwrap();
+    let in_other = home.program(other.join("end"));
+    let in_quiet = home.program(quiet.join("end"));
+    let tools = home.dir("tools");
+    home.rules(&format!("tool_dirs = [{tools:?}]\n"));
+    let claude = tools.join("claude");
+    let second = tools.join("second");
+    helpers::write(&claude, format!("#!{}\n", second.display()), 0o755);
+    let through = |line: String| {
+        helpers::write(&second, line, 0o755);
+        home.note(&shop).unwrap()
+    };
+
+    // Control: with `quiet` alone on the way, agents only may work there.
+    let note = through(format!("#!{}\n", in_quiet.display()));
+    let may = format!(
+        "leads into the Git project {quiet:?}. Sandyard cannot read all yards, so agents may work \
+         there"
+    );
+    assert!(note.contains(&may), "{note}");
+
+    for (first, last) in [(&in_other, &in_quiet), (&in_quiet, &in_other)] {
+        let note = through(format!("#!{} {}\n", first.display(), last.display()));
+        assert_eq!(note, agents_work_there(&claude, &other), "{first:?} first");
+    }
+}
+
+/// For `#!/usr/bin/env sh` a yard starts the `sh` of the system. Another one in a tool folder is
+/// not on the `PATH` of a yard, so neither a start nor `tools add` warns about its project.
+#[test]
+fn a_name_after_env_in_a_tool_folder_alone_does_not_warn() {
+    let home = Home::new();
+    let shop = home.project("shop");
+    let other = home.project("other");
+    home.yard_for(&other, "other-yard");
+    let other_bin = other.join("bin");
+    home.program(other_bin.join("sh"));
+    let script = "#!/usr/bin/env sh\nexit 0\n";
+
+    let tools = home.dir("tools");
+    helpers::write(&tools.join("claude"), script, 0o755);
+    home.rules(&format!("tool_dirs = [{tools:?}, {other_bin:?}]\n"));
+    assert_eq!(home.note(&shop), None);
+
+    home.rules(&format!("tool_dirs = [{other_bin:?}]\n"));
+    let added = home.dir("added");
+    helpers::write(&added.join("grok"), script, 0o755);
+    let (code, shown, _) = home.answer(&mut home.add(&[&added]), || (), "no\r");
+    assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{shown}");
+    assert!(!shown.contains("WARNING"), "{shown}");
+}
+
+/// The other way round: the system folders have a link into a project, and a tool folder has a
+/// clean program of the same name. The yard starts the one of the project.
+#[test]
+fn a_name_after_env_that_the_system_folders_take_from_a_project_warns() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return skipped("it writes to /usr/local/bin, on the machine of GitHub only");
+    }
+    let home = Home::new();
+    let shop = home.project("shop");
+    let other = home.project("other");
+    home.yard_for(&other, "other-yard");
+    let name = format!("sandyard-test-env-{}", std::process::id());
+    let tools = home.dir("tools");
+    home.program(tools.join(&name));
+    let script = tools.join("claude");
+    helpers::write(&script, format!("#!/usr/bin/env {name}\n"), 0o755);
+    let clean = home.program(Path::new("outside").join(&name));
+    let other_bin = other.join("bin");
+    let target = home.program(other_bin.join(&name));
+    // The yard must be able to see where the link leads.
+    let outside = home.home.join("outside");
+    home.rules(&format!(
+        "tool_dirs = [{tools:?}, {outside:?}, {other_bin:?}]\n"
+    ));
+    let link = Path::new("/usr/local/bin").join(&name);
+    let sudo = |words: &[&OsStr]| {
+        let status = Command::new("sudo").arg("-n").args(words).status();
+        assert!(status.unwrap().success(), "sudo {words:?}");
+    };
+    let note_with_link_to = |target: &Path| {
+        sudo(&[
+            "ln".as_ref(),
+            "-sfn".as_ref(),
+            target.as_ref(),
+            link.as_ref(),
+        ]);
+        let note = home.note(&shop);
+        sudo(&["rm".as_ref(), link.as_ref()]);
+        note
+    };
+    assert_eq!(note_with_link_to(&clean), None, "outside every project");
+    let take_out = format!(" If {other_bin:?} is in tool_dirs, take it out.");
+    assert_eq!(
+        note_with_link_to(&target),
+        Some(agents_work_there(&script, &other) + &take_out)
+    );
 }

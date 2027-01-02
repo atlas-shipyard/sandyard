@@ -1248,9 +1248,9 @@ struct Identity {
     needs: Option<u32>,
 }
 
-/// This Sandyard can work with every yard that needs no more than this version: 8 is 0.8, and 1002
+/// This Sandyard can work with every yard that needs no more than this version: 9 is 0.9, and 1002
 /// would be 1.2.
-const KNOWN: u32 = 8;
+const KNOWN: u32 = 9;
 /// The code of the refusal of every other yard.
 pub(crate) const NEEDS_NEWER: &str = "newer-version-needed";
 
@@ -1316,6 +1316,81 @@ pub(crate) fn preset_of(layout: &YardLayout) -> SandyardResult<Option<PresetKind
 /// The same for the folder of a yard whose lock the caller holds.
 pub(crate) fn agent_of(yard: &Path) -> SandyardResult<Option<PresetKind>> {
     Ok(identity(&anchor(yard)?)?.preset)
+}
+
+/// The projects that currently have a yard on disk.
+pub(crate) struct YardProjects {
+    identities: Vec<Identity>,
+    /// The yards folder, or the identity of a yard, could not be read. Then any project can have one.
+    pub(crate) unreadable: bool,
+}
+
+impl YardProjects {
+    /// Whether one of the yards that could be read is for `project`.
+    pub(crate) fn has(&self, project: &ProjectIdentity) -> bool {
+        self.identities.iter().any(|info| info.is_for(project))
+    }
+
+    /// Whether one of them records `folder`, a worktree or a Git folder, as its project. This is
+    /// for a folder that Sandyard cannot use as a project any more.
+    pub(crate) fn records(&self, folder: &Path) -> bool {
+        let git = folder.join(".git");
+        self.identities.iter().any(|info| {
+            let recorded = Path::new(&info.project);
+            recorded == folder || recorded == git
+        })
+    }
+}
+
+/// Reads the identities of all yards in `paths.yards_dir`. Callers only invoke this when a
+/// program's way leads through a Git project. A missing `yards_dir` means no yards exist yet.
+pub(crate) fn yard_projects(paths: &SandyardPaths) -> YardProjects {
+    match fs::symlink_metadata(&paths.yards_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return YardProjects {
+                identities: Vec::new(),
+                unreadable: false,
+            };
+        }
+        Err(_) => {
+            return YardProjects {
+                identities: Vec::new(),
+                unreadable: true,
+            };
+        }
+        Ok(_) => {}
+    }
+    let read = || -> SandyardResult<YardProjects> {
+        let yards_dir = resolved(paths)?.yards_dir;
+        let root = anchor(&yards_dir)?;
+        let mut identities = Vec::new();
+        let mut unreadable = false;
+        for name in names(&root)? {
+            if YardId::new(&name).is_ok() {
+                match child(&root, Path::new(&name))
+                    .map_err(error)
+                    .and_then(|dir| identity(&dir))
+                {
+                    Ok(info) => identities.push(info),
+                    Err(_) => unreadable = true,
+                }
+            } else if let Some(raw) = name.strip_prefix(".tmp-")
+                && YardId::new(raw).is_ok()
+                && let Ok(dir) = child(&root, Path::new(&name))
+                && let Ok(info) = identity(&dir)
+            {
+                identities.push(info);
+            }
+        }
+        Ok(YardProjects {
+            identities,
+            unreadable,
+        })
+    };
+    read().unwrap_or(YardProjects {
+        identities: Vec::new(),
+        unreadable: true,
+    })
 }
 
 fn identity(dir: &File) -> SandyardResult<Identity> {

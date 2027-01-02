@@ -25,6 +25,29 @@ fn page(name: &str) -> String {
     fs::read_to_string(root().join("docs").join(name)).unwrap()
 }
 
+/// Without a time of birth for folders, Sandyard cannot tell whether the copy is still the same one.
+#[test]
+fn test_and_task_say_what_a_disk_without_a_time_of_birth_does() {
+    let page = page("commands.md");
+    let section = |name: &str| {
+        let (_, rest) = page.split_once(&format!("\n## sandyard {name}\n")).unwrap();
+        rest.split_once("\n## ").unwrap().0.to_owned()
+    };
+    let words = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let task = words(section("task"));
+    assert!(
+        task.contains("On a disk that keeps no time of birth for folders, a task whose command exited 0 always ends `not-known`"),
+        "{task}"
+    );
+    let test = words(section("test"));
+    assert!(
+        test.contains(
+            "On a disk that keeps no time of birth for folders, they always say `Not tested`"
+        ),
+        "{test}"
+    );
+}
+
 #[test]
 fn the_postgres_example_locates_the_server_on_ubuntu() {
     let problems = page("problems.md");

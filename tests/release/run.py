@@ -1457,6 +1457,8 @@ def uses_debug_build(item: str) -> bool:
                         "run::a_probe_that_hangs_ends_at_its_own_time_limit",
                         "run::ctrl_c_during_the_probes_leaves_nothing_behind",
                         "prove::a_broken_control_or_a_missing_wall_is_never_held",
+                        "prove::a_slow_launcher_is_no_open_wall",
+                        "prove::work_without_a_wall_is_seen_on_a_slow_computer_too",
                         "prove::a_yard_that_still_works_is_ended",
                         "prove::an_open_server_is_never_called_closed",
                         "push_github::interrupted_push_on_never_revives_stale_yards",

@@ -1760,6 +1760,10 @@ pub(crate) fn persist_push_on_after_verified_rule(
             .as_ref()
             .map(|c| c.app_id)
             .filter(|id| *id != p.app_id);
+        let old_repository = previous
+            .as_ref()
+            .filter(|c| c.app_id == p.app_id && !c.repository.eq_ignore_ascii_case(p.repository))
+            .map(|c| c.repository.clone());
         let same = previous.filter(|c| {
             granted && c.app_id == p.app_id && c.repository.eq_ignore_ascii_case(p.repository)
         });
@@ -1833,6 +1837,14 @@ pub(crate) fn persist_push_on_after_verified_rule(
                 stderr,
                 "sandyard: note: Switching this project from GitHub App {old} to GitHub App {} for yard {yard} leaves pushing off for all other yards of this project.",
                 p.app_id
+            );
+        }
+        if let (Some(old), Some((yard, _))) = (old_repository, p.yard) {
+            let _ = writeln!(
+                stderr,
+                "sandyard: note: Switching this project from repository {} to repository {} for yard {yard} leaves pushing off for all other yards of this project.",
+                escape_control_chars(&old, false),
+                p.repository
             );
         }
         if let Err(mut err) = saved {
@@ -2678,6 +2690,53 @@ mod tests {
             );
             persist_push_on_after_verified_rule(&paths, &p, &mut Vec::new()).unwrap();
         }
+    }
+
+    /// As for another App: the other yards lose pushing, and `push on --yard` says so.
+    #[test]
+    fn push_on_for_a_yard_says_that_another_repository_leaves_the_other_yards_off() {
+        for (before, said) in [("o/old", true), ("O/R", false)] {
+            let (_dir, paths) = fresh_paths();
+            let project = project_identity(PROJECT);
+            let yard = YardId::new("one").unwrap();
+            let folder = paths.yards_dir.join(yard.as_str());
+            fs::create_dir_all(&folder).unwrap();
+            let held = File::open(folder).unwrap();
+            let creds = Path::new("/nonexistent/systemd-creds");
+            store_app_for_test(&paths, 7, Some(b"key"), Some(creds), &[(PROJECT, PROJECT)])
+                .unwrap();
+            let mut cfg = config_for(true, &[], &[]);
+            cfg.repository = before.into();
+            write_config(&paths, &cfg, "test-settings").unwrap();
+            let p = PushOnPersist {
+                project: &project,
+                repository: "o/r",
+                repository_id: 1,
+                installation_id: 2,
+                app_id: 7,
+                key_pem: &SecretBytes::new(b"key".to_vec()),
+                provided_key_file: None,
+                replace_key: false,
+                yard: Some((&yard, &held)),
+                creds_bin: creds,
+            };
+            let mut stderr = Vec::new();
+            persist_push_on_after_verified_rule(&paths, &p, &mut stderr).unwrap();
+            let text = String::from_utf8(stderr).unwrap();
+            let note = "Switching this project from repository o/old to repository o/r for yard one \
+                        leaves pushing off for all other yards of this project.";
+            assert_eq!(text.contains(note), said, "{text}");
+            assert_eq!(text.is_empty(), !said, "{text}");
+        }
+    }
+
+    /// A store that is killed halfway leaves its staging file, with the key or a part of it.
+    #[test]
+    fn the_page_names_both_files_that_can_hold_the_key_of_an_app() {
+        let name = format!("github-app.{}", scoped_app_secret_name(7)).replace('7', "ID");
+        let page = include_str!("../../docs/pushing.md");
+        assert!(page.contains(&format!("secrets/{name}`")), "{name}");
+        assert!(page.contains(&format!("secrets/.{name}.tmp`")), "{name}");
     }
 
     fn grant_again(enabled: &[&str]) -> String {

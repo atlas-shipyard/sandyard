@@ -17,6 +17,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -395,7 +396,7 @@ fn secret_len(paths: &SandyardPaths, name: &str) -> SandyardResult<Option<u64>> 
     let Some(entry) = optional(&dir, name).map_err(at(&file_path))? else {
         return Ok(None);
     };
-    Ok(Some(regular(&entry).map_err(at(&file_path))?.len()))
+    Ok(Some(private_secret_file(&entry, &file_path)?.len()))
 }
 
 /// Returns whether a valid `0600` secret entry exists for `name` (refusing unsafe folders or
@@ -559,7 +560,7 @@ pub fn list_secrets(paths: &SandyardPaths) -> SandyardResult<Vec<String>> {
         let entry = child(&dir, Path::new(&entry_name))
             .map_err(error)
             .map_err(at(&file_path))?;
-        regular(&entry).map_err(at(&file_path))?;
+        private_secret_file(&entry, &file_path)?;
         out.push(entry_name);
     }
     Ok(out)
@@ -591,7 +592,7 @@ pub(crate) fn list_scoped_plain_in_pinned_store(
         let entry = child(&dir, Path::new(&entry_name))
             .map_err(error)
             .map_err(at(&file_path))?;
-        regular(&entry).map_err(at(&file_path))?;
+        private_secret_file(&entry, &file_path)?;
         let mut file = File::open(pinned(&entry))
             .map_err(error)
             .map_err(at(&file_path))?;
@@ -629,7 +630,7 @@ pub fn list_scoped(paths: &SandyardPaths, scope: SecretScope) -> SandyardResult<
         let entry = child(&dir, Path::new(&entry_name))
             .map_err(error)
             .map_err(at(&file_path))?;
-        regular(&entry).map_err(at(&file_path))?;
+        private_secret_file(&entry, &file_path)?;
         out.push(name.to_owned());
     }
     Ok(out)
@@ -992,7 +993,7 @@ fn capture_secret_entry_with_hooks(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(at(&file_path)(error(e))),
     };
-    let meta = regular(&found).map_err(at(&file_path))?;
+    let meta = private_secret_file(&found, &file_path)?;
     let open = File::open(pinned(&found))
         .map_err(error)
         .map_err(at(&file_path))?;
@@ -1281,7 +1282,7 @@ fn check_store_pinned_inner(
 ) -> SandyardResult<bool> {
     let marker_path = dir_path.join(BACKEND_MARKER_FILE);
     if let Some(marker) = optional(dir, BACKEND_MARKER_FILE).map_err(at(&marker_path))? {
-        regular(&marker).map_err(at(&marker_path))?;
+        private_secret_file(&marker, &marker_path)?;
         let mut raw = Vec::new();
         File::open(pinned(&marker))
             .map_err(error)
@@ -1309,7 +1310,7 @@ fn check_store_pinned_inner(
             .map_err(error)
             .map_err(at(&file_path))?;
         after_open(&entry_name);
-        regular(&entry).map_err(at(&file_path))?;
+        private_secret_file(&entry, &file_path)?;
         let mut file = File::open(pinned(&entry))
             .map_err(error)
             .map_err(at(&file_path))?;
@@ -1322,6 +1323,51 @@ fn check_store_pinned_inner(
     }
 
     Ok(false)
+}
+
+/// [`regular`] for a file in the folder of secrets. A file of the owner that has another mode or a
+/// second link gets a hint that names it and says how to repair it: while the folder has no marker,
+/// every read looks at all files, so that one file stops all keys.
+fn private_secret_file(entry: &File, path: &Path) -> SandyardResult<std::fs::Metadata> {
+    regular(entry).map_err(|e| {
+        let found = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file() && owned(m).is_ok());
+        let Some(m) = found else {
+            return at(path)(e);
+        };
+        let links = m.nlink();
+        let mode = m.mode() & 0o7777;
+        let file = crate::escape::shell_name(path.as_os_str().as_bytes());
+        // The copy gets the staging name of the store itself: no secret begins with a dot, so it
+        // is no other key, and the store removes what a stopped save left there.
+        let staging = path.file_name().map(|name| {
+            let mut staging = std::ffi::OsString::from(".");
+            staging.push(name);
+            staging.push(".tmp");
+            path.with_file_name(staging)
+        });
+        let repair = match staging {
+            Some(staging) if links != 1 => {
+                let copy = crate::escape::shell_name(staging.as_os_str().as_bytes());
+                format!(
+                    "{path:?} has {links} hard links, for example from a backup program that \
+                     links files instead of copying them. Put a copy with one link in its place: \
+                     `rm -f {copy} && cp -p {file} {copy} && mv {copy} {file}`. A file {staging:?} \
+                     is what a stopped save left, and no key is read from it."
+                )
+            }
+            _ if links != 1 => format!("{path:?} has {links} hard links."),
+            _ => {
+                format!("{path:?} has mode {mode:04o}. Give it back its mode: `chmod 600 {file}`.")
+            }
+        };
+        e.with_hint(format!(
+            "{repair} Each file in this folder must have mode 0600 and one link. Where keys are \
+             stored without encryption, one such file stops every key."
+        ))
+    })
 }
 
 /// What the header of a secret file says.
@@ -2508,6 +2554,75 @@ mod tests {
 
         assert!(remove_secret(&paths, "alpha").unwrap());
         assert!(!remove_secret(&paths, "alpha").unwrap());
+    }
+
+    #[test]
+    fn a_second_link_or_mode_of_another_secret_is_named_with_its_repair() {
+        let (_tmp, paths) = test_paths();
+        let nowhere = Path::new("/nonexistent/systemd-creds");
+        for name in ["alpha", "beta"] {
+            let mode = store_secret_with_creds_bin(&paths, name, b"secret", nowhere).unwrap();
+            assert_eq!(mode, StorageMode::PrivateFile);
+        }
+        let sdir = secrets_dir_path(&paths).unwrap();
+        let beta = sdir.join("beta");
+        // The control: without a marker, reading one secret looks at all files, and they are fine.
+        assert!(!sdir.join(BACKEND_MARKER_FILE).exists());
+        assert!(read_secret_with_creds_bin(&paths, "alpha", nowhere).is_ok());
+
+        // A backup program links the other file from a folder beside it.
+        let backup = sdir.parent().unwrap().join("backup-of-beta");
+        fs::hard_link(&beta, &backup).unwrap();
+        let err = read_secret_with_creds_bin(&paths, "alpha", nowhere).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::UnsafeFolder, "{err}");
+        let hint = err.hint.unwrap_or_default();
+        let file = crate::escape::shell_name(beta.as_os_str().as_bytes());
+        assert!(
+            hint.contains(&format!("{beta:?} has 2 hard links")),
+            "{hint}"
+        );
+        assert!(hint.contains(&format!(" && cp -p {file} ")), "{hint}");
+        // The command of the hint repairs it. It touches no other key, also not one with the name of
+        // the file beside it, and it replaces what a stopped save left at the staging name.
+        let store = |name: &str, value: &[u8]| {
+            fs::write(sdir.join(name), value).unwrap();
+            fs::set_permissions(sdir.join(name), Permissions::from_mode(0o600)).unwrap();
+        };
+        store("beta.new", b"sandyard-secret-v1:raw\nanother key");
+        store(
+            ".beta.tmp",
+            b"sandyard-secret-v1:raw\nleft by a stopped save",
+        );
+        let command = hint.split('`').nth(1).unwrap();
+        let ran = Command::new("/bin/sh")
+            .args(["-c", command])
+            .status()
+            .unwrap();
+        assert!(ran.success(), "{command}");
+        assert!(read_secret_with_creds_bin(&paths, "alpha", nowhere).is_ok());
+        assert_eq!(
+            read_secret_with_creds_bin(&paths, "beta", nowhere)
+                .unwrap()
+                .as_bytes(),
+            b"secret"
+        );
+        assert_eq!(
+            read_secret_with_creds_bin(&paths, "beta.new", nowhere)
+                .unwrap()
+                .as_bytes(),
+            b"another key"
+        );
+        assert!(!sdir.join(".beta.tmp").exists());
+        assert_eq!(fs::read(&backup).unwrap(), fs::read(&beta).unwrap());
+
+        // Another mode.
+        fs::set_permissions(&beta, Permissions::from_mode(0o644)).unwrap();
+        let err = read_secret_with_creds_bin(&paths, "alpha", nowhere).unwrap_err();
+        let hint = err.hint.unwrap_or_default();
+        assert!(hint.contains(&format!("{beta:?} has mode 0644")), "{hint}");
+        assert!(hint.contains(&format!("`chmod 600 {file}`")), "{hint}");
+        fs::set_permissions(&beta, Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_with_creds_bin(&paths, "alpha", nowhere).is_ok());
     }
 
     #[test]

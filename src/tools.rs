@@ -517,6 +517,11 @@ impl Owner {
         self
     }
 
+    /// The project of the start that this is about, if any.
+    pub(crate) fn project(&self) -> Option<&ProjectIdentity> {
+        self.project.as_ref()
+    }
+
     /// The folders of the project that this is about. There are none when it is about no project.
     pub(crate) fn project_folders(&self) -> SandyardResult<ProjectFolders> {
         let project = self.project.as_ref();

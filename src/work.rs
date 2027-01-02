@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::delete::witness::Owned;
 use crate::escape::{escape_untrusted, shell_name};
 use crate::folders::{anchor, child, error, open_checked_dir, open_in_root, pinned, refuse};
 use crate::handover::Inventory;
@@ -93,6 +94,10 @@ pub(crate) struct Look {
     pub(crate) worktrees: Worktrees,
     /// The look asks only the copy. Who deletes a yard asks the owner's Git for this too.
     pub(crate) taken_back: Option<Gone>,
+    /// What this look has counted as the owner's, because a branch or a tag had it. Who deletes the
+    /// yard makes sure of it again, see [`crate::delete::witness`].
+    #[serde(skip)]
+    pub(crate) owned: Owned,
 }
 
 impl Gone {
@@ -263,7 +268,7 @@ impl Eye<'_> {
             format!(
                 "Git gives no clear answer about it (status {}): {}",
                 answer.status_code,
-                escape_untrusted(said, 300)
+                crate::report::said_by_git(said, 300)
             ),
         );
         // What Git says only chooses between these sentences. It cuts a message off after 4096 bytes,
@@ -337,6 +342,13 @@ impl Eye<'_> {
             deliveries.clone().filter(|id| *id != meta.base_commit),
         );
         owned.extend(deliveries.clone().filter(|id| !missing.contains_key(id)));
+        let held = deliveries.clone().filter(|id| *id != meta.base_commit);
+        let held = held
+            .filter(|id| !missing.contains_key(id))
+            .map(str::to_owned);
+        look.owned.delivered = held.collect();
+        look.owned.delivered.sort_unstable();
+        look.owned.delivered.dedup();
         // A delivery is recorded before it arrives. Only a commit actually in the copy
         // can go with it. Count it separately from the agent's work, even when it is
         // loose. Never exclude an uncertain delivery from automatic checks without
@@ -362,6 +374,8 @@ impl Eye<'_> {
                 look.deliveries.push(
                     "Git could not check which earlier deliveries would go with the copy".into(),
                 );
+                // One of them may be the last copy, and nobody can ask about it when the yard goes.
+                look.owned.unknown = true;
             }
             // Show the newest syncs first, then the other commits the owner
             // gave the copy. A commit can be in both lists.
@@ -372,6 +386,10 @@ impl Eye<'_> {
                 if present.contains(id) {
                     let offered = meta.offers.iter().any(|offer| offer == id);
                     look.deliveries.push(delivery_line(id, offered, available));
+                    // The owner's Git may not have it, now or when the yard goes: then the copy
+                    // can have the last one. Who deletes the yard asks, see [`crate::delete::witness`].
+                    look.owned.delivered.push(id.to_owned());
+                    look.owned.named.push(id.to_owned());
                 } else if search == Search::Retention {
                     continue;
                 }
@@ -379,6 +397,14 @@ impl Eye<'_> {
             }
         }
         owned.extend(self.also);
+        look.owned.landed = self
+            .also
+            .iter()
+            .chain(&self.landed)
+            .map(|c| c.to_string())
+            .collect();
+        look.owned.landed.sort_unstable();
+        look.owned.landed.dedup();
         self.worktrees(&mut look)?;
         // Every branch, tag and stash, and the commit of every worktree. What was landed is in the
         // base, wherever the owner's branch is now.
@@ -1270,7 +1296,7 @@ pub(crate) fn delivery_advice(lines: &[String]) -> Vec<String> {
 }
 
 /// The number comes from the checked copy note, never from the agent's Git.
-fn delivery_line(id: &str, offered: bool, available: bool) -> String {
+pub(crate) fn delivery_line(id: &str, offered: bool, available: bool) -> String {
     let short = &id[..12];
     let how = if offered {
         "delivered with `sandyard sync`"
@@ -1451,6 +1477,8 @@ pub(crate) mod tests {
         /// Nobody finds this folder between the end of `ls-files` and the beginning of `status`. The files in
         /// it do not change by that, not even their times.
         pub(crate) static AWAY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        /// The copy gives no answer about the deliveries that it has.
+        pub(crate) static NO_DELIVERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// In the place of the path of nono.
@@ -1802,6 +1830,9 @@ pub(crate) mod tests {
     ) -> SandyardResult<SafeGitOutput> {
         let name = args.iter().find(|word| !word.starts_with('-'));
         ASKED.with_borrow_mut(|all| all.extend(name.map(|name| name.to_string())));
+        if NO_DELIVERIES.get() && args.contains(&"--no-walk=unsorted") {
+            return Err(refuse("This test gives no answer about deliveries."));
+        }
         let away = AWAY
             .with_borrow(|folder| Some((folder.clone()?, folder.as_ref()?.with_extension("away"))));
         if let (Some(&"status"), Some((folder, away))) = (name, &away) {

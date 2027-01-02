@@ -22,6 +22,8 @@
 //!    (`setsid` and `TIOCSCTTY` in the child, with every file above 2 closed), reports any
 //!    `execve` or process-creation failure before closing the pipe, and stays in the yard as the
 //!    parent carrying frames on the first of the two sockets.
+//! 6. When the command ends by itself, the starter first passes on what programs of the yard have
+//!    written to their open connections ([`pass_on_ports`]), then says the exit code and ends.
 //!
 //! When the pipe closes before `started` (or carries `refused` from a pre-exec failure), the
 //! command cannot have run; once `started` has been read without `refused` or an `errno`, any
@@ -96,6 +98,13 @@ const LAST_WORDS: Duration = Duration::from_secs(2);
 /// Bound on sending what is still queued on the link before the starter exits. The exit codes do
 /// not need it: [`say_last_exits`] sends them where nothing else can be in their way.
 const EXIT_FLUSH_TIME: Duration = Duration::from_secs(2);
+/// How long the end of a yard may wait for the bytes of its published connections, see
+/// [`pass_on_ports`].
+const PASS_ON_TIME: Duration = Duration::from_secs(2);
+/// And how long it waits while nothing moves, for example because a caller reads nothing.
+const PASS_ON_STALL: Duration = Duration::from_millis(500);
+/// The most that one connection still passes on: more than its two buffers in the kernel hold.
+const PASS_ON_BYTES: usize = 16 * 1024 * 1024;
 /// Supervisor-side bound on waiting for `Opened` / `OpenFailed` on a pending `open exec` or
 /// `open port` request (for example if the agent stopped `internal-starter` with `SIGSTOP`).
 const PENDING_OPEN_TIMEOUT: Duration = Duration::from_secs(6);
@@ -2028,6 +2037,13 @@ fn run_starter_role_inner(
         if let Some(status) = ended {
             let code = status_exit_code(status);
             if let Some(mut l) = link.take() {
+                // An end by a signal must not get slower, so nothing is passed on then. Ctrl-C and
+                // a kill for memory often end a command so, but not always: a shell or `npm` can
+                // catch the signal and end with a code. Then the limits of `pass_on_ports` hold.
+                if status.signal().is_none() {
+                    let delivery = import.as_ref().map(|import| import.channel);
+                    pass_on_ports(&mut l, &mut ports, delivery);
+                }
                 let frame = match status.signal() {
                     Some(signal) => Frame::AgentSignal(signal),
                     None => Frame::Exit {
@@ -2116,6 +2132,71 @@ fn run_starter_role_inner(
         } else {
             let mut pfds = [watch(Some(&bell.hear), libc::POLLIN)];
             wait(&mut pfds, import_wait, None)?;
+        }
+    }
+}
+
+/// The main command has ended by itself. What programs of the yard have already written to their
+/// open connections still goes out, until the supervisor has handed it to the callers: it gives the
+/// window back only then. Nothing new starts here, and every other frame is left aside. The
+/// supervisor goes on as before, and when it ends the yard, this process is killed like everything
+/// else. The connection `delivery` is left alone: a delivery that the end stops stays stopped.
+fn pass_on_ports(link: &mut FrameLink, ports: &mut PortMux, delivery: Option<u32>) {
+    let end = Instant::now() + PASS_ON_TIME;
+    let mut moved = Instant::now();
+    let mut taken = HashMap::new();
+    loop {
+        let Ok(step) = ports.pass_on(link, &mut taken, PASS_ON_BYTES, delivery) else {
+            return;
+        };
+        let queued = link.outbound_bytes();
+        if link.flush().is_err() {
+            return;
+        }
+        if step.queued || link.outbound_bytes() < queued {
+            moved = Instant::now();
+        }
+        if !step.waiting && !link.wants_write() {
+            return;
+        }
+        let last = end.min(moved + PASS_ON_STALL);
+        let left = last.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let mut files = vec![libc::pollfd {
+            fd: link.as_fd().as_raw_fd(),
+            events: link.poll_events(),
+            revents: 0,
+        }];
+        // While frames wait for the supervisor, more of them would only pile up.
+        if !link.wants_write() {
+            files.extend(step.readable.iter().map(|&fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }));
+        }
+        if wait(&mut files, Some(left), None).is_err() || link.read_available().is_err() {
+            return;
+        }
+        loop {
+            match link.next_frame() {
+                Ok(Some(frame @ (Frame::Window { channel, .. } | Frame::Close { channel })))
+                    if Some(channel) != delivery && ports.has_channel(channel) =>
+                {
+                    if ports.handle_frame(frame, link).is_err() {
+                        return;
+                    }
+                    moved = Instant::now();
+                }
+                Ok(Some(_)) => (),
+                Ok(None) => break,
+                Err(_) => return,
+            }
+        }
+        if link.is_eof() {
+            return;
         }
     }
 }
@@ -4270,5 +4351,24 @@ mod tests {
             lost.contains("sandyard sync`") && lost.contains(import::START_AGAIN),
             "{lost}"
         );
+    }
+
+    #[test]
+    fn the_end_of_a_yard_waits_no_longer_than_the_page_says() {
+        assert_eq!(
+            (PASS_ON_TIME, PASS_ON_STALL, PASS_ON_BYTES),
+            (Duration::from_secs(2), Duration::from_millis(500), 16 << 20)
+        );
+        let page = "It stops after 2 seconds, after 16 MiB for one connection, or when nothing moves for \
+                    half a second";
+        assert!(include_str!("../docs/limits.md").contains(page));
+        // What is taken by then still goes out before the exit code, so both times count.
+        assert_eq!(EXIT_FLUSH_TIME, Duration::from_secs(2));
+        let whole = (PASS_ON_TIME + EXIT_FLUSH_TIME).as_secs();
+        let page = format!(
+            "What it has taken by then may need 2 seconds more to go out, so the yard can stay about \
+             {whole} seconds after its command"
+        );
+        assert!(include_str!("../docs/limits.md").contains(&page), "{page}");
     }
 }

@@ -155,6 +155,10 @@ If that happens, ask the agent to commit the file as it was. Then run `sandyard 
 
 After an interrupted landing, a tracked filtered file that neither the present commits nor that landing touch does not stop the next landing. If that landing did touch the file, or its commit cannot be read any more, `sandyard land` refuses and names the filter. Look at the file with `git --literal-pathspecs diff -- FILE` and your filter on. In Bash or Zsh, replace `FILE` with the whole name shown by `sandyard land`, including the quotes. Save it in the new folder beside the project that the answer names (`mkdir` stops if something is there by now). Put back the bytes that Git has with the filter switched off for that one command, including `required=false`. Then land. If it held your edit: put the saved file back. If it held what the interrupted landing wrote: remove the file and run `git --literal-pathspecs checkout -- FILE` so your Git writes it again with the filter. A plain `git checkout` after the stored bytes does not run the filter, because Git then thinks the file is unchanged.
 
+## A backup program links the files of keys
+
+A backup program that makes hard links instead of copies gives each file in `~/.local/share/sandyard/secrets/` a second link, and Sandyard then refuses that key with `unsafe-folder`, or every key, model key and App key where keys are stored without encryption, as on Ubuntu 24.04. Leave that folder out of such a backup, and put a copy in the place of each file that the refusal names with the `cp -p` and `mv` command of its hint. A start with `--model-server` whose own server key has a second link refuses with `missing-protection` instead and gives the `sandyard model add` command: where keys are stored without encryption, that command then refuses with the hint.
+
 ## A server behind address translation, or with a private address
 
 There are two separate cases:

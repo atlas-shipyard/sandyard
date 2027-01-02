@@ -1705,7 +1705,7 @@ fn dispatch_with_output(
                 },
         } => {
             let (id, file) = (app_id.as_deref(), key_file.as_deref());
-            push::github::run_push_on_command(
+            match push::github::run_push_on_command(
                 paths,
                 guard.as_ref(),
                 id,
@@ -1713,8 +1713,11 @@ fn dispatch_with_output(
                 replace_key,
                 project.as_deref(),
                 yard.as_ref(),
-            )?;
-            Ok(0)
+            ) {
+                Ok(()) => Ok(0),
+                Err(_) if push::github::skip_blocked_cancel_refusal() => Ok(REFUSAL_EXIT_CODE),
+                Err(refusal) => Err(refusal),
+            }
         }
         Command::Push {
             action: PushAction::Off { project, yard },

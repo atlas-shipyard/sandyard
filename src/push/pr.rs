@@ -64,6 +64,8 @@ const MAX_ERROR_DRAIN_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum time spent draining an unread oversized request body after sending an error response.
 const ERROR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The permissions of the App as section 3 of `docs/pushing.md` names them.
+const TOKEN_MINT_FAILED_HINT: &str = "If the GitHub App is still installed, check that it has `Administration: Read-only`, `Contents: Read and write` and `Pull requests: Read and write` on this repository.";
 const USAGE_HINT: &str = "Send POST http://pulls.sandyard.internal/ with Content-Type: application/json and a JSON object containing \"title\" and \"head\" (and optional \"body\", \"base\", \"draft\").";
 
 /// Non-secret route context passed into `internal-route` for `pulls.sandyard.internal`.
@@ -1327,7 +1329,7 @@ fn create_pull_request_on_github(
             "502 Bad Gateway",
             "token-mint-failed",
             format!("GitHub made no pull-request token. {}", why.words()),
-            "If the GitHub App is still installed, check that it has `Pull requests: Read and write` and `Contents: Read-only` on this repository.",
+            TOKEN_MINT_FAILED_HINT,
         )
         .with_branch(&input.head);
         failed.0.problem = Some(failed.message.clone());
@@ -1702,6 +1704,32 @@ mod tests {
 
     fn yard(name: &str) -> YardId {
         YardId::new(name).unwrap()
+    }
+
+    #[test]
+    fn the_hint_of_a_refused_token_names_the_permissions_of_the_page() {
+        let page = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/pushing.md"),
+        )
+        .unwrap();
+        let section = page.split("\n## 3. ").nth(1).unwrap();
+        let section = section.split("\n## ").next().unwrap();
+        let named: Vec<String> = section
+            .lines()
+            .filter_map(|line| {
+                let (_, item) = line.trim_start().split_once(". **")?;
+                let (what, rest) = item.split_once("**: **")?;
+                let (access, _) = rest.split_once("**")?;
+                Some(format!("`{what}: {access}`"))
+            })
+            .collect();
+        assert_eq!(named.len(), 3, "{named:?}");
+        for permission in &named {
+            assert!(
+                TOKEN_MINT_FAILED_HINT.contains(permission.as_str()),
+                "{permission}: {TOKEN_MINT_FAILED_HINT}"
+            );
+        }
     }
 
     #[test]

@@ -243,6 +243,8 @@ pub enum SkippedKey {
     NoOther(AllowedServer),
     /// These keys of the run serve its server.
     Others(AllowedServer, Vec<String>),
+    /// Other keys of the run are for its server, but no request can use one of them.
+    NoUsable(AllowedServer),
 }
 
 impl RoutePlan {
@@ -606,6 +608,10 @@ fn attach_model_route(
     plan: &mut RoutePlan,
 ) -> SandyardResult<()> {
     let server = crate::model::load_model_server_checked(paths, server_name)?;
+    // The owner has chosen this server, so a run without a key for it is no use.
+    if server.has_key() {
+        crate::model::require_usable_key(paths, server.name())?;
+    }
     let (selected_models, selected_model) = match requested_model {
         Some(id) => {
             crate::model::validate_model_id(id)?;

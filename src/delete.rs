@@ -20,9 +20,10 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub mod retention;
+pub(crate) mod witness;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -193,6 +194,8 @@ impl WorkPreview {
             unfinished,
             worktrees,
             taken_back,
+            // Only for the deletion.
+            owned: _,
         } = look;
         // The preview promises an exact number. Git may already have collected the landing.
         let taken_back = taken_back.map_or(Some(0), |gone| gone.commits)?;
@@ -387,7 +390,7 @@ fn execute(
     let seconds = if force { TIME_WITH_FORCE } else { TIME };
     let seen = match held.is_empty() {
         true => Ok(vec![]),
-        false => offline::look(paths, &layout.yard_id, &project.worktree_root, seconds),
+        false => look(paths, &layout.yard_id, &project.worktree_root, seconds),
     };
     let mut view = View { held, seen };
     let (layout, lock) = take(Some(&layout.yard_id), facts)?;
@@ -414,6 +417,25 @@ fn execute(
     let sign_ins = describe_sign_ins(&facts.sign_ins);
     let mut lost = String::new();
     let saved = crate::checkpoint::checkpoint_summary(&layout, &mut lost);
+    // What the look has counted as the owner's. Right before the yard goes, a branch or a tag of the
+    // owner must still hold it, see [`witness`].
+    // `whose` is the copy of each claim, where it has one.
+    let (mut owned, mut whose, mut unclear) = (vec![], vec![], None);
+    for (n, held) in view.held.iter().enumerate() {
+        let look = view.seen.as_ref().ok().and_then(|seen| held.seen(seen));
+        if let (Some(meta), Some(seen @ Seen { look: Ok(_), .. })) = (&held.meta, look) {
+            match witness::Claim::all(meta, &seen.owned) {
+                Ok(claims) => {
+                    whose.extend(claims.iter().map(|_| n));
+                    owned.extend(claims);
+                }
+                Err(e) => unclear = unclear.or(Some((n, e))),
+            }
+        }
+    }
+    if let Ok(Some(saved)) = &saved {
+        owned.extend(saved.held.iter().cloned());
+    }
     if dry_run {
         for held in &mut view.held {
             held.gone = Some(held.is_gone());
@@ -428,10 +450,11 @@ fn execute(
     // Only for the advice.
     let in_a_yard = matches!(yards::own_place(paths, &project), Ok(Some(_)));
     let anyway = line("sandyard delete --force");
+    let unchanged = facts.unchanged();
     let refused = |mut refusal: Refusal| {
         if dry_run {
             refusal.message.push('\n');
-            refusal.message += facts.unchanged();
+            refusal.message += unchanged;
         }
         refusal
     };
@@ -449,6 +472,22 @@ fn execute(
             Err(_) => refusal.message += " Sandyard cannot count the checkpoints in this yard.",
         }
         return Err(refused(refusal));
+    }
+    // In the preview the copy that stops the deletion is not safe.
+    let mut blocks = |copy: Option<&usize>| {
+        if let Some(preview) = copy.and_then(|n| facts.copies.get_mut(*n)) {
+            preview.safe = false;
+        }
+    };
+    if !force && let Some((copy, mut e)) = unclear {
+        blocks(Some(&copy));
+        if dry_run {
+            e.message = e
+                .message
+                .replace(" Nothing was deleted.", " `sandyard delete` would refuse.");
+        }
+        add_deletion_hint(&mut e, anyway.as_deref());
+        return Err(refused(e));
     }
     // The look at the copies cannot see this. What has landed is in the project, but maybe not on its disk.
     if !force && let Err(mut e) = land::check_sure(view.held.iter().filter_map(|h| h.meta.as_ref()))
@@ -474,7 +513,41 @@ fn execute(
             refused(refusal)
         })?;
 
+    // The search for the branches gets as much time as the look.
+    let until = Instant::now() + Duration::from_secs(TIME);
+    let advice = |mut e: Refusal| {
+        match e.kind {
+            RefusalKind::GitFailed => add_deletion_hint(&mut e, anyway.as_deref()),
+            // The last copy of a delivery: first the way to save it.
+            RefusalKind::UnlandedCommits if e.hint.is_some() => {
+                add_deletion_hint(&mut e, anyway.as_deref())
+            }
+            // A landing that has gone meanwhile. The next look counts it.
+            RefusalKind::UnlandedCommits => {
+                e.hint = Some(line("sandyard delete").map_or_else(
+                    || CHOOSE_AGAIN.to_owned(),
+                    |line| {
+                        format!(
+                            "Run `{line}` again. It then counts these commits, and says what to do."
+                        )
+                    },
+                ));
+            }
+            _ => (),
+        }
+        e
+    };
     if dry_run {
+        // The same search as before a deletion, which only reads. Only the last comparison is missing.
+        let mut gone = String::new();
+        if !force {
+            let mut held = witness::Held::new(owned, until, false);
+            if let Err(e) = held.find() {
+                blocks(held.blocked.and_then(|n| whose.get(n)));
+                return Err(refused(advice(e)));
+            }
+            gone = given_and_gone(&held);
+        }
         let resolved = yards::resolved(paths)?;
         let name = Path::new(layout.yard_id.as_str());
         check_removal(&anchor(&resolved.yards_dir)?, name)
@@ -485,7 +558,7 @@ fn execute(
             "`sandyard delete` would delete the yard {}, with {copies}, {sign_ins}{checkpoints}, \
              the rules of the yard and everything else in the agent's home.\n{}{}\n",
             layout.yard_id,
-            match view.describe() + &old_copies {
+            match view.describe() + &old_copies + &gone {
                 text if text.is_empty() => text,
                 text => format!("This would go with it:\n{text}"),
             },
@@ -497,23 +570,60 @@ fn execute(
         Some(id) => yards::check_instance(dir, &project, &layout.yard_id, id),
         None => Ok(()),
     };
-    remove(paths, &project, &layout, lock, force, last).map_err(|mut e| {
-        if e.kind == RefusalKind::GitFailed {
-            add_deletion_hint(&mut e, anyway.as_deref());
-        }
-        e
-    })?;
+    let mut held = (!force).then(|| witness::Held::new(owned, until, false));
+    remove(paths, &project, &layout, lock, force, held.as_mut(), last).map_err(advice)?;
+    let meanwhile = held.as_ref().map_or(String::new(), given_and_gone);
     say(&format!(
         "Deleted the yard {}, with {copies}, {sign_ins}{checkpoints}, the rules of the yard and \
          everything else in the agent's home.\n{}The log stays. To see it: sandyard log {}\n",
         layout.yard_id,
-        match view.describe() + &old_copies {
+        match view.describe() + &old_copies + &meanwhile {
             text if text.is_empty() => text,
             text => format!("This is gone with it:\n{text}"),
         },
         yard_option(&layout.yard_id)
     ));
     Ok(())
+}
+
+/// Deliveries do not stop a deletion while the project has them. Those that no branch or tag holds
+/// are named with the way to keep them, once: the look has named those of the present copies already.
+fn given_and_gone(held: &witness::Held) -> String {
+    let mut lines = String::new();
+    for claim in held.gone.iter().filter(|claim| !claim.named) {
+        lines += &format!(
+            "    {}\n",
+            crate::work::delivery_line(&claim.commit, claim.offered, true)
+        );
+    }
+    match lines.is_empty() {
+        true => lines,
+        false => format!("  Given to the yard, and on no branch or tag of yours now:\n{lines}"),
+    }
+}
+
+/// The look of the offline service at every copy, for which `delete` has given the lock away.
+fn look(
+    paths: &SandyardPaths,
+    yard: &YardId,
+    project: &Path,
+    seconds: u64,
+) -> SandyardResult<Vec<Seen>> {
+    #[cfg(test)]
+    if let Some(look) = LOOK.take() {
+        return look(paths, yard, project);
+    }
+    offline::look(paths, yard, project, seconds)
+}
+
+/// A look without walls in its place, after which a test can change something.
+#[cfg(test)]
+pub(crate) type TestLook =
+    Box<dyn FnOnce(&SandyardPaths, &YardId, &Path) -> SandyardResult<Vec<Seen>>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOK: std::cell::RefCell<Option<TestLook>> = const { std::cell::RefCell::new(None) };
 }
 
 fn add_deletion_hint(e: &mut Refusal, line: Option<&str>) {
@@ -637,6 +747,9 @@ pub(crate) struct Seen {
     /// Used only inside the locked retention check, never in the reply to `delete`.
     #[serde(skip)]
     head: Option<String>,
+    /// What the look has counted as the owner's.
+    #[serde(default)]
+    pub(crate) owned: witness::Owned,
 }
 
 /// Only for the offline service, which holds the lock over all copies. An error in one copy does
@@ -720,7 +833,9 @@ fn look_with_scratch(
             Search::Delete
         };
         let mut look = eye.inspect(&mut names_left, search);
+        let mut owned = witness::Owned::default();
         if let Ok(seen) = &mut look {
+            owned = std::mem::take(&mut seen.owned);
             seen.taken_back = gone;
             if also_lost && older {
                 head = eye.head().ok();
@@ -735,6 +850,7 @@ fn look_with_scratch(
             copy: file_name(&layout.copy_dir),
             look,
             head,
+            owned,
         });
     }
     Ok(all)
@@ -756,8 +872,12 @@ struct Held {
 
 impl Held {
     fn look<'a>(&self, seen: &'a [Seen]) -> Option<&'a SandyardResult<Look>> {
+        self.seen(seen).map(|s| &s.look)
+    }
+
+    fn seen<'a>(&self, seen: &'a [Seen]) -> Option<&'a Seen> {
         let name = file_name(&self.layout.copy_dir);
-        seen.iter().find(|s| s.copy == name).map(|s| &s.look)
+        seen.iter().find(|s| s.copy == name)
     }
 
     /// The owner's folder, which can be gone by now.
@@ -975,7 +1095,15 @@ fn quoted(name: &[u8]) -> String {
 
 /// A closed output must not turn a deletion into an error.
 fn say(text: &str) {
+    #[cfg(test)]
+    SAID.with_borrow_mut(|said| said.push_str(text));
     let _ = io::stdout().lock().write_all(text.as_bytes());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread has said.
+    pub(crate) static SAID: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Looks only for the name of the file, and never opens it.
@@ -1293,14 +1421,16 @@ fn not_all(paths: &SandyardPaths, root: &File, yard: &YardId, e: &Refusal) -> Re
 /// `force` an error there is only told, because the owner has asked for the end of all of it.
 ///
 /// `last` sees the yard, with its lock, just before it loses its name. With an error from it nothing
-/// is deleted.
+/// is deleted. Before that the branches and tags of the owner must still hold what `held` names, see
+/// [`witness`].
 fn remove(
     paths: &SandyardPaths,
     project: &ProjectIdentity,
     layout: &YardLayout,
     lock: YardLock,
     force: bool,
-    last: impl FnOnce(&File, &YardLock) -> SandyardResult<()>,
+    mut held: Option<&mut witness::Held>,
+    mut last: impl FnMut(&File, &YardLock) -> SandyardResult<()>,
 ) -> SandyardResult<()> {
     // Before the lock on all yards, because this can take some seconds beside a program that writes a
     // lot.
@@ -1322,31 +1452,95 @@ fn remove(
     let root = anchor(yards_dir)?;
     let aside = aside(&layout.yard_id);
     let resolved = yards::resolved(paths)?;
-    // This holds the lock on the yards folder, as `allow`, a start and the cleanup do.
-    let guard = yards::edit_yard_to_delete(paths, project, Some(&layout.yard_id), |dir, _| {
-        let mine = Stamp::of(&lock)?.file;
-        if inode(&child(dir, Path::new(".lock")).map_err(error)?)? != mine {
-            return Err(refuse("The yard was replaced. Nothing was deleted."));
+    let mut tries = 0;
+    let guard = loop {
+        tries += 1;
+        // Outside the lock of all yards, because the search can take long in a large project.
+        let found = match held.as_deref_mut() {
+            Some(held) if !held.claims.is_empty() => Some(held.find()?),
+            _ => None,
+        };
+        let mut answer = witness::Answer::Same;
+        // This holds the lock on the yards folder, as `allow`, a start and the cleanup do.
+        let taken = yards::edit_yard_to_delete(paths, project, Some(&layout.yard_id), |dir, _| {
+            if found.as_ref().is_some_and(|found| found.moved) {
+                answer = witness::Answer::Moved;
+                return Err(refuse("A branch or tag has moved. Nothing was deleted."));
+            }
+            let mine = Stamp::of(&lock)?.file;
+            if inode(&child(dir, Path::new(".lock")).map_err(error)?)? != mine {
+                return Err(refuse("The yard was replaced. Nothing was deleted."));
+            }
+            // The cleanup of another command asks for this lock, also when the lock file is gone.
+            let guard = File::open(pinned(dir)).map_err(error)?;
+            guard.try_lock().map_err(|_| yards::busy())?;
+            if child(&root, &aside).is_ok() {
+                return Err(refuse("The temporary name is taken. Nothing was deleted."));
+            }
+            last(dir, &lock)?;
+            if let Some(found) = &found {
+                answer = found.compare();
+                if !matches!(answer, witness::Answer::Same) {
+                    return Err(refuse("The comparison refused. Nothing was deleted."));
+                }
+            }
+            // Under its other name, this mark would bring a half deleted yard back.
+            yards::unmark_entered(dir)?;
+            // Only the rest of an earlier command. All else is whole until the yard has its other name.
+            cleanup_handover(layout, &lock)?;
+            let at = |name: &Path| pinned(&root).join(name);
+            let (named, away) = (at(Path::new(layout.yard_id.as_str())), at(&aside));
+            fs::rename(&named, &away).map_err(error)?;
+            // What `push on --yard` gave to this yard must not wait for the next one with its name.
+            // Only now, so that no refusal before can leave the yard without it. Nobody can use the
+            // name meanwhile: a new yard needs this lock, and `push on --yard` finds the yard gone.
+            // If it fails, the yard keeps its name and its settings.
+            if let Err(e) = crate::push::apps::forget_yard(paths, project, &layout.yard_id) {
+                // The yard has its name again, and with it everything that it had. Else the rest goes
+                // as after a sudden end: a new yard with this name takes it out of the settings first.
+                fs::rename(&away, &named).map_err(error)?;
+                return Err(name_stays(&layout.yard_id, &e));
+            }
+            Ok(guard)
+        });
+        match (taken, answer) {
+            (Ok(guard), _) => break guard,
+            (Err(_), witness::Answer::Moved) if tries < witness::TRIES => continue,
+            (Err(_), witness::Answer::Moved) => {
+                return Err(Refusal::new(
+                    RefusalKind::YardBusy,
+                    format!(
+                        "Your branches or tags moved each time Sandyard made sure that they still \
+                         hold what the yard {} has counted as yours. Nothing was deleted.",
+                        layout.yard_id
+                    ),
+                )
+                .with_hint("Try again when nothing changes them."));
+            }
+            (Err(_), witness::Answer::Late(folder)) => {
+                let folder = quoted(folder.as_os_str().as_bytes());
+                return Err(Refusal::new(
+                    RefusalKind::GitFailed,
+                    format!(
+                        "Git in your project {folder} did not answer within {} seconds, while \
+                         Sandyard made sure that your branches and tags still hold what the yard {} \
+                         has counted as yours. No other yard could start meanwhile, so Sandyard did \
+                         not wait longer. Nothing was deleted.",
+                        witness::COMPARE_TIME.as_secs_f32(),
+                        layout.yard_id
+                    ),
+                )
+                .with_hint("Try again when the computer and its disk are less busy."));
+            }
+            (Err(_), witness::Answer::Refused(mut e)) => {
+                if !e.message.ends_with("Nothing was deleted.") {
+                    e.message = format!("{} Nothing was deleted.", e.message.trim_end());
+                }
+                return Err(e);
+            }
+            (Err(e), witness::Answer::Same) => return Err(e),
         }
-        // The cleanup of another command asks for this lock, also when the lock file is gone.
-        let guard = File::open(pinned(dir)).map_err(error)?;
-        guard.try_lock().map_err(|_| yards::busy())?;
-        if child(&root, &aside).is_ok() {
-            return Err(refuse("The temporary name is taken. Nothing was deleted."));
-        }
-        last(dir, &lock)?;
-        // Under its other name, this mark would bring a half deleted yard back.
-        yards::unmark_entered(dir)?;
-        // Only the rest of an earlier command. All else is whole until the yard has its other name.
-        cleanup_handover(layout, &lock)?;
-        // What `push on --yard` gave to this yard must not wait for the next one with its name.
-        // If the rename then fails, the yard is there without it, which only closes.
-        crate::push::apps::forget_yard(paths, project, &layout.yard_id)
-            .map_err(|e| name_stays(&layout.yard_id, &e))?;
-        let at = |name: &Path| pinned(&root).join(name);
-        fs::rename(at(Path::new(layout.yard_id.as_str())), at(&aside)).map_err(error)?;
-        Ok(guard)
-    })?;
+    };
     let removed = yards::remove_rest(&resolved, &root, &layout.yard_id);
     drop((guard, lock));
     removed.map_err(|e| not_all(&resolved, &root, &layout.yard_id, &e))
@@ -1503,6 +1697,7 @@ mod tests {
             copy: format!("copy-{n:03}"),
             look: look(n),
             head: None,
+            owned: Default::default(),
         };
         View {
             held: (0..copies).map(held).collect(),
@@ -1675,6 +1870,167 @@ mod tests {
         assert!(layout.yard_dir.is_dir());
     }
 
+    /// Sixteen places, each with a landing on its branch, and a Git that is slow under the lock of all
+    /// yards. Sixteen repositories end at the one time for all of them and say which folder was slow;
+    /// sixteen worktrees of one repository are one question and go. Another yard starts meanwhile.
+    #[test]
+    fn sixteen_places_share_one_time_and_another_yard_starts_meanwhile() {
+        use crate::delete::witness::{AFTER_FINDING, COMPARED, Claim, Held};
+        use crate::update::tests::git as run;
+        use std::os::unix::fs::PermissionsExt;
+        for one_repository in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let (paths, project, layout, lock) = real_yard(&root);
+            let slow = root.join("slow");
+            let git = root.join("slow-git");
+            let script = format!(
+                "#!/bin/sh\n[ -e '{}' ] && sleep 0.3\n\
+                 exec /usr/bin/git \"$@\"\n",
+                slow.display()
+            );
+            fs::write(&git, script).unwrap();
+            fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut claims = vec![];
+            let first = root.join("p0");
+            for n in 0..16 {
+                let top = root.join(format!("p{n}"));
+                if n == 0 || !one_repository {
+                    fs::create_dir(&top).unwrap();
+                    run(&top, &["init", "-q", "-b", "main"]);
+                    run(&top, &["commit", "-q", "--allow-empty", "-m", "landed"]);
+                } else {
+                    let branch = format!("b{n}");
+                    let top = top.to_str().unwrap();
+                    run(&first, &["worktree", "add", "-q", "-b", &branch, top]);
+                }
+                let identity = yards::identify_project(&top).unwrap();
+                claims.push(Claim {
+                    place: crate::safe_git::record_place(&identity).unwrap(),
+                    branch: run(&top, &["branch", "--show-current"]),
+                    commit: run(&top, &["rev-parse", "HEAD"]),
+                    landed: true,
+                    offered: false,
+                    named: false,
+                });
+            }
+            let other = yards::identify_project(&first).unwrap();
+            let (to, mark) = (paths.clone(), slow.clone());
+            // Without the signal of a search it gives up, so the test ends with what has gone wrong.
+            let start = std::thread::spawn(move || {
+                let by = Instant::now() + Duration::from_secs(20);
+                while !mark.exists() {
+                    if Instant::now() >= by {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let began = Instant::now();
+                let (stage, lock) = yards::acquire_yard(&to, &other, None, None).unwrap();
+                yards::finalize_staging_yard(&stage).unwrap();
+                yards::tests::release(lock);
+                Some(began.elapsed())
+            });
+            let make_slow = slow.clone();
+            AFTER_FINDING.set(Some(Box::new(move || fs::write(&make_slow, "").unwrap())));
+            crate::safe_git::STAND_IN.set(Some(git));
+            let mut held = Held::new(claims, Instant::now() + Duration::from_secs(60), false);
+            let began = Instant::now();
+            let removed = remove(
+                &paths,
+                &project,
+                &layout,
+                lock,
+                false,
+                Some(&mut held),
+                |_, _| Ok(()),
+            );
+            let took = began.elapsed();
+            crate::safe_git::STAND_IN.set(None);
+            AFTER_FINDING.set(None);
+            let waited = start.join().unwrap();
+            let waited = waited.unwrap_or_else(|| panic!("no search: {removed:?}"));
+            assert!(waited < Duration::from_secs(2), "{waited:?}");
+            match one_repository {
+                true => {
+                    removed.unwrap();
+                    assert_eq!(COMPARED.get(), (16, 1));
+                }
+                false => {
+                    let e = removed.unwrap_err();
+                    assert_eq!(e.kind, RefusalKind::GitFailed, "{e:?}");
+                    assert!(e.message.starts_with("Git in your project \""), "{e:?}");
+                    assert!(
+                        e.message.contains("did not answer within 1.5 seconds"),
+                        "{e:?}"
+                    );
+                    assert!(e.message.ends_with("Nothing was deleted."), "{e:?}");
+                    assert_eq!(COMPARED.get(), (16, 16));
+                    assert!(took < Duration::from_secs(4), "{took:?}");
+                    assert!(layout.yard_dir.join("identity").exists());
+                }
+            }
+        }
+    }
+
+    /// An old copy holds a commit that you delivered, and no branch has it any more, but your project
+    /// does. The preview names it with the command that keeps it, before the deletion, as the
+    /// deletion does.
+    #[test]
+    fn the_preview_names_a_delivery_of_an_old_copy_with_its_command() {
+        use crate::update::tests::{Case, Change, What, git};
+        let case = Case::new();
+        let owner = case.spec.project.worktree_root.clone();
+        let tree = git(&owner, &["rev-parse", "HEAD^{tree}"]);
+        let side = git(
+            &owner,
+            &["commit-tree", &tree, "-p", "HEAD", "-m", "delivered"],
+        );
+        git(&owner, &["branch", "topic", &side]);
+        git(
+            case.copy(),
+            &["fetch", "-q", owner.to_str().unwrap(), &side],
+        );
+        let file = &case.spec.layout.copy_meta_file;
+        let mut note = yards::read_copy_metadata(file).unwrap();
+        note.offers.push(side.clone());
+        yards::write_copy_metadata(file, &note).unwrap();
+        case.leave(What::Ignored);
+        case.change(Change::Branch("other"));
+        case.start();
+        git(&owner, &["branch", "-D", "topic"]);
+        File::from(case.lock.as_fd().try_clone_to_owned().unwrap())
+            .unlock()
+            .unwrap();
+        let (paths, layout) = (&case.spec.paths, &case.spec.layout);
+        let said = |dry_run| {
+            LOOK.set(Some(Box::new(|paths, yard, at| {
+                let project = yards::identify_project_of(paths, at, Some(yard))?;
+                let (layout, lock) = yards::tests::once_free(|| {
+                    yards::lock_existing_yard(paths, &project, None, Some(yard))
+                });
+                let limits = YardLimits::default();
+                let seen = look_locked(&layout, &lock, &limits, &crate::work::tests::no_walls());
+                yards::tests::release(lock);
+                seen
+            })));
+            SAID.take();
+            let mut facts = Preview::default();
+            let yard = Some(&layout.yard_id);
+            execute(paths, Some(&owner), yard, None, false, dry_run, &mut facts).unwrap();
+            assert!(LOOK.take().is_none());
+            facts.text + &SAID.take()
+        };
+        let keep = format!("`git branch delivered-{} {side}`", &side[..12]);
+        let preview = said(true);
+        assert_eq!(preview.matches(&keep).count(), 1, "{preview}");
+        assert!(layout.yard_dir.exists());
+        let deleted = said(false);
+        assert_eq!(deleted.matches(&keep).count(), 1, "{deleted}");
+        assert!(!layout.yard_dir.exists());
+    }
+
     #[test]
     fn a_refusal_at_the_last_moment_deletes_nothing() {
         let replace_lock = |layout: &YardLayout| {
@@ -1697,7 +2053,7 @@ mod tests {
             let folder = tempfile::tempdir().unwrap();
             let (paths, project, layout, lock) = real_yard(folder.path());
             change(&layout);
-            let removed = remove(&paths, &project, &layout, lock, false, |_, _| Ok(()));
+            let removed = remove(&paths, &project, &layout, lock, false, None, |_, _| Ok(()));
             match reason {
                 Some(reason) => {
                     let e = removed.unwrap_err();
@@ -1748,7 +2104,7 @@ mod tests {
             let lock = lock
                 .take()
                 .map_or_else(|| again().map(|(_, lock)| lock), Ok)?;
-            remove(&paths, &project, &layout, lock, force, |_, _| Ok(()))
+            remove(&paths, &project, &layout, lock, force, None, |_, _| Ok(()))
         };
         (git, go)
     }
@@ -1935,7 +2291,7 @@ mod tests {
         assert!(landed.is_some());
         let note = yards::read_copy_metadata(&copy.copy_meta_file).unwrap();
         assert_eq!(note.landed.unwrap().to, tip);
-        remove(paths, project, &layout, lock, true, |_, _| Ok(())).unwrap();
+        remove(paths, project, &layout, lock, true, None, |_, _| Ok(())).unwrap();
         assert!(!layout.yard_dir.exists());
     }
 
@@ -1948,7 +2304,7 @@ mod tests {
         // The new name is taken at the last moment, so the yard keeps the old one.
         let aside = layout.yard_dir.with_file_name(".tmp-yard-1");
         let last = |_: &File, _: &YardLock| fs::create_dir_all(aside.join("full")).map_err(error);
-        remove(&paths, &project, &layout, lock, false, last).unwrap_err();
+        remove(&paths, &project, &layout, lock, false, None, last).unwrap_err();
         assert!(layout.yard_dir.join(".lock").exists());
         assert!(!layout.yard_dir.join("entered").exists());
     }

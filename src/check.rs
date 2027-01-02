@@ -951,7 +951,18 @@ impl AgentReport {
                     detail +=
                         ", and not compared with a project, because the current folder is in none";
                 }
-                (detail, program.other.as_deref().map(shown))
+                let warning = program
+                    .warning
+                    .as_deref()
+                    .map(|text| format!("sandyard: warning: {text}"));
+                let notes: Vec<_> = warning
+                    .iter()
+                    .map(String::as_str)
+                    .chain(program.other.as_deref())
+                    .map(shown)
+                    .collect();
+                let more = (!notes.is_empty()).then(|| notes.join("\n"));
+                (detail, more)
             }
             Err(refusal) => (shown(&refusal.message), refusal.hint.as_deref().map(shown)),
         }
@@ -1187,6 +1198,7 @@ mod tests {
             Ok(AgentProgram {
                 path: "/usr/local/bin/claude".into(),
                 other: other.map(str::to_owned),
+                warning: None,
             })
         };
         let refusal = Refusal::new(RefusalKind::SetupFailed, "It is not\u{1b} there.")
@@ -1306,6 +1318,7 @@ mod tests {
                 found: Ok(AgentProgram {
                     path: "/usr/local/bin/claude".into(),
                     other: None,
+                    warning: None,
                 }),
                 ..find_agent(&paths, PresetKind::Claude)
             };

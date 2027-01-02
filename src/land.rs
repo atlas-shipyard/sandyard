@@ -1228,7 +1228,7 @@ pub(crate) fn is_in_another_worktree(place: &RecordedPlace, branch: &str) -> boo
 }
 
 fn quoted(name: &[u8]) -> String {
-    format!("\"{}\"", escape_untrusted(name, 300))
+    crate::report::quoted_name(name, 300)
 }
 
 /// The owner can copy this whole word for FILE or NAME. Keep the usual double quotes where
@@ -2480,6 +2480,15 @@ fn same(a: Input, b: impl Read) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_name_after_a_landing_is_quoted_and_has_no_run_of_spaces() {
+        let name = format!("src/a{}Landed 3 commits", " ".repeat(200));
+        assert_eq!(
+            quoted(name.as_bytes()),
+            "\"src/a \\…(199 more spaces)Landed 3 commits\""
+        );
+    }
+
     use super::*;
     use crate::types::RecordedPlace;
     use crate::update::tests::git;

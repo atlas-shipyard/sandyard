@@ -1120,7 +1120,7 @@ fn capped(files: u64) -> (usize, bool) {
 }
 
 fn copy_error(output: &SafeGitOutput) -> Refusal {
-    let reason = crate::escape::escape_untrusted(output.stderr.trim_ascii(), 600);
+    let reason = crate::report::said_by_git(&output.stderr, 600);
     invalid(format!(
         "The offline yard could not export the agent's work (status {}): {reason}",
         output.status_code

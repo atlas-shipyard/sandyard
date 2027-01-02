@@ -445,7 +445,9 @@ fn cleanup_of(
             invocation: state.invocation,
             cause: Some(cause),
         });
-        write_record(&recovery, &record, 0).map_err(error)?;
+        // A full runtime folder does not take the record. The log lies elsewhere, and the
+        // launcher finds the cause there, so the error comes only after the log line.
+        let recorded = write_record(&recovery, &record, 0).map_err(error);
         // A simultaneous stop or sweep can acknowledge the unit before its
         // launcher asks. Keep the answer in the log too, unless it already
         // has an end from the supervisor. Very early deaths have no log.
@@ -459,6 +461,7 @@ fn cleanup_of(
                 None,
             )?;
         }
+        recorded?;
     }
     // Another command cleans up, for example `stop`, and lets the service go after that. Nobody could
     // ask for the reason then, so a log that has no last line yet gets it here. A launcher that asks

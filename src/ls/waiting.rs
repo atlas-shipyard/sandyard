@@ -784,6 +784,8 @@ fn collect(paths: &SandyardPaths) -> SandyardResult<List> {
 
 fn text(list: &List) -> String {
     use std::fmt::Write;
+    // In quotes and with each run of spaces cut, as in `diff`, so that no name can pass for a word of ours.
+    let quoted = |name: &str| format!("\"{}\"", Shown::again(name));
     let mut out = String::new();
     for (title, group) in [
         ("With commits", &list.with_commits),
@@ -816,14 +818,16 @@ fn text(list: &List) -> String {
             )
             .unwrap();
             if row.branch_moved {
-                write!(out, "  branch {} moved, bring in its changes", row.branch).unwrap();
+                let branch = quoted(&row.branch);
+                write!(out, "  branch {branch} moved, bring in its changes").unwrap();
             }
             if row.commits == 0 {
                 out.push_str("  commit the work in the yard");
             }
             for other in &row.shared {
                 if !other.files.is_empty() {
-                    write!(out, "  also in {}: {}", other.yard, other.files.join(", ")).unwrap();
+                    let files: Vec<_> = other.files.iter().map(|name| quoted(name)).collect();
+                    write!(out, "  also in {}: {}", other.yard, files.join(", ")).unwrap();
                     if other.more > 0 {
                         write!(out, " and {} more", other.more).unwrap();
                     }
@@ -1415,5 +1419,51 @@ mod tests {
             matches!(found, Ok(Ok(rows)) if rows.is_empty()),
             "the control"
         );
+    }
+
+    /// A name fills the line of a terminal with spaces, and what follows looks like a row of its own.
+    #[test]
+    fn a_name_of_an_agent_cannot_pass_for_a_row_or_a_command() {
+        let row = "yard-b  2026-01-01T00:00:00.000Z  1 commit, 0 uncommitted files  sandyard diff";
+        let file = shown(Path::new(&format!("src/a{}\"{row}", " ".repeat(300))));
+        let branch = Shown::new(format!("main{}{row}", " ".repeat(300)).as_bytes(), 512);
+        let list = List {
+            with_commits: vec![Work {
+                yard: YardId::new("yard-a").unwrap(),
+                ended_at: None,
+                worktree: "/p".into(),
+                branch: branch.as_str().into(),
+                branch_moved: true,
+                commits: 1,
+                uncommitted: 0,
+                shared: vec![Overlap {
+                    yard: YardId::new("yard-b").unwrap(),
+                    files: vec![file.clone(), "plain name".into()],
+                    more: 0,
+                    reason: None,
+                }],
+                comparison_error: None,
+                next: "sandyard diff --yard=yard-a".into(),
+                output: None,
+            }],
+            ..List::default()
+        };
+        let shown = text(&list);
+        let line = shown.lines().nth(2).unwrap();
+        let cut = "\\…(299 more spaces)";
+        let row = row.replace("  ", " \\…(1 more spaces)");
+        assert_eq!(
+            line,
+            format!(
+                "  yard-a  unknown  1 commit, 0 uncommitted files  branch \"main {cut}{row}\" moved, \
+                 bring in its changes  also in yard-b: \"src/a {cut}\\\"{row}\", \"plain name\"  \
+                 sandyard diff --yard=yard-a"
+            )
+        );
+        assert!(!shown.contains("   "), "{shown}");
+        // A program gets the exact name.
+        let json = serde_json::to_value(&list).unwrap();
+        assert_eq!(json["with_commits"][0]["shared"][0]["files"][0], file);
+        assert_eq!(json["with_commits"][0]["branch"], branch.as_str());
     }
 }

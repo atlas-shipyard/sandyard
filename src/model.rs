@@ -837,6 +837,56 @@ pub(crate) fn with_model_servers_read_locked<T>(
     f(&servers)
 }
 
+/// The hint of the refusal for a saved key that no request can use, by which a preview knows it.
+pub(crate) const MODEL_KEY_UNUSABLE_HINT: &str =
+    "No run with this model server starts until its key is stored again.";
+
+/// Refuses a model server whose saved key no request can use, as far as `model ls` sees it
+/// without decrypting. Under the lock of the models folder, so that a `model add` cannot come
+/// between the record and its key.
+pub(crate) fn require_usable_key(paths: &SandyardPaths, name: &str) -> SandyardResult<()> {
+    let (dir_path, Some(dir)) = open_existing_data_subdir(paths, MODELS_DIR_NAME, None)? else {
+        return Err(missing_model_server(name));
+    };
+    let _lock = lock_models_shared(&dir, &dir_path)?;
+    let server = load_model_server_locked(&dir, &dir_path, name)?;
+    let Some(key_id) = server.key_id.as_deref() else {
+        return Ok(());
+    };
+    let slot = secret_slot_name(name, key_id);
+    let keys = list_scoped_snapshot(paths, SecretScope::ModelServer)?;
+    let why = if !keys.ok.contains(&slot) {
+        "its secret is missing or damaged"
+    } else if keys.plain.contains(&slot) {
+        "it is not encrypted: it was stored before this computer could encrypt keys"
+    } else {
+        return Ok(());
+    };
+    let models: String = server
+        .models()
+        .iter()
+        .map(|id| format!(" {}", crate::printed::name_option("--model", id)))
+        .collect();
+    let add = format!(
+        "sandyard model add {} --server {} {} --certificate FILE{models} --key",
+        crate::escape::shell_word(name),
+        server.program(),
+        crate::printed::name_option("--address", server.address().to_string()),
+    );
+    let fix = crate::printed::model_add_hint(
+        name,
+        format!("Store it again, with the file of the server's certificate: `{add}`"),
+    );
+    Err(Refusal::new(
+        RefusalKind::MissingProtection,
+        format!(
+            "The key of model server `{name}` cannot be read ({why}). No request could use it, \
+             so this run does not start. {fix}"
+        ),
+    )
+    .with_hint(MODEL_KEY_UNUSABLE_HINT))
+}
+
 /// Loads and re-validates every [`ModelServer`] in the owner's pinned store, sorted by name.
 /// Dot-prefixed staging leftovers from an interrupted `model add` are skipped.
 pub fn load_model_servers(paths: &SandyardPaths) -> SandyardResult<Vec<ModelServer>> {

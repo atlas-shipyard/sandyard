@@ -117,6 +117,10 @@ fn stall_buffer_full_notice(secs: u64, bytes: usize) -> String {
     )
 }
 
+fn unwritable_notice(why: &str) -> String {
+    format!("\nsandyard: The output of the run cannot be written here. {why}\n")
+}
+
 fn dropped_on_detach_notice(bytes: usize) -> String {
     let unit = if bytes == 1 { "byte" } else { "bytes" };
     format!(
@@ -227,9 +231,12 @@ enum Kind {
     Servers,
     /// A line from Sandyard itself, never from the command's pipes.
     TestNotice,
+    /// From the launcher that a run belongs to: an output that is no terminal cannot be written, so
+    /// the run is to stop.
+    OutputFailed,
 }
 
-const KINDS: [Kind; 27] = [
+const KINDS: [Kind; 28] = [
     Kind::Lock,
     Kind::Taken,
     Kind::Input,
@@ -257,6 +264,7 @@ const KINDS: [Kind; 27] = [
     Kind::InputFailed,
     Kind::Servers,
     Kind::TestNotice,
+    Kind::OutputFailed,
 ];
 const HEADER: usize = 5;
 
@@ -297,7 +305,8 @@ fn header(head: [u8; HEADER]) -> SandyardResult<(Kind, usize)> {
         | Kind::ReplayEnd
         | Kind::Cut
         | Kind::ModelOff
-        | Kind::InputFailed => 0,
+        | Kind::InputFailed
+        | Kind::OutputFailed => 0,
     };
     if length > limit {
         return Err(broken("The connection carried a message that is too long."));
@@ -1532,7 +1541,7 @@ pub(crate) struct YardEnd(pub(crate) Box<dyn FnOnce(EndedBy) + Send>);
 pub(crate) enum EndedBy {
     /// The terminal is gone, or the program that waits for the run says stop.
     Launcher,
-    /// The rest of the input is lost, and the command still reads.
+    /// The rest of the input is lost, and the command still reads, or an output cannot be written.
     BrokenInput,
 }
 
@@ -2338,6 +2347,7 @@ impl Pump {
                 }
                 Ok(Some((Kind::InputEnd, _))) => self.input_ended = true,
                 Ok(Some((Kind::InputFailed, _))) => self.input_failed(),
+                Ok(Some((Kind::OutputFailed, _))) => self.end_with_terminal(EndedBy::BrokenInput),
                 Ok(Some((Kind::Took, _))) => self.waiting = None,
                 // It can also come after the last message, when nothing is left to resize.
                 Ok(Some((Kind::Size, size))) => {
@@ -3496,7 +3506,7 @@ pub fn connect_launcher_channel(
              an end of its input."
         )))
     };
-    match connect_and_tell(channel, None, |_| started(), stopped)? {
+    match connect_and_tell(channel, None, |_| started(), stopped, || false)? {
         ChannelOutcome::Outcome(outcome) => Ok(outcome),
         ChannelOutcome::Detached | ChannelOutcome::TakenOver => Ok(cut(EndReason::TerminalClosed)),
     }
@@ -3509,13 +3519,25 @@ pub fn connect_launcher_channel(
 /// `input_failed` is called once when an input that is no terminal cannot be read, unless the end of the
 /// run or another terminal came before that. The command never hears of an end of its input from here
 /// then. After `Ok` this shows the words and goes on until the run has ended.
+///
+/// `output_failed` is called once when an output that was no terminal at the start cannot be written,
+/// for example on a full disk. When it says yes, the supervisor is asked to stop the run, if this is
+/// still the launcher that it hears, and this goes on without that output until the run has ended.
+/// Otherwise this lets go of the run, as when its terminal is closed.
 pub fn connect_launcher_channel_detachable(
     channel: LauncherChannel,
     detach_keys: &DetachKeys,
     started: impl FnOnce(ReadyState),
     input_failed: impl FnMut(&io::Error) -> SandyardResult<AfterBrokenInput>,
+    output_failed: impl FnMut() -> bool,
 ) -> SandyardResult<ChannelOutcome> {
-    connect_and_tell(channel, Some(detach_keys), started, input_failed)
+    connect_and_tell(
+        channel,
+        Some(detach_keys),
+        started,
+        input_failed,
+        output_failed,
+    )
 }
 
 /// What a launcher does that goes on without its input.
@@ -3533,10 +3555,17 @@ fn connect_and_tell(
     detach_keys: Option<&DetachKeys>,
     started: impl FnOnce(ReadyState),
     input_failed: impl FnMut(&io::Error) -> SandyardResult<AfterBrokenInput>,
+    output_failed: impl FnMut() -> bool,
 ) -> SandyardResult<ChannelOutcome> {
     let mut clean = [OutputFilter::new(), OutputFilter::new()];
-    let outcome =
-        connect_launcher_channel_inner(channel, detach_keys, started, input_failed, &mut clean);
+    let outcome = connect_launcher_channel_inner(
+        channel,
+        detach_keys,
+        started,
+        input_failed,
+        output_failed,
+        &mut clean,
+    );
     // The terminal is the owner's again.
     let replaced = || clean.iter().filter(|filter| filter.replaced);
     if replaced().next().is_some() {
@@ -3554,6 +3583,7 @@ fn connect_launcher_channel_inner(
     detach_keys: Option<&DetachKeys>,
     started: impl FnOnce(ReadyState),
     mut input_failed: impl FnMut(&io::Error) -> SandyardResult<AfterBrokenInput>,
+    mut output_failed: impl FnMut() -> bool,
     [clean_output, clean_errors]: &mut [OutputFilter; 2],
 ) -> SandyardResult<ChannelOutcome> {
     let mut started = Some(started);
@@ -3580,6 +3610,8 @@ fn connect_launcher_channel_inner(
     // `ReplayEnd` without calling `finish()` there (which would split a UTF-8 character across
     // the boundary).
     let own = [1, 2].map(is_own_terminal);
+    // Once, before the first write: a terminal that has hung up is no terminal any more.
+    let terminals = [output.is_terminal(), errors.is_terminal()];
     LEFT_BEHIND.clear();
     let mut detector = has_tty
         .then(|| detach_keys.cloned().map(DetachDetector::new))
@@ -3606,6 +3638,8 @@ fn connect_launcher_channel_inner(
     let mut told = Instant::now();
     let mut output_cut = false;
     let mut broken_input = None;
+    // An output that could not be written, while the run goes on to its end. It gets nothing more.
+    let mut unwritable = [false; 2];
     loop {
         if let Some(e) = BrokenInput::take_due(&mut broken_input) {
             let after = input_failed(&e)?;
@@ -3823,6 +3857,7 @@ fn connect_launcher_channel_inner(
             clean_output.fit(&output, &input, &question);
             clean_errors.fit(&errors, &input, &question);
         }
+        let mut asks_stop = false;
         let mut took = || {
             if detaching.is_none() && told.elapsed() >= SIGN_OF_LIFE {
                 told = Instant::now();
@@ -3832,6 +3867,7 @@ fn connect_launcher_channel_inner(
             }
         };
         loop {
+            let mut shown_on = None;
             let shown = match incoming.next() {
                 Ok(None) => break,
                 Ok(Some((Kind::Detached, _))) => {
@@ -3887,9 +3923,13 @@ fn connect_launcher_channel_inner(
                     if own == [true; 2] {
                         clean_errors.screen = clean_output.screen;
                     }
-                    noting(own[0], clean_output.screen, || {
-                        show(&mut output, &bytes, &mut took)
-                    })
+                    shown_on = Some(0);
+                    match unwritable[0] {
+                        true => Ok(()),
+                        false => noting(own[0], clean_output.screen, || {
+                            show(&mut output, &bytes, &mut took)
+                        }),
+                    }
                 }
                 Ok(Some((
                     Kind::ReplayErrorOutput | Kind::ErrorOutput | Kind::TestNotice,
@@ -3899,9 +3939,13 @@ fn connect_launcher_channel_inner(
                     if own == [true; 2] {
                         clean_output.screen = clean_errors.screen;
                     }
-                    noting(own[1], clean_errors.screen, || {
-                        show(&mut errors, &bytes, &mut took)
-                    })
+                    shown_on = Some(1);
+                    match unwritable[1] {
+                        true => Ok(()),
+                        false => noting(own[1], clean_errors.screen, || {
+                            show(&mut errors, &bytes, &mut took)
+                        }),
+                    }
                 }
                 Ok(Some((Kind::ReplayEnd, _))) => Ok(()),
                 // After a task loses its waiter, attach gets the copy facts meant for that
@@ -3979,9 +4023,31 @@ fn connect_launcher_channel_inner(
                 },
                 Err(_) => return lost(ready).map(ChannelOutcome::Outcome),
             };
-            if shown.is_err() {
-                return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
+            if let Err(e) = shown {
+                // A terminal that takes nothing any more has been closed. Any other output, such as a
+                // file on a full disk, is named. The words go only to the error output, and when that is
+                // the one that failed, the exit code has to say it.
+                let Some(i) = shown_on.filter(|&i| !terminals[i]) else {
+                    return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
+                };
+                if i == 0 && !unwritable[1] {
+                    let words = own_words(&unwritable_notice(&e.message), own[1]);
+                    let _ = show(&mut errors, words.as_bytes(), &mut || {});
+                }
+                if !unwritable.contains(&true) {
+                    if detaching.is_some() || !output_failed() {
+                        return Ok(ChannelOutcome::Outcome(cut(EndReason::TerminalClosed)));
+                    }
+                    asks_stop = true;
+                }
+                unwritable[i] = true;
             }
+        }
+        if std::mem::take(&mut asks_stop) {
+            // The supervisor hears it only from the launcher that the run has now.
+            to_supervisor.extend(frame(Kind::OutputFailed, &[]));
+            // If this goes wrong, the next round finds out.
+            let _ = unsent.send(&socket, &mut to_supervisor);
         }
     }
 }
@@ -6506,6 +6572,191 @@ mod tests {
             assert!(!words.contains('\x1b'), "{words:?}");
         }
         assert!(!OUTPUT_CUT.contains('\x1b'));
+    }
+
+    /// The launcher of [`an_output_that_cannot_be_written_is_named_and_the_run_is_stopped`] and the
+    /// tests beside it. `case` says where its output or its error output goes. Its exit code is
+    /// `100 * asked + 10 * calls + reason`: `asked` whether it asked the supervisor to stop, `calls`
+    /// how often it called `output_failed`, and `reason` 1 for a closed terminal, 2 for a stop.
+    fn unwritable_launcher(case: &str) -> ! {
+        let place = |file: &str, fd: RawFd| {
+            let file = File::options().write(true).open(file).unwrap();
+            // SAFETY: both are open descriptors, and `fd` is 1 or 2 of this program.
+            assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), fd) }, fd);
+        };
+        // Only now: the test program writes its own lines there before.
+        match case {
+            "full output" => place("/dev/full", 1),
+            "full errors" => place("/dev/full", 2),
+            "null output" => place("/dev/null", 1),
+            _ => (),
+        }
+        let (yard, socket) = UnixStream::pair().unwrap();
+        let mut ready = Vec::new();
+        write_supervisor_message(&mut ready, &SupervisorMessage::Ready).unwrap();
+        (&yard).write_all(&ready).unwrap();
+        let mut rest = Vec::new();
+        rest.extend(frame(Kind::Output, b"first\n"));
+        rest.extend(frame(Kind::ErrorOutput, b"said\n"));
+        rest.extend(frame(Kind::Output, b"second\n"));
+        let end = RunEnd {
+            reason: EndReason::StoppedByOwner,
+            memory_cause: None,
+            memory_held: None,
+            memory_unwritten: None,
+            exit_code: None,
+            signal: None,
+            nono_audit: NonoAuditStatus::Intact,
+            log_path: None,
+            blocked_hints: Vec::new(),
+        };
+        let mut last = Vec::new();
+        write_supervisor_message(&mut last, &SupervisorMessage::Ended { end }).unwrap();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let mut writer = yard.try_clone().unwrap();
+        let hangs_up = case == "hung-up terminal";
+        let feeder = std::thread::spawn(move || {
+            // The rest comes after the start, and on a terminal only once it has hung up.
+            gone.recv().unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while hangs_up && io::stdout().is_terminal() {
+                assert!(Instant::now() < end, "the terminal has not hung up");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = writer.write_all(&rest);
+            // As the supervisor, which sends the end after the order to stop, if one comes.
+            let patience = Some(Duration::from_millis(500));
+            writer.set_read_timeout(patience).unwrap();
+            let mut heard: Vec<u8> = Vec::new();
+            let mut buffer = [0; 256];
+            let asked = loop {
+                if heard
+                    .windows(HEADER)
+                    .any(|w| w == frame(Kind::OutputFailed, &[]))
+                {
+                    break true;
+                }
+                match writer.read(&mut buffer) {
+                    Ok(n @ 1..) => heard.extend(&buffer[..n]),
+                    _ => break false,
+                }
+            };
+            let _ = writer.write_all(&last);
+            asked
+        });
+        let channel = LauncherChannel {
+            socket,
+            has_tty: false,
+            yard_has_tty: false,
+            paced: false,
+        };
+        let mut calls = 0;
+        let started = |_: ReadyState| {
+            // For the one who waits for the start. Not `eprint!`, which the test program takes.
+            let _ = io::stderr().write_all(b"[started]");
+            go.send(()).unwrap();
+        };
+        let no_input = |_: &io::Error| Err(broken("no input"));
+        let outcome = connect_and_tell(channel, None, started, no_input, || {
+            calls += 1;
+            true
+        });
+        let asked = feeder.join().unwrap();
+        let reason = match outcome {
+            Ok(ChannelOutcome::Outcome(RunOutcome::Finished(end))) => end.reason,
+            other => panic!("{other:?}"),
+        };
+        let reason = match reason {
+            EndReason::TerminalClosed => 1,
+            EndReason::StoppedByOwner => 2,
+            _ => 3,
+        };
+        std::process::exit(100 * i32::from(asked) + 10 * calls + reason);
+    }
+
+    const UNWRITABLE: &str = "SANDYARD_TEST_UNWRITABLE";
+
+    /// Starts [`unwritable_launcher`] and gives its exit code, its output and its error output.
+    fn unwritable(case: &str, output: Option<File>) -> (i32, String, String) {
+        let guard = crate::yards::FORK_GUARD.read().unwrap();
+        let mut launcher = std::process::Command::new(std::env::current_exe().unwrap());
+        launcher
+            .args([
+                "--exact",
+                "terminal::tests::an_output_that_cannot_be_written_is_named_and_the_run_is_stopped",
+            ])
+            .env(UNWRITABLE, case)
+            .stdin(std::process::Stdio::null())
+            .stdout(output.map_or_else(std::process::Stdio::piped, Into::into))
+            .stderr(std::process::Stdio::piped());
+        let launcher = launcher.spawn().unwrap();
+        drop(guard);
+        let shown = launcher.wait_with_output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            shown.status.code().unwrap(),
+            text(shown.stdout),
+            text(shown.stderr),
+        )
+    }
+
+    /// An output on a full disk is no closed terminal. The launcher names the error on the error
+    /// output, asks the supervisor once to stop the run, and ends with the end that the supervisor
+    /// sends. Its words say nothing about that end, which comes in the words of the end. The control:
+    /// the same output where it can be written asks nothing.
+    #[test]
+    fn an_output_that_cannot_be_written_is_named_and_the_run_is_stopped() {
+        if let Some(case) = std::env::var_os(UNWRITABLE) {
+            unwritable_launcher(case.to_str().unwrap());
+        }
+        let words = "\nsandyard: The output of the run cannot be written here. Could not show the \
+                     output: No space left on device (os error 28).\n";
+        let (code, _, errors) = unwritable("full output", None);
+        assert_eq!((code, &*errors), (112, &*format!("[started]{words}said\n")));
+        let (code, _, errors) = unwritable("null output", None);
+        assert_eq!((code, &*errors), (2, "[started]said\n"));
+    }
+
+    /// When the error output is the one that cannot be written, nothing of Sandyard goes into the
+    /// output, which belongs to the command: the exit code has to say it.
+    #[test]
+    fn the_words_about_an_error_output_that_cannot_be_written_never_go_to_the_output() {
+        let (code, output, _) = unwritable("full errors", None);
+        assert_eq!(code, 112, "{output}");
+        assert!(output.ends_with("first\nsecond\n"), "{output:?}");
+        assert!(!output.contains("sandyard"), "{output:?}");
+    }
+
+    /// A terminal that hangs up without ending the launcher, as after `nohup`, is a closed terminal,
+    /// although it is no terminal any more when the write fails. Then nothing asks to stop the run,
+    /// which another terminal may have by now.
+    #[test]
+    fn a_terminal_that_has_hung_up_is_a_closed_one_and_stops_nothing() {
+        let (outer, inner) = private_terminal().unwrap();
+        let guard = crate::yards::FORK_GUARD.read().unwrap();
+        let mut launcher = std::process::Command::new(std::env::current_exe().unwrap());
+        launcher
+            .args([
+                "--exact",
+                "terminal::tests::an_output_that_cannot_be_written_is_named_and_the_run_is_stopped",
+            ])
+            .env(UNWRITABLE, "hung-up terminal")
+            .stdin(std::process::Stdio::null())
+            .stdout(inner)
+            .stderr(std::process::Stdio::piped());
+        let mut launcher = launcher.spawn().unwrap();
+        drop((guard, launcher.stdin.take()));
+        // The control: until it hangs up, the window shows what the command writes.
+        let mut errors = launcher.stderr.take().unwrap();
+        let mut said = [0; 9];
+        errors.read_exact(&mut said).unwrap();
+        assert_eq!(&said, b"[started]");
+        drop(outer);
+        let mut rest = String::new();
+        errors.read_to_string(&mut rest).unwrap();
+        let code = launcher.wait().unwrap().code();
+        assert_eq!(code, Some(1), "{rest}");
+        assert!(!rest.contains("sandyard"), "{rest}");
     }
 
     /// The words about cut output go to an output that is not a terminal as plain text, after what

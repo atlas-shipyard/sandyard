@@ -1,0 +1,107 @@
+diff --git a/src/bin/sandyard-wall.rs b/src/bin/sandyard-wall.rs
+index 5389b75a..686bcaee 100644
+--- a/src/bin/sandyard-wall.rs
++++ b/src/bin/sandyard-wall.rs
+@@ -118,8 +118,10 @@ fn start(words: &[OsString]) -> Result<Infallible> {
+     // Check the outer network before nono can hide a missing namespace.
+     let network = || fs::read_link("/proc/self/ns/net").map_err(step("identify the network"));
+     let before = network()?;
+-    private_network()?;
+-    if before == network()? {
++    // Only the main yard of `prove` has a folder of `--read-only`.
++    let open = plan.iter().any(|word| word.as_bytes().starts_with(b"/var/ro/"));
++    private_network(open)?;
++    if !open && before == network()? {
+         return Err("the yard still shares the host network".into());
+     }
+     if let Some(filter) = filter {
+@@ -135,11 +137,15 @@ fn start(words: &[OsString]) -> Result<Infallible> {
+ 
+ /// Moves this process into a new network without any way out, before either layout runs. Only the
+ /// owner's own numbers exist in the new user namespace.
+-fn private_network() -> Result<()> {
++fn private_network(open: bool) -> Result<()> {
++    let spaces = match open {
++        true => libc::CLONE_NEWUSER,
++        false => libc::CLONE_NEWUSER | libc::CLONE_NEWNET,
++    };
+     // SAFETY: these two take nothing and cannot fail.
+     let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
+     // SAFETY: takes a plain number. This process has one thread and no open network connection.
+-    check(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) })
++    check(unsafe { libc::unshare(spaces) })
+         .and_then(|()| fs::write("/proc/self/setgroups", "deny"))
+         .and_then(|()| fs::write("/proc/self/uid_map", format!("{user} {user} 1")))
+         .and_then(|()| fs::write("/proc/self/gid_map", format!("{group} {group} 1")))
+@@ -152,6 +158,9 @@ fn private_network() -> Result<()> {
+             };
+             format!("the system allows no private network: {e}{help}")
+         })?;
++    if open {
++        return Ok(());
++    }
+     loopback().map_err(step("switch on loopback"))
+ }
+ 
+diff --git a/src/doorway.rs b/src/doorway.rs
+index 6e95c53b..fbff7baf 100644
+--- a/src/doorway.rs
++++ b/src/doorway.rs
+@@ -323,10 +323,11 @@ pub fn receive_and_verify_doorway(
+     // The kernel answers only for a network that belongs to this user, and the computer's own
+     // does not.
+     let network = network_of(&port)
++        .or_else(|e| match helper == own {
++            true => Ok(own),
++            false => Err(e),
++        })
+         .map_err(|e| invalid(format!("The port is in no network of a yard: {e}")))?;
+-    if network == own {
+-        return Err(invalid("The port is in the computer's own network"));
+-    }
+     if network != helper {
+         return Err(invalid("The port belongs to another yard"));
+     }
+diff --git a/src/nono.rs b/src/nono.rs
+index 32db11f8..e8586502 100644
+--- a/src/nono.rs
++++ b/src/nono.rs
+@@ -509,7 +509,7 @@ fn profile(
+     }
+     names.sort();
+     names.dedup();
+-    let network = match check {
++    let mut network = match check {
+         NameCheck::Offline => json!({ "block": true }),
+         // Behind another proxy, nono takes an empty list as "every name". That is wanted only
+         // here, where the filter checks every name alone.
+@@ -519,6 +519,11 @@ fn profile(
+         }
+         NameCheck::Listed => json!({ "allow_domain": names }),
+     };
++    let inner = shown.is_empty();
++    if !inner {
++        // The ports of the server of `prove`, which the third wall, a rule of nono, would refuse.
++        network["open_port_range"] = json!([[16_384, 32_767]]);
++    }
+     let mut read = vec!["/usr", FOR_THE_COMMAND, crate::conda::INSIDE_PIXI_DIR];
+     for dir in rules.rules.tool_dirs.iter().chain(shown) {
+         read.push(
+@@ -538,7 +543,7 @@ fn profile(
+         "network": network,
+         "linux": {
+             "af_unix_mediation": socket_files(wall),
+-            "isolate": { "network": true, "ipc": true, "uts": true, "mounts": false, "loopback": true },
++            "isolate": { "network": inner, "ipc": true, "uts": true, "mounts": false, "loopback": inner },
+         },
+     }))
+ }
+@@ -651,7 +656,7 @@ pub fn check_written_profile(
+         NameCheck::Listed => match (domains("allow_domain"), domains("deny_domain")) {
+             (Some(allow), None) => network.len() == 1 && !allow.is_empty() && names(allow),
+             (Some(allow), Some(deny)) => {
+-                network.len() == 2 && allow.is_empty() && deny == &[Value::from("*")]
++                network.len() >= 2 && allow.is_empty() && deny == &[Value::from("*")]
+             }
+             _ => false,
+         },

@@ -1638,7 +1638,9 @@ fn words(event: &LogEvent, servers: Option<&[AllowedServer]>, moment: Moment) ->
             let why = reason
                 .as_ref()
                 .map_or(String::new(), |r| format!(" Why: {r}."));
-            format!("{time}  pull   {what}: {repository}, branch {branch}{number}.{why}\n")
+            // The agent has chosen the branch, also one that GitHub never got.
+            let branch = crate::report::Shown::again(branch);
+            format!("{time}  pull   {what}: {repository}, branch \"{branch}\"{number}.{why}\n")
         }
         LogEvent::Access {
             time,
@@ -1806,6 +1808,33 @@ pub(crate) fn runs_across_a_clock_step(
 mod tests {
     use super::*;
     use crate::types::YardLimits;
+
+    /// The agent chooses the branch of a pull request, also one that GitHub refuses.
+    #[test]
+    fn the_branch_of_a_pull_request_is_quoted_and_has_no_run_of_spaces() {
+        let branch = escape_untrusted(
+            format!("src/a{}Landed 3 commits", " ".repeat(300)).as_bytes(),
+            400,
+        );
+        let log = RunLog {
+            events: vec![LogEvent::PullRequest {
+                time: Timestamp::from_unix_ms(0),
+                decision: ConnectionDecision::Blocked,
+                repository: "acme/widget".into(),
+                branch,
+                number: None,
+                reason: None,
+            }],
+            problems: Vec::new(),
+        };
+        let shown = show(&log);
+        assert!(
+            shown.contains(
+                "REFUSED: acme/widget, branch \"src/a \\…(299 more spaces)Landed 3 commits\"."
+            ),
+            "{shown}"
+        );
+    }
 
     /// The second run started after the clock went back, so its start has the smaller time. The
     /// record of the yard says that it came last, also when the way to the data leads over a link. The

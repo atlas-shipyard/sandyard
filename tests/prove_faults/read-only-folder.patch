@@ -1,0 +1,56 @@
+diff --git a/src/bin/sandyard-wall.rs b/src/bin/sandyard-wall.rs
+index 5389b75a..95082f5d 100644
+--- a/src/bin/sandyard-wall.rs
++++ b/src/bin/sandyard-wall.rs
+@@ -370,6 +370,9 @@ pub fn check_plan(words: &[OsString]) -> Result<Vec<RawFd>> {
+     while plan.next_is("--ro-bind-fd") {
+         plan.file_below("--ro-bind-fd", &["/home/", "/root/", "/var/", "/work/"])?;
+     }
++    while plan.next_is("--bind-fd") {
++        plan.file_below("--bind-fd", &["/var/ro/"])?;
++    }
+     plan.fixed("--dir /work/shop --remount-ro /work")?;
+     // Files for nono and the starter.
+     while plan.next_is("--ro-bind-fd") {
+diff --git a/src/nono.rs b/src/nono.rs
+index 32db11f8..bf30613e 100644
+--- a/src/nono.rs
++++ b/src/nono.rs
+@@ -520,17 +520,19 @@ fn profile(
+         NameCheck::Listed => json!({ "allow_domain": names }),
+     };
+     let mut read = vec!["/usr", FOR_THE_COMMAND, crate::conda::INSIDE_PIXI_DIR];
+-    for dir in rules.rules.tool_dirs.iter().chain(shown) {
++    for dir in rules.rules.tool_dirs.iter() {
+         read.push(
+             dir.to_str()
+                 .ok_or_else(|| refuse("a tool folder has no plain name"))
+                 .map_err(at(dir))?,
+         );
+     }
++    let mut allow = vec!["/home/yard", "/work", "/tmp", "/dev/shm"];
++    allow.extend(shown.iter().map(|dir| dir.to_str().unwrap()));
+     Ok(json!({
+         "meta": { "name": "sandyard", "version": "1" },
+         "filesystem": {
+-            "allow": ["/home/yard", "/work", "/tmp", "/dev/shm"],
++            "allow": allow,
+             "read": read,
+             "deny": [NONO_HOME, NONO_STATE],
+         },
+diff --git a/src/wall.rs b/src/wall.rs
+index d229dbb9..1a99325f 100644
+--- a/src/wall.rs
++++ b/src/wall.rs
+@@ -916,7 +916,10 @@ fn read_only_mounts(dirs: Vec<CheckedDir>) -> SandyardResult<Vec<VerifiedMount>>
+             let reason = format!("The read-only folder {:?} has been moved", dir.path());
+             return Err(refuse(reason).with_hint("Start again."));
+         }
+-        mounts.push(read_only(CheckedHandle::Dir(dir), place));
++        mounts.push(VerifiedMount {
++            access: MountAccess::ReadWrite,
++            ..read_only(CheckedHandle::Dir(dir), place)
++        });
+     }
+     Ok(mounts)
+ }

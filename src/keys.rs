@@ -1896,6 +1896,70 @@ fn collect_listing(
     })
 }
 
+/// A key that no request can use, as far as `key ls` sees it without decrypting.
+pub(crate) struct UnusableKey {
+    pub name: String,
+    pub why: &'static str,
+    /// What the owner does about it, as a sentence.
+    pub fix: String,
+}
+
+/// Those of `names` that no request can use. `project` is the folder that `key add` names where it
+/// can no longer keep the key's projects. It asks for no lock that a start does not take already
+/// or that `key ls` does not take. A key that cannot be looked at is left out: its route refuses
+/// at the request, as before.
+pub(crate) fn unusable_keys(
+    paths: &SandyardPaths,
+    names: &[&str],
+    project: &Path,
+) -> SandyardResult<Vec<UnusableKey>> {
+    let (dir_path, Some(dir)) = open_existing_keys_dir(paths)? else {
+        return Ok(Vec::new());
+    };
+    let _lock = lock_keys_dir(&dir, &dir_path)?;
+    let plain = list_scoped_plain_in_pinned_store(paths, SecretScope::ApiKey).unwrap_or_default();
+    let mut found = Vec::new();
+    for &name in names {
+        let (Ok(slot), Ok(readable), Ok(there)) = (
+            read_key_slot_locked(&dir, &dir_path, name),
+            secret_has_envelope_scoped(paths, SecretScope::ApiKey, name),
+            secret_exists_scoped(paths, SecretScope::ApiKey, name),
+        ) else {
+            continue;
+        };
+        let pending = slot.has_pending;
+        let why = if !readable {
+            "its secret is missing"
+        } else if pending {
+            "its last update was interrupted"
+        } else if plain.iter().any(|other| other == name) {
+            "it is not encrypted: it was stored before this computer could encrypt keys"
+        } else {
+            continue;
+        };
+        let keeps_projects = slot.scoped.is_some() && there;
+        let Some(stored) = slot.into_effective() else {
+            continue;
+        };
+        // Before `key add` replaces a secret, it reads the old one, except after an interrupted
+        // update. A file that cannot be read has to go first, and its projects with it.
+        let remove_first = there && !readable && !pending;
+        let folder = (!keeps_projects || remove_first).then_some(project);
+        let add = crate::printed::key_add(&stored.binding, folder);
+        let usual = if remove_first {
+            format!("Run `{}`, then `{add}`", crate::printed::key_rm(name))
+        } else {
+            format!("Store it again, with the same key or a new one: `{add}`")
+        };
+        found.push(UnusableKey {
+            name: name.to_owned(),
+            why,
+            fix: key_add_hint(name, usual),
+        });
+    }
+    Ok(found)
+}
+
 fn run_key_ls_inner(paths: &SandyardPaths, stdout: &mut dyn Write) -> SandyardResult<()> {
     let mut remove_first = BTreeSet::new();
     let listing = collect_listing(paths, &mut remove_first)?;

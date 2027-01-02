@@ -1335,30 +1335,34 @@ class ReleaseFastFirstTryTests(unittest.TestCase):
         self.assertEqual(len(pin_lines[0].split()), 3)
         self.assertEqual(pin_lines[0].split()[0], "0.6.0")
 
-    def test_fast_only_allowed_for_0_7_and_0_8(self) -> None:
-        (self.repo / "Cargo.toml").write_text('[package]\nname = "sandyard"\nversion = "0.9.0"\n', encoding="utf-8")
-        (self.repo / "Cargo.lock").write_text('[[package]]\nname = "sandyard"\nversion = "0.9.0"\n', encoding="utf-8")
-        (self.repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.9.0\n\n- Milestone.\n", encoding="utf-8")
+    def test_fast_only_allowed_for_0_7_to_0_9(self) -> None:
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "sandyard"\nversion = "0.10.0"\n', encoding="utf-8")
+        (self.repo / "Cargo.lock").write_text('[[package]]\nname = "sandyard"\nversion = "0.10.0"\n', encoding="utf-8")
+        (self.repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.10.0\n\n- Milestone.\n", encoding="utf-8")
         git_run(self.repo, "add", "-A")
-        git_run(self.repo, "commit", "-qm", "bump 0.9.0")
-        c9 = git_run(self.repo, "rev-parse", "HEAD")
-        ft = self.write_five(c9, c9)
-        gate = self.write_gate(c9)
+        git_run(self.repo, "commit", "-qm", "bump 0.10.0")
+        c10 = git_run(self.repo, "rev-parse", "HEAD")
+        ft = self.write_five(c10, c10)
+        gate = self.write_gate(c10)
         with self.assertRaises(release.ReleaseError) as ctx:
             release.run_release(
                 repo=self.repo,
                 auto_path=self.repo / "a.json",
-                out_dir=self.base / "out-09",
+                out_dir=self.base / "out-10",
                 rehearsal=True,
-                expected_commit=c9,
+                expected_commit=c10,
                 fast=True,
                 first_try_dir=ft,
                 gate_path=gate,
                 previous_sha256=PREV_ARCHIVE_SHA,
                 public_run="52962906082",
-                public_log=write_public_log(self.base / "public-09.log", c9),
+                public_log=write_public_log(self.base / "public-10.log", c10),
             )
-        self.assertIn("0.7.x, 0.8.x", str(ctx.exception))
+        self.assertIn("--fast is allowed only for 0.7.x, 0.8.x, 0.9.x releases, not 0.10.0.", str(ctx.exception))
+        # 0.9.x goes through this gate, and the last full release before it is still 0.6.0.
+        self.assertEqual(release.read_last_full_release(self.repo, self.c1, "0.9.0")[0], "0.6.0")
+        with self.assertRaises(release.ReleaseError):
+            release.read_last_full_release(self.repo, self.c1, "0.10.0")
 
     def test_valid_and_page_only_carryover_vs_invalidating_changes(self) -> None:
         ft = self.write_five(self.c1, self.c1)

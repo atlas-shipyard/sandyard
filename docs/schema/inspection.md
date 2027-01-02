@@ -20,7 +20,8 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   `help` for blocked systems), without failing `check` when sockets are blocked.
   Only with `--agent NAME` there is `data.agent`. It has `name`, `passed`, `program` (the path
   that a new yard starts, or null), `detail`, `advice` when `passed` is false, and `note` when
-  your `PATH` has another program of that name first. If `passed` is false, the error code is
+  your `PATH` has another program of that name first, or with the warning about a program that
+  leads into a Git project (both can stand there, on lines of their own). If `passed` is false, the error code is
   `failed-check`, also when every entry of `data.checks` passed. The agent is not started.
 * `prove --json` lists every promise in `data.promises`. `result` is `held`, `not held`,
   `not tested` or `invalid`, and `reason` says why. `control` says where the attempt had to
@@ -53,6 +54,8 @@ of Sandyard cannot be found before the command runs. [ls.json](ls.json) and
   [the size limits for API keys](../keys.md#list-keys-and-bindings), gives `damaged` and
   `has_key` false. Listing reads no key, so true
   does not promise that the key can be decrypted or that the server takes it. Never contains a key.
+  Only the text of `sandyard model ls` says why a server is `damaged`, how many leftover key
+  files an earlier save left, and which unexpected entries its folder has.
   See [model.json](model.json).
 * `log --json` gives `run_id`, `yard`, `preset`, `start`, `end`, `reason`,
   `exit_code`, `events`, `problems` and `unbelieved_files`, and `memory_cause`

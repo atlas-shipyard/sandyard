@@ -320,6 +320,36 @@ pub(crate) fn key_command(action: &str, name: &str, project: Option<&str>) -> St
     line(name, project)
 }
 
+/// `key add` for a stored binding, with every method and path, so that it stays as narrow. With
+/// `project` where the key's projects have to be named again.
+pub(crate) fn key_add(binding: &crate::types::KeyBinding, project: Option<&Path>) -> String {
+    let mut line = format!(
+        "sandyard key add {}",
+        crate::escape::shell_word(&binding.name)
+    );
+    let mut option = |name: &str, value: &std::ffi::OsStr| {
+        line.push(' ');
+        line.push_str(&name_option(name, value));
+    };
+    if let Some(project) = project {
+        option("--project", project.as_os_str());
+    }
+    option("--host", binding.host.as_ref());
+    if binding.port != 443 {
+        option("--port", binding.port.to_string().as_ref());
+    }
+    option("--header", binding.header.as_ref());
+    for method in &binding.methods {
+        option("--method", method.as_ref());
+    }
+    for path in &binding.paths {
+        option("--path", path.as_ref());
+    }
+    #[cfg(test)]
+    parse_command(&line);
+    line
+}
+
 pub(crate) fn key_rm(name: &str) -> String {
     key_command("rm", name, None)
 }

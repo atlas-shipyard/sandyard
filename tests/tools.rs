@@ -1204,3 +1204,159 @@ fn the_advice_is_always_a_valid_line_and_names_only_allowed_folders() {
     let elsewhere = tempfile::tempdir_in("/tmp").unwrap();
     none(elsewhere.path(), "cannot appear in a yard");
 }
+
+/// Only projects with a yard (and the start's own project) trigger the warning. Imitated folders
+/// of nvm, npm, Homebrew and `~/.local/bin`, a home that is a Git repository, a folder that only
+/// holds projects, and another Git project without yards stay silent. When the yards folder or a
+/// yard's identity cannot be read, a program in a Git project warns, while one outside every
+/// project does not touch the yards folder.
+#[test]
+fn non_yard_git_projects_and_usual_install_places_do_not_warn_unless_yards_are_unreadable() {
+    let lab = Lab::new();
+    let git_init = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let id = [
+            "-c",
+            "user.name=Owner",
+            "-c",
+            "user.email=owner@example.invalid",
+        ];
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+        ] {
+            let mut cmd = helpers::git::git_command(dir);
+            assert!(cmd.args(id).args(args).status().unwrap().success());
+        }
+    };
+
+    let shop = lab.home.join("shop");
+    git_init(&shop);
+    // Home itself has a `.git` repository (for dotfiles).
+    git_init(&lab.home);
+
+    // Another Git project without any yard.
+    let quiet = lab.home.join("quiet");
+    git_init(&quiet);
+    let quiet_bin = quiet.join("bin");
+    let in_quiet = lab.program(quiet_bin.join("claude"), SCRIPT);
+
+    // Imitated nvm (`.nvm/.git`, no yard), npm, Homebrew (with `.git`, no yard), `~/.local/bin`
+    // with a Claude-style version link, and a holding folder that contains a project with a yard.
+    let nvm = lab.home.join(".nvm");
+    git_init(&nvm);
+    let nvm_bin = nvm.join("versions/node/v22.1.0/bin");
+    lab.program(nvm_bin.join("claude"), SCRIPT);
+
+    let npm_bin = lab.dir(".npm-global/bin");
+    lab.program(npm_bin.join("claude"), SCRIPT);
+
+    let brew = lab.home.join("homebrew");
+    git_init(&brew);
+    let brew_bin = brew.join("bin");
+    lab.program(brew_bin.join("claude"), SCRIPT);
+
+    let local_bin = lab.dir(".local/bin");
+    let version = lab.program(".local/share/claude/versions/2.1.0", SCRIPT);
+    lab.link(local_bin.join("claude"), &version);
+
+    let holder = lab.dir("holder");
+    let held = holder.join("held");
+    git_init(&held);
+    let paths = SandyardPaths {
+        config_file: lab.home.join(".config/sandyard/config.toml"),
+        yards_dir: lab.home.join(".local/share/sandyard/yards"),
+        reviews_dir: lab.home.join(".local/share/sandyard/reviews"),
+        logs_dir: lab.home.join(".local/state/sandyard/logs"),
+        runtime_dir: lab.base.join("runtime/sandyard"),
+    };
+    fs::create_dir_all(&paths.runtime_dir).unwrap();
+    fs::set_permissions(&paths.runtime_dir, Permissions::from_mode(0o700)).unwrap();
+    {
+        let id = sandyard::yards::identify_project(&held).unwrap();
+        let yard_id = YardId::new("held-yard").unwrap();
+        let (yard, lock) =
+            sandyard::yards::acquire_yard(&paths, &id, Some(PresetKind::Claude), Some(&yard_id))
+                .unwrap();
+        sandyard::yards::finalize_staging_yard(&yard).unwrap();
+        drop(lock);
+    }
+    // A plain program directly inside `holder` (does not lead into `held`).
+    lab.program(holder.join("claude"), SCRIPT);
+
+    let set_tools = |dirs: &[&Path]| {
+        fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        helpers::write(&paths.config_file, format!("tool_dirs = {dirs:?}\n"), 0o600);
+    };
+    let check_json = || -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &lab.home)
+            .env("XDG_RUNTIME_DIR", lab.base.join("runtime"))
+            .current_dir(&shop)
+            .args(["check", "--agent", "claude", "--json"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON: {e}: {stdout}{stderr}"))
+    };
+
+    for (what, dirs) in [
+        ("another project without yards", vec![quiet_bin.as_path()]),
+        ("nvm with .git and no yards", vec![nvm_bin.as_path()]),
+        ("npm global bin", vec![npm_bin.as_path()]),
+        ("homebrew with .git and no yards", vec![brew_bin.as_path()]),
+        (
+            "~/.local/bin with home .git",
+            vec![local_bin.as_path(), version.parent().unwrap()],
+        ),
+        (
+            "holding folder whose program stays outside held project",
+            vec![holder.as_path()],
+        ),
+    ] {
+        set_tools(&dirs);
+        let parsed = check_json();
+        let agent = &parsed["data"]["agent"];
+        assert_eq!(agent["passed"], true, "{what}: {parsed}");
+        assert!(agent["note"].is_null(), "{what}: {parsed}");
+    }
+
+    // When `yards_dir` cannot be read, a program in a Git project warns, while one outside every
+    // project stays silent without needing to read `yards_dir`.
+    fs::set_permissions(&paths.yards_dir, Permissions::from_mode(0o000)).unwrap();
+
+    set_tools(&[quiet_bin.as_path()]);
+    let parsed = check_json();
+    let expected = format!(
+        "sandyard: warning: Claude Code starts from {in_quiet:?}, which leads into the Git \
+         project {quiet:?}. Sandyard cannot read all yards, so agents may work there, and what you \
+         land there could change this program for your yards.\nTo avoid that, install Claude Code \
+         outside your projects. If {quiet_bin:?} is in tool_dirs, take it out."
+    );
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert_eq!(parsed["data"]["agent"]["note"], expected, "{parsed}");
+
+    set_tools(&[local_bin.as_path(), version.parent().unwrap()]);
+    let parsed = check_json();
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert!(
+        parsed["data"]["agent"]["note"].is_null(),
+        "outside every project must not read yards_dir: {parsed}"
+    );
+
+    fs::set_permissions(&paths.yards_dir, Permissions::from_mode(0o700)).unwrap();
+
+    // When a single yard's identity cannot be read, a program in a Git project also warns.
+    let broken = paths.yards_dir.join("broken-yard");
+    fs::create_dir_all(&broken).unwrap();
+    let bad_identity = broken.join("identity");
+    helpers::write(&bad_identity, "{not-json", 0o600);
+    set_tools(&[quiet_bin.as_path()]);
+    let parsed = check_json();
+    assert_eq!(parsed["data"]["agent"]["passed"], true, "{parsed}");
+    assert_eq!(parsed["data"]["agent"]["note"], expected, "{parsed}");
+}

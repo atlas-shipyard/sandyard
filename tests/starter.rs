@@ -2555,6 +2555,279 @@ echo_srv.close()
     let _ = ch1;
 }
 
+/// The main command of these tests serves one connection. `answer` sends what the kernel takes at
+/// once. `stop_the_starter` holds the starter until this command has ended, so that it learns of
+/// that end while what was written still waits for it.
+const SERVE_ONE: &str = r#"
+import os, signal, socket, subprocess, sys, time
+srv = socket.create_server(('127.0.0.1', 0))
+print(srv.getsockname()[1], flush=True)
+conn, _ = srv.accept()
+conn.recv(2)
+conn.setblocking(False)
+
+def answer(most):
+    view = memoryview(bytes(range(251)) * (most // 251 + 1))[:most]
+    sent = 0
+    while sent < most:
+        try:
+            sent += conn.send(view[sent:])
+        except BlockingIOError:
+            break
+    return sent
+
+def state(path):
+    with open(path) as stat:
+        return stat.read().rsplit(') ', 1)[1][0]
+
+def stop_the_starter():
+    starter = os.getppid()
+    subprocess.Popen([sys.executable, '-I', '-c', '''
+import os, signal, sys, time
+command, starter = map(int, sys.argv[1:])
+def state():
+    with open(f'/proc/{command}/stat') as stat:
+        return stat.read().rsplit(') ', 1)[1][0]
+while state() != 'Z':
+    time.sleep(0.005)
+os.kill(starter, signal.SIGCONT)
+''', str(os.getpid()), str(starter)])
+    os.kill(starter, signal.SIGSTOP)
+    tasks = f'/proc/{starter}/task'
+    while any(state(f'{tasks}/{task}/stat') != 'T' for task in os.listdir(tasks)):
+        time.sleep(0.005)
+"#;
+
+/// A yard whose main command runs [`SERVE_ONE`] and then `then`, and a caller that has asked it
+/// through `open port`.
+struct Served {
+    wall: Guard,
+    starter: StarterLink,
+    caller: UnixStream,
+    stdin: File,
+    stdout: BufReader<File>,
+}
+
+fn served(yard: &Yard, then: &str) -> Served {
+    let script = format!("{SERVE_ONE}\n{then}");
+    let (stdin, commands) = pipe();
+    let (mut files, stdout, stderr) = stdio();
+    files.0 = stdin.into();
+    let (wall, _record, start, mut starter) =
+        InYard::start(yard, &["/usr/bin/python3", "-I", "-c", &script]).run_framed(files);
+    assert_eq!(start, CommandStart::Running);
+    thread::spawn(move || eprint!("{}", all(stderr)));
+    let mut stdout = BufReader::new(stdout);
+    let mut port = String::new();
+    stdout.read_line(&mut port).unwrap();
+    let port = port.trim().parse().unwrap();
+    let (mut caller, supervisor) = UnixStream::pair().unwrap();
+    starter.open_port(port, supervisor.into()).unwrap();
+    caller.write_all(b"go").unwrap();
+    Served {
+        wall,
+        starter,
+        caller,
+        stdin: commands.into(),
+        stdout,
+    }
+}
+
+/// Polls as the supervisor does until the starter has said how the command ended, and the wall has
+/// ended too.
+fn to_the_end(wall: &mut Guard, starter: &mut StarterLink) {
+    let end = Instant::now() + PATIENCE;
+    while starter.agent_exit().is_none() {
+        assert!(Instant::now() < end, "{starter:?}");
+        poll_starter_once(starter, Duration::from_millis(20));
+    }
+    assert!(wall.end().code().is_some());
+    poll_starter_once(starter, Duration::ZERO);
+}
+
+/// Ends the yard of `served` and hears the starter out. Returns what the caller got, whether it
+/// heard the end while the ports were still there, and how the command ended.
+fn all_that_arrives(served: Served) -> (Vec<u8>, bool, Option<AgentStatus>) {
+    let Served {
+        mut wall,
+        mut starter,
+        mut caller,
+        ..
+    } = served;
+    let reader = thread::spawn(move || {
+        let mut all = Vec::new();
+        caller.read_to_end(&mut all).unwrap();
+        all
+    });
+    to_the_end(&mut wall, &mut starter);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !reader.is_finished() && Instant::now() < end {
+        poll_starter_once(&mut starter, Duration::from_millis(20));
+    }
+    let heard = reader.is_finished();
+    let status = starter.agent_status();
+    // As the supervisor closes its ports at the end of a run.
+    drop(starter);
+    (reader.join().unwrap(), heard, status)
+}
+
+/// How many bytes [`SERVE_ONE`] has sent, which it wrote into the copy.
+fn sent(yard: &Yard) -> usize {
+    let text = fs::read_to_string(yard.copy.join("sent")).unwrap();
+    let sent = text.parse().unwrap();
+    // More than one window, so the starter must wait until the supervisor has handed bytes on.
+    assert!(sent > sandyard::frames::CHANNEL_WINDOW, "{sent}");
+    sent
+}
+
+fn gone(pid: u32) -> bool {
+    !Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[test]
+fn a_command_that_ends_after_its_answer_loses_no_byte_of_it() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let then = "stop_the_starter()
+with open('/work/shop/sent', 'w') as file:
+    file.write(str(answer(8 << 20)))
+conn.close()
+";
+    let (reply, heard_the_end, status) = all_that_arrives(served(&yard, then));
+    let sent = sent(&yard);
+    let expected: Vec<u8> = (0..sent).map(|i| (i % 251) as u8).collect();
+    assert_eq!(reply.len(), sent, "bytes of the answer are lost");
+    assert!(reply == expected, "the answer is changed");
+    assert!(heard_the_end, "the end of the answer is lost");
+    assert_eq!(status, Some(AgentStatus::Exited(0)));
+}
+
+#[test]
+fn a_command_that_a_signal_ends_passes_nothing_on_first() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let then = "stop_the_starter()
+with open('/work/shop/sent', 'w') as file:
+    file.write(str(answer(8 << 20)))
+os.kill(os.getpid(), signal.SIGKILL)
+";
+    let (reply, _, status) = all_that_arrives(served(&yard, then));
+    // The starter may read one piece before it looks at the end of the command, as before.
+    assert!(reply.len() < sent(&yard), "{}", reply.len());
+    assert_eq!(status, Some(AgentStatus::Signaled(libc::SIGKILL)));
+}
+
+#[test]
+fn a_caller_that_takes_nothing_does_not_hold_the_end_of_a_yard() {
+    if !can_start() {
+        return;
+    }
+    // The yard ends by itself, or the supervisor stops it while the starter still waits.
+    for stopped in [false, true] {
+        let yard = Yard::new();
+        let then = "answer(8 << 20)
+print('full', flush=True)
+os.read(0, 1)
+";
+        let mut served = served(&yard, then);
+        let end = Instant::now() + PATIENCE;
+        while !has_input(&served.stdout) {
+            assert!(Instant::now() < end, "{:?}", served.starter);
+            poll_starter_once(&mut served.starter, Duration::from_millis(20));
+        }
+        let touch = |starter: &mut StarterLink, name: &str| {
+            let words = ["/usr/bin/touch", name].map(OsString::from);
+            starter.open_exec(&words, stdio().0).unwrap();
+        };
+        // Such a program does start while the command runs.
+        touch(&mut served.starter, "/work/shop/early");
+        while !yard.copy.join("early").exists() {
+            assert!(Instant::now() < end, "{:?}", served.starter);
+            poll_starter_once(&mut served.starter, Duration::from_millis(20));
+        }
+        let all = descendants_of(served.wall.0.id());
+        let command = *all
+            .iter()
+            .find(|p| {
+                fs::read(format!("/proc/{p}/cmdline"))
+                    .is_ok_and(|c| c.starts_with(b"/usr/bin/python3\0"))
+            })
+            .expect("the command runs");
+        let begin = Instant::now();
+        served.stdin.write_all(b"q").unwrap();
+        // The starter has seen the end once it has reaped the command.
+        until("the starter sees the end of the command", || gone(command));
+        if stopped {
+            served.wall.0.kill().unwrap();
+            served.wall.end();
+        } else {
+            touch(&mut served.starter, "/work/shop/late");
+            to_the_end(&mut served.wall, &mut served.starter);
+            assert_eq!(served.starter.agent_exit(), Some(0));
+        }
+        until("no process of the yard is left", || {
+            all.iter().all(|&p| gone(p))
+        });
+        let took = begin.elapsed();
+        assert!(took < Duration::from_secs(10), "{stopped}: {took:?}");
+        assert!(!yard.copy.join("late").exists(), "a program started late");
+        drop(served.caller);
+    }
+}
+
+#[test]
+fn a_program_left_behind_that_goes_on_writing_does_not_hold_the_end() {
+    if !can_start() {
+        return;
+    }
+    let yard = Yard::new();
+    let then = "if os.fork() == 0:
+    conn.setblocking(True)
+    while True:
+        conn.sendall(bytes(65536))
+os.read(0, 1)
+";
+    let Served {
+        mut wall,
+        mut starter,
+        mut caller,
+        mut stdin,
+        stdout: _stdout,
+    } = served(&yard, then);
+    let got = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&got);
+    let reader = thread::spawn(move || {
+        let mut part = vec![0; 64 * 1024];
+        loop {
+            match caller.read(&mut part).unwrap() {
+                0 => return,
+                n => count.fetch_add(n, Ordering::Relaxed),
+            };
+        }
+    });
+    let end = Instant::now() + PATIENCE;
+    while got.load(Ordering::Relaxed) < 1 << 20 {
+        assert!(Instant::now() < end, "{starter:?}");
+        poll_starter_once(&mut starter, Duration::from_millis(20));
+    }
+    let all = descendants_of(wall.0.id());
+    let begin = Instant::now();
+    stdin.write_all(b"q").unwrap();
+    to_the_end(&mut wall, &mut starter);
+    let took = begin.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(starter.agent_exit(), Some(0));
+    drop(starter);
+    reader.join().unwrap();
+    until("no process of the yard is left", || {
+        all.iter().all(|&p| gone(p))
+    });
+}
+
 #[test]
 fn killing_the_starter_from_the_agent_ends_the_yard_fail_closed_within_thirty_seconds() {
     if !can_start() {

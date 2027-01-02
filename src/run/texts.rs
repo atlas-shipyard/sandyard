@@ -144,7 +144,24 @@ pub fn key_skipped(name: &str, skipped: &SkippedKey) -> String {
             "This run does not use the key `{name}`. {server} is served by the key `{}`.",
             others.join("` and the key `")
         ),
+        SkippedKey::NoUsable(server) => format!(
+            "This run does not use the key `{name}`, and no request can use another key for \
+             {server}."
+        ),
     }
+}
+
+/// In place of the line that says a key serves: for a key that no request can use.
+pub(crate) fn key_unusable(key: &crate::keys::UnusableKey, server: &str) -> String {
+    let name = escape_control_chars(&key.name, false);
+    format!(
+        "No request can use the key \"{name}\": it cannot be read ({}). Requests to {server} with \
+         this key will fail, and direct connections to {server} stay closed. {}: requests of this \
+         run reach {server} with it from then on. Or leave it out of a run with `{}`.",
+        key.why,
+        key.fix.trim_end_matches('.'),
+        crate::printed::name_option("--skip-key", &key.name)
+    )
 }
 
 /// Pushing is switched on for this project, but the App of its settings has no grant for it.
@@ -221,6 +238,8 @@ pub struct Start<'a> {
     pub model_turned_off: bool,
     /// All active key routes `(key_name, target_server)` for this run.
     pub key_routes: &'a [(String, AllowedServer)],
+    /// `(key name, what is said of it)` for the routes whose key no request can use.
+    pub unusable_keys: &'a [(String, String)],
     /// Whether the GitHub push route (`sandyard push on`) is active for this run.
     pub push_route: bool,
     /// Allowed servers after removing any closed by a route (`F69`/`F78`).
@@ -291,9 +310,14 @@ fn start_on(release: &str, start: &Start, rm: bool) -> String {
     };
     let _ = writeln!(text, "{}", crate::socket_wall::start_line(start.sockets));
     let github = |s: &AllowedServer| s.host == "github.com" || s.host.ends_with(".github.com");
+    // A key that no request can use sends nothing. Its own line says what repairs it.
+    let usable = |key: &str| !start.unusable_keys.iter().any(|(name, _)| name == key);
     if start.push_route
         || start.allowed_servers.iter().any(github)
-        || start.key_routes.iter().any(|(_, s)| github(s))
+        || start
+            .key_routes
+            .iter()
+            .any(|(key, s)| github(s) && usable(key))
     {
         text += "GitHub is on the list, so the agent can send data there.\n";
     }
@@ -311,7 +335,14 @@ fn start_on(release: &str, start: &Start, rm: bool) -> String {
         let is_preset_key = start.preset_key.is_some_and(|pk| {
             pk.key_name == *key_name && pk.host == server.host && pk.port == server.port
         });
-        if is_preset_key && let Some((preset, _)) = start.preset {
+        if let Some((_, line)) = start
+            .unusable_keys
+            .iter()
+            .find(|(name, _)| name == key_name)
+        {
+            preset_key_named |= is_preset_key;
+            let _ = writeln!(text, "{line}");
+        } else if is_preset_key && let Some((preset, _)) = start.preset {
             preset_key_named = true;
             let _ = writeln!(
                 text,
@@ -1328,6 +1359,7 @@ mod tests {
             preset_key: None,
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &[],
             push_route: false,
             allowed_servers: &[],
@@ -1338,6 +1370,73 @@ mod tests {
             sockets,
             excluded_notice: None,
         })
+    }
+
+    #[test]
+    fn the_start_does_not_say_that_a_key_serves_which_no_request_can_use() {
+        let rules = Rules::default();
+        let project = ProjectIdentity {
+            project_id: "p".into(),
+            grant_id: String::new(),
+            project_name: "shop".into(),
+            git_common_dir: "/shop/.git".into(),
+            worktree_root: "/shop".into(),
+            worktree_id: "w".into(),
+            invoked_in_subdir: None,
+        };
+        let server = AllowedServer {
+            host: "api.anthropic.com".into(),
+            port: 443,
+        };
+        let routes = [("model".to_owned(), server)];
+        let claude = crate::presets::get_preset(PresetKind::Claude).unwrap();
+        let preset_key = PresetKeyRoute {
+            key_name: "model".into(),
+            route_name: "model.key.sandyard.internal".into(),
+            url: "http://model.key.sandyard.internal".into(),
+            env_var: "SANDYARD_KEY_MODEL".into(),
+            host: "api.anthropic.com".into(),
+            port: 443,
+            header: "x-api-key".into(),
+        };
+        let line = "made-up line about an unusable key".to_owned();
+        for unusable in [vec![], vec![("model".to_owned(), line.clone())]] {
+            let text = super::start(
+                &Start {
+                    run: &RunId::new("run").unwrap(),
+                    yard: &YardId::new("yard-1").unwrap(),
+                    is_first: false,
+                    project: &project,
+                    copy: None,
+                    admitted: vec![],
+                    preset: Some((&claude, "claude")),
+                    other_program: None,
+                    has_sign_in: false,
+                    preset_key: Some(&preset_key),
+                    model_route: None,
+                    model_turned_off: false,
+                    unusable_keys: &unusable,
+                    key_routes: &routes,
+                    push_route: false,
+                    allowed_servers: &[],
+                    rules: &rules,
+                    variables: &[],
+                    mode: RunMode::Interactive,
+                    live: false,
+                    sockets: crate::socket_wall::SocketWall::Blocked(
+                        crate::socket_wall::WhyBlocked::NotTried,
+                    ),
+                    excluded_notice: None,
+                },
+                false,
+            );
+            assert_eq!(
+                text.contains("\"model\" serves"),
+                unusable.is_empty(),
+                "{text}"
+            );
+            assert_eq!(text.contains(&line), !unusable.is_empty(), "{text}");
+        }
     }
 
     #[test]
@@ -1504,6 +1603,7 @@ mod tests {
             preset_key: None,
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &[],
             push_route: false,
             allowed_servers: &[],
@@ -1745,6 +1845,7 @@ mod tests {
                 preset_key: None,
                 model_route: None,
                 model_turned_off: false,
+                unusable_keys: &[],
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &[],
@@ -1808,6 +1909,7 @@ mod tests {
                 preset_key: None,
                 model_route: None,
                 model_turned_off: false,
+                unusable_keys: &[],
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &[],
@@ -1894,6 +1996,7 @@ mod tests {
                 preset_key: None,
                 model_route: None,
                 model_turned_off: false,
+                unusable_keys: &[],
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &[],
@@ -2257,6 +2360,7 @@ mod tests {
                 preset_key,
                 model_route: None,
                 model_turned_off: false,
+                unusable_keys: &[],
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &allowed,
@@ -2335,6 +2439,7 @@ mod tests {
             preset_key: Some(&anthropic_key),
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &[(
                 "anthropic".into(),
                 AllowedServer {
@@ -2407,6 +2512,7 @@ mod tests {
                 preset_key: None,
                 model_route: None,
                 model_turned_off: false,
+                unusable_keys: &[],
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &rules.allowed_servers,
@@ -2503,6 +2609,7 @@ mod tests {
             preset_key: None,
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &routes,
             push_route: false,
             allowed_servers: &[],
@@ -2543,6 +2650,74 @@ mod tests {
         );
     }
 
+    /// A key that no request can use sends nothing to GitHub. Its own line says how to repair it.
+    #[test]
+    fn an_unusable_github_key_does_not_say_that_data_can_go_there() {
+        let project = ProjectIdentity {
+            project_id: "id".into(),
+            grant_id: String::new(),
+            project_name: "shop".into(),
+            git_common_dir: "/p/.git".into(),
+            worktree_root: "/p".into(),
+            worktree_id: "id".into(),
+            invoked_in_subdir: None,
+        };
+        let routes = [(
+            "gh".to_owned(),
+            AllowedServer {
+                host: "api.github.com".into(),
+                port: 443,
+            },
+        )];
+        let key = crate::keys::UnusableKey {
+            name: "gh".into(),
+            why: "it is damaged",
+            fix: "Store it again with `sandyard key add gh`.".into(),
+        };
+        let unusable = [("gh".to_owned(), key_unusable(&key, "api.github.com"))];
+        let text = |unusable_keys: &[(String, String)]| {
+            start(&Start {
+                run: &RunId::new("run").unwrap(),
+                yard: &YardId::new("yard-1").unwrap(),
+                is_first: false,
+                project: &project,
+                copy: None,
+                admitted: vec![],
+                preset: None,
+                other_program: None,
+                has_sign_in: true,
+                preset_key: None,
+                model_route: None,
+                model_turned_off: false,
+                unusable_keys,
+                key_routes: &routes,
+                push_route: false,
+                allowed_servers: &[],
+                rules: &Rules::default(),
+                variables: &[],
+                mode: RunMode::Interactive,
+                live: false,
+                sockets: crate::socket_wall::SocketWall::Blocked(
+                    crate::socket_wall::WhyBlocked::NotTried,
+                ),
+                excluded_notice: None,
+            })
+        };
+        let github = "GitHub is on the list, so the agent can send data there.";
+        // The control: with a key that works.
+        assert!(text(&[]).contains(github));
+        let text = text(&unusable);
+        assert!(!text.contains(github), "{text}");
+        assert!(
+            text.contains("Requests to api.github.com with this key will fail"),
+            "{text}"
+        );
+        assert!(text.contains("sandyard key add gh"), "{text}");
+        // A repair reaches the running yard: the route reads the key for each request.
+        let repaired = "requests of this run reach api.github.com with it from then on";
+        assert!(text.contains(repaired), "{text}");
+    }
+
     #[test]
     fn start_message_names_push_route_and_keeps_github_warning() {
         let project = ProjectIdentity {
@@ -2567,6 +2742,7 @@ mod tests {
             preset_key: None,
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &[],
             push_route: true,
             allowed_servers: &[],
@@ -2612,6 +2788,7 @@ mod tests {
             preset_key: None,
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &[],
             push_route: false,
             allowed_servers: &[
@@ -2651,6 +2828,7 @@ mod tests {
             preset_key: None,
             model_route: None,
             model_turned_off: false,
+            unusable_keys: &[],
             key_routes: &[],
             push_route: false,
             allowed_servers: &[AllowedServer {
@@ -2923,6 +3101,7 @@ mod tests {
                 preset_key: None,
                 model_route: Some(&model),
                 model_turned_off: false,
+                unusable_keys: &[],
                 key_routes: &[],
                 push_route: false,
                 allowed_servers: &[],
@@ -3000,6 +3179,7 @@ mod tests {
             preset_key: None,
             model_route: Some(&model),
             model_turned_off: true,
+            unusable_keys: &[],
             key_routes: &[],
             push_route: false,
             allowed_servers: &[],

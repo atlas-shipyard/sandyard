@@ -167,6 +167,15 @@ sandyard run --dry-run -- /usr/bin/true
 
 A preview shows the plan and reserves nothing (`/usr/bin/true` does nothing and exits `0`). The real start checks the protections and available resources again. To try it, run `sandyard run -- /usr/bin/true`. On success it exits `0` and leaves a stopped yard. Use `sandyard ls` to see its name.
 
+## Going back to 0.8
+
+Install 0.8 with `sh install.sh https://github.com/atlas-shipyard/sandyard/releases/download/v0.8.0/sandyard-x86_64-linux.tar.gz` (without an address, `install.sh` takes the latest release), and on Ubuntu run `sandyard setup`: until then no yard starts. 0.9 saves nothing that 0.8 does not know, so your yards, settings, logs and test records stay as they are. But you lose this:
+
+- **Do not paste a key at a question of 0.8's `sandyard push on`:** 0.8 reads one line, so the other lines go to your shell, and a refusal can repeat what you typed.
+- **0.8 can delete the last copy of a commit.** Its `delete` does not look at your branches again just before it removes a yard, and does not keep a yard that alone still has a commit that you gave to it. `prune --yes` and `run --rm` do look again, but can miss a commit that came and went during their first look. Do not reset or delete a branch while one of the three runs.
+- 0.8 does not warn when your agent's program leads into a Git project where agents work.
+- When the command of a yard ends, 0.8 can lose the end of an answer on a published port.
+
 ## Going back to 0.7
 
 Install 0.7 with `sh install.sh https://github.com/atlas-shipyard/sandyard/releases/download/v0.7.0/sandyard-x86_64-linux.tar.gz` (without an address, `install.sh` takes the latest release), and on Ubuntu run `sandyard setup`: until then no yard starts. 0.8 saves nothing that 0.7 does not know, so your yards, settings, logs and test records stay as they are, and 0.7 reads the folders that `sandyard tools add` has listed. But you lose this:

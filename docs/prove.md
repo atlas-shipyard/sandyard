@@ -6,7 +6,7 @@
 sandyard prove
 ```
 
-It needs no project and no account. The only network connections that it opens go to two small servers of its own on `127.0.0.1`. It takes half a minute to a minute, on a slow computer longer, and shows how far it is. It starts several small yards, and never more than two run at the same time.
+It needs no project and no account. The only network connections that it opens go to two small servers of its own on `127.0.0.1`. It takes half a minute to a minute, on a slow computer several minutes, and shows how far it is. It starts several small yards, and never more than two run at the same time.
 
 Some promises are about servers on the internet. They are tried only when you name a server for it:
 
@@ -82,6 +82,13 @@ In the control of `review-and-landing` and of `checkpoint-and-undo`, a harmless 
 Before `processor-and-time`, Sandyard checks the processor limits above the yard. If all yards together can use less than 0.8 of a processor, the shared limit alone could explain why the program got so little. Sandyard leaves out the processor test, reports `not tested` and ends with a nonzero exit code. It still tests memory. On Linux 6.18 or newer, one processor with the default settings gives all yards 0.5. The test needs at least two processors with the defaults, or `cpus` of at least 0.8 under `[shared]`. A limit above Sandyard must also allow at least 0.8.
 
 When the computer is busy during the measurement, Sandyard may be unable to tell what held the program back. The answer is then `invalid`. Try again when the computer is quiet.
+
+A slow or busy computer can also need long for what comes after the end of a yard. `prove` keeps the two apart:
+
+- `filter-dies` and the time limit in `processor-and-time` look at the programs in the yard. If one of them still works 20 seconds after the yard had to end, the answer is `not held`, whatever else has happened. When all of them have gone and only `sandyard run` needs more than another 40 seconds to end, the answer is `invalid`.
+- The other yard of `memory` has a time limit of its own, 240 seconds. When its log names this limit and the time is really over, `memory` is `invalid`. Any other end of this yard is `not held`, apart from the shortage of memory above.
+
+Both lines then say that you should try again when the computer is quiet, and the exit code is not 0. If it stays like this, please report it.
 
 ### With a server
 
@@ -164,7 +171,7 @@ The exit code is 0 only when every attempt held, with `--ten` also its four answ
 - It does not look into your home folder, your browser profile, your variables or the settings of your agents. The attempts are at its own ones.
 - From your settings it takes only `[shared]`, `disk_reserve` and `own_addresses`, because its yards run beside yours. It reads no other file of yours and changes none.
 - Your running yards go on. If two small yards (1 GiB together) have no room beside [what your running yards are guaranteed](settings.md#how-yards-share-the-memory), or the computer has too little free memory (1 GiB, and up to 1.5 GiB on a computer with 16 GB or more), it refuses with `shared-limit-exceeded` before it starts anything.
-- At the end the folder goes, with everything in it. The same happens after Ctrl-C. If the command was killed, its yards end by themselves after at most four minutes, and the next `sandyard prove` removes what is left.
+- At the end the folder goes, with everything in it. The same happens after Ctrl-C. When systemd does not answer two questions in a row, for example while the computer stands still, the folder stays. `prove` then says so, also before a try and after Ctrl-C, and the next `sandyard prove` tries to remove it. If the command was killed, its yards end by themselves after at most four minutes, and the next `sandyard prove` removes what is left.
 - It removes only what it has made itself. Its folder has a marker, `folder-of-sandyard-prove`, that fits no other folder, also not a copy. If a link, a mount, a file or another folder is in that place, or something with a name that this command does not make is in its folder, it refuses with `unsafe-folder`, names it and changes nothing. Everything in this folder under a name that `prove` uses is deleted too, such as `home` or `project`, also what you have put there yourself.
 - After a kill in the first moment, an empty folder without a marker can stay. On a file system that does not say when a folder was made, a killed `prove` leaves a folder that nobody can recognize. In both cases the next `prove` refuses and names the folder, and you remove it yourself.
 - It stops only services that its own yards have started: their whole command, their slice and their number must fit, and the number must stand in one of the two folders. A service of yours that only names the folder goes on.

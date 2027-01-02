@@ -186,6 +186,7 @@ cat-file --filters OK:data.plain | filter-smudge
 check-attr filter -- data.clean | -
 diff-index --cached HEAD | -
 diff-tree -r OK~1 OK | -
+for-each-ref --count=1 --contains=OK | -
 grep one | -
 hash-object --stdin --path=data.clean | filter-clean
 index-pack --stdin | -
@@ -339,6 +340,22 @@ fn every_command_line_of_sandyard_passes() {
             format!("{head}\n"),
         ),
         ("diff-index --cached --raw -z HEAD --".into(), String::new()),
+        (
+            format!(
+                "for-each-ref --format=%(objectname):%(refname) --contains={head} -- refs/heads/main"
+            ),
+            String::new(),
+        ),
+        (
+            format!(
+                "for-each-ref --format=%(objectname):%(refname) --count=1 --contains={head} -- refs/heads refs/tags"
+            ),
+            String::new(),
+        ),
+        (
+            "for-each-ref --format=%(objectname):%(refname) -- refs/heads/main".into(),
+            String::new(),
+        ),
         ("ls-files -v -z".into(), String::new()),
         (
             format!(
@@ -883,6 +900,12 @@ fn other_commands_are_refused() {
         "cat-file -p HEAD",
         "cat-file --batch",
         "check-attr --all data.clean",
+        "for-each-ref --contains=HEAD",
+        "for-each-ref --contains=0123456789abcdef0123456789abcdef0123456",
+        "for-each-ref --contains 0123456789abcdef0123456789abcdef01234567",
+        "for-each-ref --format=%(contents)",
+        "for-each-ref --sort=refname",
+        "rev-list --contains=0123456789abcdef0123456789abcdef01234567",
         "index-pack /x",
         "index-pack --stdin /x",
         "index-pack --stdin -- /x",

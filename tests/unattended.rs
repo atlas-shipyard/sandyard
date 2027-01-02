@@ -302,6 +302,59 @@ fn an_interactive_run_ends_with_its_terminal() {
     owner.nothing_is_left();
 }
 
+/// An output on a full disk is no closed terminal. The launcher names the error in the window, and
+/// the run is stopped for it, so neither the log nor the last words speak of a closed terminal. The
+/// control is [`an_interactive_run_ends_with_its_terminal`].
+#[test]
+fn an_interactive_run_whose_output_cannot_be_written_is_stopped_and_says_why() {
+    let Some(owner) = Owner::new() else { return };
+    let mut window = Window::new(30, 200);
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let mut command = busy_run(&owner, &[]);
+    let mut launcher = window.start_with(&mut command, [None, Some(full.into()), None]);
+    window.read_to("cannot be written here. Could not show the output: No space left on device");
+    let run = the_run(&owner);
+    let shown = window.read_to("The run was stopped.");
+    assert!(!shown.contains("terminal"), "{shown}");
+    assert_eq!(launcher.end().code(), Some(REFUSAL_EXIT_CODE));
+    until("nothing works in the yard", GONE, || !works(&run));
+    assert_eq!(owner.end_in_log(&run), (EndReason::StoppedByOwner, None));
+    owner.nothing_is_left();
+}
+
+/// A command that has ended with 0 before its output failed keeps its reason and its code in the log
+/// and in the words of the end, but the launcher does not end with 0: a part of the output is lost.
+/// No word says that the run was stopped.
+#[test]
+fn a_command_that_ended_before_its_output_failed_does_not_end_the_launcher_with_0() {
+    let Some(owner) = Owner::new() else { return };
+    let mut window = Window::new(30, 200);
+    // More than the pipe to the test holds, and less than the way before it, so the command ends.
+    let script = "import os, sys
+sys.stdout.write('x' * 100000)
+sys.stdout.flush()
+open(os.environ['HOME'] + '/ended', 'w')";
+    let mut command = owner.run(&["--", "/usr/bin/python3", "-c", script]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut launcher = window.start_with(&mut command, [None, Some(writer.into()), None]);
+    let ended = owner.home("yard-1").join("ended");
+    until("the command has written", PATIENCE, || ended.exists());
+    let run = the_run(&owner);
+    let gone = |(_, line): &(i32, String)| !line.starts_with("/usr/bin/python3 -c");
+    until("the command has ended", PATIENCE, || {
+        processes(&unit(&run)).iter().all(gone)
+    });
+    // The supervisor has heard the end of the command by now.
+    std::thread::sleep(Duration::from_secs(2));
+    drop(reader);
+    window.read_to("cannot be written here. Could not show the output: Broken pipe");
+    let shown = window.read_to("The command has ended with the exit code 0.");
+    assert!(!shown.contains("stopped"), "{shown}");
+    assert_eq!(launcher.end().code(), Some(REFUSAL_EXIT_CODE));
+    assert_eq!(owner.end_in_log(&run), (EndReason::CommandExited, Some(0)));
+    owner.nothing_is_left();
+}
+
 /// For how many seconds this process has run.
 fn age(pid: &str) -> u64 {
     let mut ps = Command::new("/usr/bin/ps");

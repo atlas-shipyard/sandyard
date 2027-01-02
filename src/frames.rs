@@ -1026,6 +1026,17 @@ fn socket_unsent_bytes(fd: &OwnedFd) -> Option<usize> {
     (rc == 0 && outq >= 0).then_some(outq as usize)
 }
 
+/// What one step of [`PortMux::pass_on`] has done and what it still waits for.
+pub(crate) struct PassOn {
+    /// Frames were queued.
+    pub(crate) queued: bool,
+    /// Something is still on its way: the peer has not given the whole window back, or a connection
+    /// may have more, because it had something or because the full link has left it unread.
+    pub(crate) waiting: bool,
+    /// The connections to read again as soon as something comes and the link has taken its frames.
+    pub(crate) readable: Vec<RawFd>,
+}
+
 /// Multiplexes non-blocking stream channels (`open port`) over one [`FrameLink`], enforcing a
 /// separate [`CHANNEL_WINDOW`] per channel so a stalled reader never stops any other channel.
 #[derive(Debug, Default)]
@@ -1608,6 +1619,71 @@ impl PortMux {
             self.initiate_close(channel, link)?;
         }
         Ok(())
+    }
+
+    /// For the end of the main command: reads once, without waiting, from each open connection what
+    /// its local side has written, and queues it, with `HalfClose` at the end of its input. `taken`
+    /// counts the bytes of each channel up to `limit`. The channel `not` is left alone.
+    ///
+    /// Nothing is closed here and nothing is written to a local side. After an error of a connection
+    /// there is nothing more to take, and a `Close` would make the peer drop what it still holds.
+    pub(crate) fn pass_on(
+        &mut self,
+        link: &mut FrameLink,
+        taken: &mut HashMap<u32, usize>,
+        limit: usize,
+        not: Option<u32>,
+    ) -> SandyardResult<PassOn> {
+        let mut step = PassOn {
+            queued: false,
+            waiting: false,
+            readable: Vec::new(),
+        };
+        let mut scratch = vec![0u8; MAX_FRAME_DATA];
+        // Each call begins with the next one, so that none has the room of the link for itself.
+        let len = self.order.len();
+        let start = self.cursor;
+        self.cursor = start.wrapping_add(1);
+        for offset in 0..len {
+            let channel = self.order[start.wrapping_add(offset) % len];
+            let Some(ch) = self.channels.get_mut(&channel) else {
+                continue;
+            };
+            if Some(channel) == not || ch.state != PortState::Connected || ch.peer_sent_close {
+                continue;
+            }
+            let taken = taken.entry(channel).or_insert(0);
+            let room = scratch.len().min(ch.send_window).min(limit - *taken);
+            let full = link.outbound_bytes() >= OUTBOUND_DATA_HIGH_WATER;
+            if !ch.local_read_eof && room > 0 && !full {
+                // SAFETY: `ch.fd` is an open socket and `scratch[..room]` is live and writable.
+                let rc =
+                    unsafe { libc::recv(ch.fd.as_raw_fd(), scratch.as_mut_ptr().cast(), room, 0) };
+                if rc > 0 {
+                    let n = rc as usize;
+                    ch.send_window -= n;
+                    *taken += n;
+                    let data = scratch[..n].to_vec();
+                    link.enqueue(Frame::Data { channel, data })?;
+                    step.queued = true;
+                } else if rc == 0 {
+                    ch.local_read_eof = true;
+                    link.enqueue(Frame::HalfClose { channel })?;
+                    step.queued = true;
+                } else {
+                    let kind = io::Error::last_os_error().kind();
+                    if !matches!(kind, ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+                        ch.local_read_eof = true;
+                    }
+                }
+            }
+            let open = !ch.local_read_eof && *taken < limit;
+            step.waiting |= ch.send_window < CHANNEL_WINDOW || (open && (*taken > 0 || full));
+            if open && ch.send_window > 0 {
+                step.readable.push(ch.fd.as_raw_fd());
+            }
+        }
+        Ok(step)
     }
 
     /// Returns true when a data frame was queued.
@@ -2310,6 +2386,110 @@ mod tests {
         }
         assert_eq!(received.len(), reply.len());
         assert_eq!(received, reply);
+    }
+
+    /// Steps of [`PortMux::pass_on`] for as long as each queues something. Returns the bytes and
+    /// whether their end was said, as `peer` got them, and what the last step said.
+    fn pass_on_all(
+        mux: &mut PortMux,
+        link: &mut FrameLink,
+        peer: &mut FrameLink,
+        taken: &mut HashMap<u32, usize>,
+        limit: usize,
+    ) -> (Vec<u8>, bool, PassOn) {
+        let (mut bytes, mut ended) = (Vec::new(), false);
+        loop {
+            let step = mux.pass_on(link, taken, limit, None).unwrap();
+            // The pair takes less than a frame at a time.
+            while link.wants_write() {
+                link.flush().unwrap();
+                peer.read_available().unwrap();
+            }
+            peer.read_available().unwrap();
+            while let Some(frame) = peer.next_frame().unwrap() {
+                match frame {
+                    Frame::Data { channel: 1, data } => bytes.extend(data),
+                    Frame::HalfClose { channel: 1 } => ended = true,
+                    frame => panic!("{frame:?}"),
+                }
+            }
+            if !step.queued {
+                return (bytes, ended, step);
+            }
+        }
+    }
+
+    fn mux_with_a_service() -> (PortMux, FrameLink, FrameLink, UnixStream) {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (socket, service) = UnixStream::pair().unwrap();
+        let mut mux = PortMux::new();
+        mux.insert_connected(1, socket.into()).unwrap();
+        let [link, peer] = [a, b].map(|socket| FrameLink::new(socket).unwrap());
+        (mux, link, peer, service)
+    }
+
+    #[test]
+    fn pass_on_takes_what_is_there_with_its_end_and_waits_for_the_window() {
+        let (mut mux, mut link, mut peer, mut service) = mux_with_a_service();
+        // As much as the pair holds without a reader.
+        let answer = vec![b'a'; 32 * 1024];
+        service.write_all(&answer).unwrap();
+        // Not only a drop: a child of another test may hold the socket for a moment.
+        service.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut taken = HashMap::new();
+        let (bytes, ended, step) =
+            pass_on_all(&mut mux, &mut link, &mut peer, &mut taken, usize::MAX);
+        assert_eq!((bytes, ended), (answer.clone(), true));
+        assert!(step.waiting && step.readable.is_empty());
+        let credit = answer.len() as u32;
+        mux.handle_frame(Frame::Window { channel: 1, credit }, &mut link)
+            .unwrap();
+        let step = mux
+            .pass_on(&mut link, &mut taken, usize::MAX, None)
+            .unwrap();
+        assert!(!step.queued && !step.waiting);
+        // Nothing was closed: the other side would drop what it still holds.
+        assert!(mux.has_channel(1) && !link.wants_write());
+    }
+
+    #[test]
+    fn pass_on_waits_for_nothing_on_a_quiet_connection() {
+        let (mut mux, mut link, mut peer, service) = mux_with_a_service();
+        let mut taken = HashMap::new();
+        let (bytes, ended, step) =
+            pass_on_all(&mut mux, &mut link, &mut peer, &mut taken, usize::MAX);
+        assert_eq!((bytes, ended), (Vec::new(), false));
+        assert!(!step.waiting);
+        assert_eq!(step.readable.len(), 1);
+        drop(service);
+    }
+
+    #[test]
+    fn pass_on_waits_for_a_connection_that_a_full_link_has_left_unread() {
+        let (mut mux, mut link, _peer, mut service) = mux_with_a_service();
+        service.write_all(b"last words").unwrap();
+        while link.outbound_bytes() < OUTBOUND_DATA_HIGH_WATER {
+            let data = vec![0; MAX_FRAME_DATA];
+            link.enqueue(Frame::Data { channel: 2, data }).unwrap();
+        }
+        let step = mux
+            .pass_on(&mut link, &mut HashMap::new(), usize::MAX, None)
+            .unwrap();
+        assert!(!step.queued && step.waiting);
+        assert_eq!(step.readable.len(), 1);
+    }
+
+    #[test]
+    fn pass_on_stops_at_its_limit_and_leaves_the_channel_of_a_delivery() {
+        let (mut mux, mut link, mut peer, mut service) = mux_with_a_service();
+        service.write_all(&[b'a'; 1000]).unwrap();
+        let mut taken = HashMap::new();
+        let step = mux.pass_on(&mut link, &mut taken, 600, Some(1)).unwrap();
+        assert!(!step.queued && !step.waiting && step.readable.is_empty());
+        let (bytes, ended, step) = pass_on_all(&mut mux, &mut link, &mut peer, &mut taken, 600);
+        assert_eq!((bytes.len(), ended), (600, false));
+        // Only the window is still out. More of the connection is not wanted.
+        assert!(step.waiting && step.readable.is_empty());
     }
 
     #[test]

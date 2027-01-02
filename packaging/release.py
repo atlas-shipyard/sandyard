@@ -102,10 +102,12 @@ FIRST_TRY_INVALIDATING_FILES = (
 )
 FIRST_TRY_MAX_AGE_DAYS = 3
 LAST_FULL_RELEASE_FILE = "packaging/last-full-release.txt"
-# The fast gate is authorized only for 0.7.x and 0.8.x (building on full release 0.6.0); 0.9.0 is the next full milestone release.
+# The fast gate is authorized only for 0.7.x, 0.8.x and 0.9.x (building on full release 0.6.0). The next full round of checks
+# comes with a later version.
 FAST_ALLOWED_MINORS: dict[tuple[int, int], str] = {
     (0, 7): "0.6.0",
     (0, 8): "0.6.0",
+    (0, 9): "0.6.0",
 }
 GATE_MODEL_FAMILIES: tuple[str, ...] = ("claude", "gpt", "gemini", "grok")
 FAST_UBUNTU_SLOTS = ("ubuntu-24.04", "ubuntu-26.04")
@@ -5223,7 +5225,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--fast",
         action="store_true",
         help=(
-            "Fast release gate (0.7.x and 0.8.x only): reads the last full release from "
+            "Fast release gate (0.7.x, 0.8.x and 0.9.x only): reads the last full release from "
             "packaging/last-full-release.txt and Git tags, requires Ubuntu 24.04 and 26.04 --auto "
             "results, --first-try DIR, --previous-sha256, and --gate FILE; omits --person and "
             "--session unless a protected part changed."

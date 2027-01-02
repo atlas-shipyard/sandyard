@@ -293,6 +293,10 @@ struct FakeState {
     stall: AtomicBool,
     /// How the connection of a push ended whose body did not arrive as a whole.
     broken: Mutex<Vec<io::ErrorKind>>,
+    /// How many bytes of its body each of those had brought.
+    broken_after: Mutex<Vec<usize>>,
+    /// While set with `stall`, the fake reads nothing of a push of any size behind its head.
+    stall_small: AtomicBool,
     /// Run once when half of the answer to the next Git request with this end of its path is sent.
     mid_answer: Mutex<Option<(&'static str, OneShot)>>,
     /// Held shared by each of these hooks while it runs.
@@ -309,6 +313,7 @@ struct Stalled<'a>(&'a FakeState);
 impl Drop for Stalled<'_> {
     fn drop(&mut self) {
         self.0.stall.store(false, Ordering::SeqCst);
+        self.0.stall_small.store(false, Ordering::SeqCst);
     }
 }
 
@@ -327,6 +332,12 @@ impl FakeState {
     fn stalled(&self) -> Stalled<'_> {
         self.stall.store(true, Ordering::SeqCst);
         Stalled(self)
+    }
+
+    /// The same for a push of any size.
+    fn stalled_at_any_size(&self) -> Stalled<'_> {
+        self.stall_small.store(true, Ordering::SeqCst);
+        self.stalled()
     }
 
     fn tokens(&self) -> Vec<String> {
@@ -348,6 +359,9 @@ impl FakeState {
 
 struct Fake {
     addr: SocketAddr,
+    /// The receive buffer of each connection at the fake, as the kernel has set it, when a test
+    /// asked for one.
+    receive_buffer: Option<u64>,
     ca: PathBuf,
     /// `GIT_PROJECT_ROOT` of `git http-backend`.
     root: PathBuf,
@@ -358,6 +372,12 @@ struct Fake {
 
 impl Fake {
     fn start(dir: &Path) -> Self {
+        Self::start_with(dir, None)
+    }
+
+    /// With `receive` bytes asked for as the receive buffer of each connection, so that what the
+    /// fake takes without reading does not depend on the settings of this computer.
+    fn start_with(dir: &Path, receive: Option<usize>) -> Self {
         let (ca, leaf, key) = certificates(dir);
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&leaf)
             .map(Result::unwrap)
@@ -379,6 +399,38 @@ impl Fake {
         fs::create_dir_all(&root).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        // On the listener, so that each connection has it from its first packet on, and the kernel
+        // does not make it larger by itself.
+        let receive_buffer = receive.map(|bytes| {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&listener);
+            let size = |option| {
+                let mut value = libc::c_int::try_from(bytes).unwrap();
+                let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: the socket is open, and both pointers lead to live values of the given size.
+                let done = unsafe {
+                    match option {
+                        Some(()) => libc::setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVBUF,
+                            (&raw const value).cast(),
+                            length,
+                        ),
+                        None => libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVBUF,
+                            (&raw mut value).cast(),
+                            &mut length,
+                        ),
+                    }
+                };
+                assert_eq!(done, 0, "{}", io::Error::last_os_error());
+                u64::try_from(value).unwrap()
+            };
+            size(Some(()));
+            size(None)
+        });
         let state = Arc::new(FakeState::default());
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st, r) = (Arc::clone(&state), Arc::clone(&stop), root.clone());
@@ -407,6 +459,7 @@ impl Fake {
         });
         Self {
             addr,
+            receive_buffer,
             ca,
             root,
             state,
@@ -541,18 +594,31 @@ fn read_fake_request(stream: &mut impl Read, state: &FakeState) -> io::Result<Fa
         body: Vec::new(),
     };
     let length = request.header("content-length");
-    let large = length.is_none_or(|n| n.parse::<u64>().unwrap() > 1 << 20);
+    let large = length.is_none_or(|n| n.parse::<u64>().unwrap() > 1 << 20)
+        || state.stall_small.load(Ordering::SeqCst);
     while large && request.path.ends_with("/git-receive-pack") && state.stall.load(Ordering::SeqCst)
     {
         thread::sleep(Duration::from_millis(10));
     }
     if let Some(length) = request.header("content-length") {
         let mut body = vec![0u8; length.parse().unwrap()];
-        let read = reader.read_exact(&mut body);
-        if let Err(e) = &read {
-            state.broken.lock().unwrap().push(e.kind());
+        let mut got = 0;
+        while got < body.len() {
+            let kind = match reader.read(&mut body[got..]) {
+                Ok(0) => io::ErrorKind::UnexpectedEof,
+                Ok(read) => {
+                    got += read;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => e.kind(),
+            };
+            // Both under one lock, so that each end has its number.
+            let mut broken = state.broken.lock().unwrap();
+            broken.push(kind);
+            state.broken_after.lock().unwrap().push(got);
+            return Err(kind.into());
         }
-        read?;
         request.body = body;
     } else if request.header("transfer-encoding").is_some() {
         loop {
@@ -3750,8 +3816,13 @@ fn record_yard(paths: &SandyardPaths, project: &ProjectIdentity, yard: &str) {
 
 impl Shop {
     fn new() -> Self {
+        Self::with_receive_buffer(None)
+    }
+
+    /// With a receive buffer of this size at the fake, see [`Fake::start_with`].
+    fn with_receive_buffer(receive: Option<usize>) -> Self {
         let dir = tempdir();
-        let fake = Fake::start(dir.path());
+        let fake = Fake::start_with(dir.path(), receive);
         let main = fake.repository(OWNER_REPO, dir.path());
         let (paths, _) = owner_with_pushing(&dir.path().join("owner"));
         fake.point_at(&paths);
@@ -4016,6 +4087,241 @@ fn a_push_that_waits_is_stopped_when_the_permission_is_taken_away() {
     }
 }
 
+/// One TCP connection as `ss` sees it: what waits to be read, what waits to be sent or acknowledged,
+/// and from its memory the size of its send buffer and what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Queues {
+    unread: u64,
+    unsent: u64,
+    receive_buffer: u64,
+    send_buffer: u64,
+    queued: u64,
+}
+
+impl Queues {
+    /// Whether the kernel would let a program write to it at once (`sk_stream_is_writeable`).
+    fn writable(&self) -> bool {
+        3 * self.queued <= 2 * self.send_buffer
+    }
+}
+
+/// The established connection whose own address is `local` and whose other end is `remote`, if
+/// there is exactly one. `ss` is part of every system that the tests run on.
+fn queues(local: Option<SocketAddr>, remote: Option<SocketAddr>) -> Option<Queues> {
+    let mut command = Command::new("ss");
+    command.args(["-tmnH", "state", "established"]);
+    if let Some(local) = local {
+        command.args(["src", &local.to_string()]);
+    }
+    if let Some(remote) = remote {
+        command.args(["dst", &remote.to_string()]);
+    }
+    let out = run_ok(&mut command);
+    let text = String::from_utf8(out.stdout).unwrap();
+    // Each connection, and its memory: `rb`, `tb` and `w`.
+    let mut found: Vec<(u64, u64, [Option<u64>; 3])> = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some(unread), Some(unsent)) if unread.bytes().all(|b| b.is_ascii_digit()) => {
+                found.push((unread.parse().unwrap(), unsent.parse().unwrap(), [None; 3]));
+            }
+            _ => {
+                let (Some(memory), Some(last)) =
+                    (line.trim().strip_prefix("skmem:("), found.last_mut())
+                else {
+                    continue;
+                };
+                for part in memory.trim_end_matches(')').split(',') {
+                    for (key, slot) in ["rb", "tb", "w"].into_iter().zip(&mut last.2) {
+                        if let Some(size) = part.strip_prefix(key).and_then(|v| v.parse().ok()) {
+                            *slot = Some(size);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let [(unread, unsent, memory)] = found[..] else {
+        return None;
+    };
+    // Without its memory nothing can say that a connection is full or not.
+    let [Some(receive_buffer), Some(send_buffer), Some(queued)] = memory else {
+        panic!("`ss -m` shows no whole memory of the connection: {text}");
+    };
+    Some(Queues {
+        unread,
+        unsent,
+        receive_buffer,
+        send_buffer,
+        queued,
+    })
+}
+
+/// A commit with an incompressible file of `size` bytes on `main` of the fake, and the pack that
+/// brings it: what `git push` would send.
+fn large_commit(shop: &Shop, size: usize) -> (String, Vec<u8>) {
+    let bare = shop.fake.root.join(format!("{OWNER_REPO}.git"));
+    let work = shop._dir.path().join("large-commit");
+    git_plain(
+        shop._dir.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    let mut noise = vec![0; size];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut noise))
+        .unwrap();
+    fs::write(work.join("large"), noise).unwrap();
+    git_plain(&work, &["add", "large"]);
+    git_plain(&work, &["commit", "-q", "-m", "large"]);
+    let new = String::from_utf8(git_plain(&work, &["rev-parse", "HEAD"]).stdout).unwrap();
+    let new = new.trim().to_owned();
+    let mut child = git_command(&work)
+        .args(["pack-objects", "-q", "--stdout", "--revs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wanted = format!("{new}\n^{}\n", shop.main);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(wanted.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stdout.starts_with(b"PACK"));
+    (new, out.stdout)
+}
+
+/// A whole pack that the route has handed to the kernel, and that GitHub has not read yet, does not
+/// reach GitHub once the permission is taken away: the route ends the connection so that the kernel
+/// drops what it has not sent. The yard holds back one byte that it announced, so the route still
+/// waits for the push. As the control, the same push without that byte lands.
+///
+/// The fake asks for a small receive buffer, and the pack is four times as large as what the kernel
+/// has really given it, so that the settings of this computer do not decide the test.
+#[test]
+fn a_whole_pack_that_github_has_not_read_is_dropped_when_the_permission_is_taken_away() {
+    let shop = Shop::with_receive_buffer(Some(64 * 1024));
+    let receive = shop.fake.receive_buffer.unwrap();
+    let take_and_give_again = shop.revoke_and_give_again();
+    let (new, pack) = large_commit(&shop, 4 * usize::try_from(receive).unwrap());
+    let reference = "refs/heads/agent/yard-1/whole-pack";
+    let command = format!("{ZERO} {new} {reference}\0report-status\n");
+    let (head, body) = push_request(&[command], &pack);
+    let length = |n: usize| format!("Content-Length: {n}\r\n");
+    let one_more = head.replace(&length(body.len()), &length(body.len() + 1));
+    assert_ne!(one_more, head);
+
+    let guard = shop.start("yard-1");
+    assert_eq!(guard.raw(&refs_request(), &[]).0, 200);
+    let before = shop.fake.state.seen().len();
+    let heads = shop.fake.state.head_seen.load(Ordering::SeqCst);
+    let ends = shop.fake.state.broken.lock().unwrap().len();
+    let stalled = shop.fake.state.stalled_at_any_size();
+    let mut yard = TcpStream::connect(guard.proxy).unwrap();
+    yard.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    yard.write_all(one_more.as_bytes()).unwrap();
+    let sender = {
+        let (mut out, body) = (yard.try_clone().unwrap(), body.clone());
+        thread::spawn(move || out.write_all(&body).unwrap())
+    };
+
+    // Until the yard has sent all but the byte, the route has handed all of it on, and GitHub
+    // reads nothing: nothing waits between the yard and the route, the connection to GitHub could
+    // take more at once and still holds what GitHub has not read, and that stays so for longer
+    // than the route takes between two looks at the permission.
+    let (yard_side, end) = (yard.local_addr().unwrap(), Instant::now() + PATIENCE);
+    let mut rest: Option<(Queues, Instant)> = None;
+    let at_rest = loop {
+        let to_github = queues(None, Some(shop.fake.addr));
+        let at_github = queues(Some(shop.fake.addr), None);
+        let sent = queues(Some(yard_side), Some(guard.proxy));
+        let taken = queues(Some(guard.proxy), Some(yard_side));
+        let handed = sender.is_finished()
+            && shop.fake.state.head_seen.load(Ordering::SeqCst) > heads
+            && sent.is_some_and(|q| q.unsent == 0)
+            && taken.is_some_and(|q| q.unread == 0);
+        let resting = to_github.filter(|q| {
+            handed && q.unsent > 0 && q.writable() && at_github.is_some_and(|g| g.unread > 0)
+        });
+        match (resting, rest) {
+            (Some(now), Some((then, since))) if now == then => {
+                if since.elapsed() > Duration::from_millis(800) {
+                    break (now, at_github.unwrap());
+                }
+            }
+            (Some(now), _) => rest = Some((now, Instant::now())),
+            (None, _) => rest = None,
+        }
+        assert!(
+            Instant::now() < end,
+            "the push does not come to rest: {to_github:?} {at_github:?} {sent:?} {taken:?}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    };
+    let (to_github, at_github) = at_rest;
+    sender.join().unwrap();
+    // The fake has the buffer that the test asked for, and the kernel has not changed it.
+    assert_eq!(at_github.receive_buffer, receive, "{at_rest:?}");
+    // Nearly all of the pack is in the kernel: GitHub has read the head and no more than its
+    // reader takes at once.
+    assert!(
+        to_github.unsent + at_github.unread >= pack.len() as u64 - 64 * 1024,
+        "{at_rest:?}"
+    );
+    assert!(to_github.unsent > at_github.receive_buffer, "{at_rest:?}");
+
+    take_and_give_again();
+    let mut answer = Vec::new();
+    let _ = yard.read_to_end(&mut answer);
+    assert_stopped(status_and_body(&answer), "whole pack");
+    drop(stalled);
+    let end = Instant::now() + PATIENCE;
+    while shop.fake.state.broken.lock().unwrap().len() == ends {
+        assert!(Instant::now() < end, "the fake does not see the end");
+        thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let broken = shop.fake.state.broken.lock().unwrap();
+        let brought = shop.fake.state.broken_after.lock().unwrap()[ends..].to_vec();
+        assert_eq!(
+            broken[ends..],
+            [io::ErrorKind::ConnectionReset],
+            "{brought:?}"
+        );
+        assert!(
+            brought[0] < body.len(),
+            "GitHub got the whole pack: {brought:?}"
+        );
+    }
+    let logged = pushes(&guard.events());
+    let last = logged.last().unwrap();
+    assert_eq!(
+        (last.0, &*last.1, last.5.as_deref()),
+        (
+            ConnectionDecision::Blocked,
+            reference,
+            Some("pushing-disabled")
+        )
+    );
+    assert_only_revoked(&shop.fake, before, "whole pack");
+    assert!(!shop.fake.refs(OWNER_REPO).contains_key(reference));
+
+    // The control: the same push, without a byte held back, lands.
+    let guard = shop.start("yard-1");
+    let (status, said) = guard.raw(&head, &body);
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(shop.fake.refs(OWNER_REPO).get(reference), Some(&new));
+}
+
 /// Real Git in the middle of a large push reads the refusal, although it has not sent everything.
 #[test]
 fn git_is_told_why_its_large_push_was_stopped() {
@@ -4121,6 +4427,7 @@ fn a_fetch_on_its_way_breaks_off_when_the_permission_is_taken_away() {
     let guard = shop.start("yard-1");
     assert_eq!(guard.raw(&request, &[]).0, 200);
     let heads = shop.fake.state.head_seen.load(Ordering::SeqCst);
+    let ends = shop.fake.state.broken.lock().unwrap().len();
     let mut yard = TcpStream::connect(guard.proxy).unwrap();
     yard.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -4142,6 +4449,14 @@ fn a_fetch_on_its_way_breaks_off_when_the_permission_is_taken_away() {
     assert!(!answer.is_empty(), "the fetch still waits for the yard");
     assert_stopped(status_and_body(&answer), "body");
     refused(&guard, "body");
+    // The route ends the connection to GitHub hard, as for a push.
+    let end = Instant::now() + PATIENCE;
+    while shop.fake.state.broken.lock().unwrap().len() == ends {
+        assert!(Instant::now() < end, "the fake does not see the end");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let broken = shop.fake.state.broken.lock().unwrap();
+    assert_eq!(broken[ends..], [io::ErrorKind::ConnectionReset]);
 }
 
 /// A request for a token stops when the permission goes: before it is sent nothing reaches GitHub,

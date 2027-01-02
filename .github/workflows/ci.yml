@@ -876,6 +876,32 @@ jobs:
           bash tests/ci/none.sh pgrep -a 'bwrap|sandyard|nono'
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
 
+      # Nine patches in a copy of the source, each built there and nowhere else, see tests/prove_faults/run.py.
+      - name: Take one protection of `prove` away at a time
+        env:
+          SANDYARD_DISPOSABLE_FAULTS: "1"
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          session="sandyard-prove-faults-$GITHUB_RUN_ID"
+          # run.py ends cleanly after every stop but SIGKILL. After that one, this brings the normal helper back.
+          cleanup() {
+            local code=$?
+            python3 -B tests/prove_faults/run.py --clean || code=1
+            sudo systemctl stop "$session" || code=1
+            exit "$code"
+          }
+          trap cleanup EXIT
+          sudo systemd-run --unit="$session" -p User="$(id -un)" -p PAMName=login --collect /usr/bin/sleep 2700
+          timeout 30 bash -c "until test -S $XDG_RUNTIME_DIR/bus; do sleep 0.2; done"
+          python3 -B tests/prove_faults/run.py
+          python3 -B tests/prove_faults/test_stops.py
+          cmp target/debug/sandyard-wall /usr/lib/sandyard/sandyard-wall
+          test ! -e target/prove-faults
+          bash tests/ci/none.sh systemctl --user list-units --all --no-legend 'sandyard-*'
+          bash tests/ci/none.sh pgrep -a 'bwrap|sandyard|nono'
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+
       - name: Take one protection away at a time
         run: |
           set -euo pipefail

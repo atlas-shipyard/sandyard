@@ -83,6 +83,16 @@ impl From<&'static str> for Shown {
     }
 }
 
+/// A name of a yard or a repository for a person: in quotes, and each run of spaces cut, as `diff` shows it.
+pub(crate) fn quoted_name(name: &[u8], max_chars: usize) -> String {
+    format!("\"{}\"", Shown::new(name, max_chars))
+}
+
+/// What Git has said about a copy, for a person. It can name files of the agent, so each run of spaces is cut.
+pub(crate) fn said_by_git(stderr: &[u8], max_chars: usize) -> String {
+    Shown::new(stderr.trim_ascii(), max_chars).to_string()
+}
+
 /// Several spaces become the first one, and a mark that no name can produce says how many were
 /// left out. Otherwise the agent could fill the line of a terminal with them, and its next word
 /// would look like a line of Sandyard. Tabs stay `\t` and never join a run of spaces. Without the
@@ -3336,6 +3346,16 @@ mod tests {
     use std::path::PathBuf;
 
     const DIFF_SCHEMA: &str = include_str!("../docs/schema/diff.json");
+
+    /// A name or a word of Git fills a line with spaces, and what follows would look like a line of ours.
+    #[test]
+    fn names_and_words_of_git_have_no_run_of_spaces() {
+        let name = format!("src/a{}Landed 3 commits", " ".repeat(300));
+        let cut = "src/a \\…(299 more spaces)Landed 3 commits";
+        assert_eq!(quoted_name(name.as_bytes(), 400), format!("\"{cut}\""));
+        let said = format!("  error: {name}\n");
+        assert_eq!(said_by_git(said.as_bytes(), 400), format!("error: {cut}"));
+    }
 
     /// The way of matching before the rules were split once, which split each rule for each path.
     fn matches_before(rule: &str, path: &[String]) -> bool {

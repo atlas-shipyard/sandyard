@@ -1,7 +1,7 @@
 //! Built-in agent presets (`claude`, `codex`, `grok` and `omp`) and
 //! sign-in presence checks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -13,8 +13,8 @@ use crate::routes::{PresetKeyRoute, RoutePlan};
 use crate::rules::parse_rules_toml;
 use crate::tools::{Owner, ProjectFolders, add};
 use crate::types::{
-    AllowedServer, CheckedDir, PresetKind, PresetSpec, ProtectedEntryKind, ProtectedPath,
-    ProtectedRoot, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
+    AllowedServer, CheckedDir, PresetKind, PresetSpec, ProjectIdentity, ProtectedEntryKind,
+    ProtectedPath, ProtectedRoot, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
     escape_control_chars, shown_path,
 };
 use crate::wall::{SYSTEM_BIN_DIRS, system_places};
@@ -690,6 +690,8 @@ pub(crate) struct AgentProgram {
     pub path: String,
     /// About another program of the same name, see [`passed_over`].
     pub other: Option<String>,
+    /// Warning when the program leads into a Git project where agents work.
+    pub warning: Option<String>,
 }
 
 /// The answer of [`find_agent_program`] and [`passed_over`] for the `PATH` of this process. A start
@@ -702,11 +704,98 @@ pub(crate) fn agent_program(
     let search = std::env::var_os("PATH");
     let program = find_agent_program(preset, tool_dirs, owner, search.as_deref())?;
     let other = passed_over(preset, tool_dirs, owner, search.as_deref(), &program);
+    let warning = project_warning(preset, &program, tool_dirs, owner);
     let path = program.into_os_string().into_string().map_err(|_| {
         let reason = format!("The path of {} is not valid UTF-8.", preset.display_name);
         Refusal::new(RefusalKind::SetupFailed, reason)
     })?;
-    Ok(AgentProgram { path, other })
+    Ok(AgentProgram {
+        path,
+        other,
+        warning,
+    })
+}
+
+/// Warns when the way to `program` leads into the project of this start (even before its first
+/// yard) or into another Git project that currently has a yard. Looks at `paths.yards_dir` only
+/// when a folder on the way lies in a Git project.
+fn project_warning(
+    preset: &PresetSpec,
+    program: &Path,
+    tool_dirs: &[CheckedDir],
+    owner: &Owner,
+) -> Option<String> {
+    let way = way_to(program);
+    let own = owner.project();
+    let is_own = |id: &ProjectIdentity| {
+        own.is_some_and(|own| {
+            own.project_id == id.project_id
+                && (own.grant_id.is_empty()
+                    || id.grant_id.is_empty()
+                    || own.grant_id == id.grant_id)
+        })
+    };
+    let mut yards: Option<crate::yards::YardProjects> = None;
+    let mut seen: BTreeSet<&Path> = BTreeSet::new();
+    let mut sure: Option<&Path> = None;
+    // One that counts only because not all yards can be read. A sure one goes before it.
+    let mut perhaps: Option<&Path> = None;
+    'outer: for dir in way.iter().rev() {
+        for candidate in add::projects_around(dir, &owner.home) {
+            if !seen.insert(candidate) {
+                continue;
+            }
+            // A start is refused where Sandyard cannot use a Git folder, so no agent gets a yard
+            // there now. Only a yard that was made for it before can say that one works there.
+            let id = crate::yards::identify_project(candidate).ok();
+            if id.as_ref().is_some_and(is_own) {
+                sure = Some(candidate);
+                break 'outer;
+            }
+            let known = yards.get_or_insert_with(|| crate::yards::yard_projects(&owner.paths));
+            let has_a_yard = match &id {
+                Some(id) => known.has(id),
+                None => known.records(candidate),
+            };
+            if has_a_yard {
+                sure = Some(candidate);
+                break 'outer;
+            }
+            if known.unreadable {
+                perhaps.get_or_insert(candidate);
+            }
+        }
+    }
+    let (project, what) = match (sure, perhaps) {
+        (Some(project), _) => (
+            project,
+            format!(
+                "your project {project:?}. Agents work there too, and what you land there can \
+                 change this program for your yards."
+            ),
+        ),
+        (None, Some(project)) => (
+            project,
+            format!(
+                "the Git project {project:?}. Sandyard cannot read all yards, so agents may work \
+                 there, and what you land there could change this program for your yards."
+            ),
+        ),
+        (None, None) => return None,
+    };
+    let agent = &preset.display_name;
+    let mut text = format!(
+        "{agent} starts from {program:?}, which leads into {what}\n\
+         To avoid that, install {agent} outside your projects."
+    );
+    if let Some(listed) = tool_dirs
+        .iter()
+        .map(CheckedDir::path)
+        .find(|dir| dir.starts_with(project))
+    {
+        text += &format!(" If {listed:?} is in tool_dirs, take it out.");
+    }
+    Some(text)
 }
 
 /// The release of Codex's own installer that a start would show and start now. A preview names it,
@@ -909,16 +998,86 @@ fn run_by(file: &Path, shown: &[PathBuf]) -> Option<(String, Result<Walked, Prob
     Some((name, found))
 }
 
-/// The real folders on the way to a program, and to the one that runs it as a script. Who can write to
-/// one of them can change what starts.
+/// Linux follows at most five `#!` script headers (`BINPRM_MAX_RECURSION = 4`).
+const MAX_SCRIPTS: usize = 5;
+
+/// The real folders on the way to a program, through up to five chained scripts, and to any full
+/// paths named in their `#!` first lines. Who can write to one of them can change what starts.
+/// A name without a path, as `env` takes it, is looked for in the system folders alone: the `PATH`
+/// of a yard has no tool folder. What it has besides is Sandyard's pixi and the yard's own
+/// `~/env/bin`, and neither is a program of the owner.
 pub(crate) fn way_to(program: &Path) -> Vec<PathBuf> {
-    let Ok(Some(mut walked)) = walk(program, &[]) else {
-        return Vec::new();
+    let mut way = Vec::new();
+    let Some(mut current) = walk_way(program, &mut way) else {
+        return way;
     };
-    if let Some((_, Ok(more))) = run_by(&walked.file, &[]) {
-        walked.way.extend(more.way);
+    let can_start = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0);
+    for _ in 0..MAX_SCRIPTS {
+        let Some(sh) = shebang(&current) else {
+            break;
+        };
+        for arg in &sh.paths {
+            walk_way(arg, &mut way);
+        }
+        let next = if Path::new(&sh.interpreter).is_absolute() {
+            PathBuf::from(&sh.interpreter)
+        } else {
+            let mut places = SYSTEM_BIN_DIRS
+                .iter()
+                .map(|dir| Path::new(dir).join(&sh.interpreter));
+            let Some(found) = places.find(|cand| can_start(cand)) else {
+                break;
+            };
+            found
+        };
+        if !can_start(&next) {
+            walk_way(&next, &mut way);
+            break;
+        }
+        let Some(resolved) = walk_way(&next, &mut way) else {
+            break;
+        };
+        current = resolved;
     }
-    walked.way
+    way
+}
+
+/// Walks `path` component by component like Linux, following symlinks (up to `MAX_LINKS`) and
+/// `..`, appending every visited real folder to `way`. Does not require the target to be
+/// executable so non-executable scripts or data files named on `#!` lines are still resolved.
+fn walk_way(path: &Path, way: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let parts = |p: &Path| -> Vec<_> { p.iter().rev().map(OsStr::to_owned).collect() };
+    let mut rest = parts(path);
+    let (mut done, mut links) = (PathBuf::from("/"), 0usize);
+    while let Some(part) = rest.pop() {
+        let next = done.join(&part);
+        if !way.contains(&done) {
+            way.push(done.clone());
+        }
+        let Ok(m) = next.symlink_metadata() else {
+            return None;
+        };
+        if m.is_symlink() {
+            links += 1;
+            if links > MAX_LINKS {
+                return None;
+            }
+            let target = fs::read_link(&next).ok()?;
+            rest.extend(parts(&target));
+        } else if part == ".." {
+            done.pop();
+        } else {
+            done = next;
+        }
+    }
+    let m = done.symlink_metadata().ok()?;
+    if m.is_dir() && !way.contains(&done) {
+        way.push(done.clone());
+    }
+    m.is_file().then_some(done)
 }
 
 /// Refuses a program that landed work could replace: a folder on the way to it, or to the program that
@@ -1076,6 +1235,159 @@ fn manager(program: &Path, name: &OsStr, dir: &Path, is_target: bool) -> Option<
     }
     let reason = "is in a folder of shims, which only call a version manager";
     is_shim.then(|| problem(reason, Help::Install))
+}
+
+/// The interpreter and any full paths named on a script's `#!` first line.
+struct Shebang {
+    interpreter: String,
+    paths: Vec<PathBuf>,
+}
+
+/// Parses a `#!` line for script-chain and full-path inspection. Supports `env` and `env -S`
+/// options/assignments as well as full paths passed to an interpreter directly.
+fn shebang(file: &Path) -> Option<Shebang> {
+    let mut start = Vec::new();
+    let mut file = File::open(file).ok()?.take(256);
+    file.read_to_end(&mut start).ok()?;
+    let line = start.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = String::from_utf8_lossy(line);
+    let words = split_shebang_words(&line);
+    let program = words.first()?.as_str();
+    let mut paths = Vec::new();
+    let mut push_path = |raw: &str| {
+        if raw.starts_with('/') {
+            let p = PathBuf::from(raw);
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    };
+    let collect_token_paths = |tok: &str, push: &mut dyn FnMut(&str)| {
+        push(tok);
+        if let Some((_, rhs)) = tok.split_once('=') {
+            push(rhs);
+        }
+    };
+    if program.ends_with("/env") {
+        let mut interpreter = None;
+        let mut skip_next_for_interpreter = false;
+        for word in &words[1..] {
+            let word = split_string(word).unwrap_or(word);
+            collect_token_paths(word, &mut push_path);
+            if interpreter.is_some() {
+                continue;
+            }
+            if skip_next_for_interpreter {
+                skip_next_for_interpreter = false;
+                continue;
+            }
+            if word == "-C" || word == "-u" || word == "--chdir" || word == "--unset" {
+                skip_next_for_interpreter = true;
+                continue;
+            }
+            if word.starts_with('-') || word.contains('=') {
+                continue;
+            }
+            interpreter = Some(word.to_owned());
+        }
+        Some(Shebang {
+            interpreter: interpreter.unwrap_or_else(|| program.to_owned()),
+            paths,
+        })
+    } else {
+        // Without `env -S`, Linux passes the trimmed remainder after the interpreter as a single
+        // argument, so check the whole remainder first in case a path contains spaces.
+        if let Some(rest) = line.trim_start().strip_prefix(program) {
+            let rest = rest.trim();
+            push_path(rest);
+        }
+        for word in &words[1..] {
+            collect_token_paths(word, &mut push_path);
+        }
+        Some(Shebang {
+            interpreter: program.to_owned(),
+            paths,
+        })
+    }
+}
+
+/// What follows `-S` or `--split-string=` in the same word of an `env` line. `env` takes it with or
+/// without a space.
+fn split_string(word: &str) -> Option<&str> {
+    let rest = match word.strip_prefix("--split-string=") {
+        Some(rest) => rest,
+        // Only options without a value of their own can stand before the `S`.
+        None => word
+            .strip_prefix('-')?
+            .trim_start_matches(['i', 'v', '0'])
+            .strip_prefix('S')?,
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Splits a `#!` line into shell-like words, respecting single/double quotes and backslash escapes.
+fn split_shebang_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => cur.push(ch),
+            }
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            _ => {
+                cur.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        words.push(cur);
+    }
+    words
 }
 
 /// The program that a script names in its first line. With `env`, this is the name after it.

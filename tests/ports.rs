@@ -3386,6 +3386,64 @@ while True:
 }
 
 #[test]
+fn a_caller_gets_the_whole_answer_when_the_command_ends_after_it() {
+    let Some(owner) = Owner::new() else { return };
+    let fixed_guard = reserve_loopback_port_excluding(&[]);
+    let fixed = fixed_guard.port();
+    // Writes until nothing on the way takes more, while the caller reads nothing. Then ends.
+    let server_py = r#"
+import select, socket
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 3000))
+srv.listen(1)
+print("READY", flush=True)
+conn, _ = srv.accept()
+conn.recv(100)
+conn.setblocking(False)
+part = bytes(65536)
+sent = 0
+while sent < 12 << 20 and select.select([], [conn], [], 1)[1]:
+    sent += conn.send(part)
+conn.close()
+print(f"SENT {sent}", flush=True)
+"#;
+    let mut cmd = small_yard_cmd(
+        &owner,
+        &["-p", &format!("{fixed}:3000")],
+        &["/usr/bin/python3", "-I", "-c", server_py],
+    );
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    drop(fixed_guard);
+    let mut yard = RunningChild::spawn(cmd);
+    let mut lines = BufReader::new(yard.take_stdout()).lines();
+    let mut line_with = |start: &str| {
+        lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find(|line| line.starts_with(start))
+            .unwrap_or_else(|| panic!("no line {start}"))
+    };
+    line_with("READY");
+    let mut caller = TcpStream::connect((Ipv4Addr::LOCALHOST, fixed)).unwrap();
+    caller.set_read_timeout(Some(PATIENCE)).unwrap();
+    caller.write_all(b"go").unwrap();
+    let sent: usize = line_with("SENT ")[5..].parse().unwrap();
+    // The command has ended by now, and less than the starter waits for a caller has passed.
+    thread::sleep(Duration::from_millis(200));
+    let mut answer = Vec::new();
+    caller.read_to_end(&mut answer).unwrap();
+    assert!(sent > 1 << 20, "{sent}");
+    assert_eq!(answer.len(), sent, "bytes of the answer are lost");
+    let mut stderr = String::new();
+    yard.take_stderr().read_to_string(&mut stderr).unwrap();
+    assert_eq!(yard.0.take().unwrap().wait().unwrap().code(), Some(0));
+    owner.nothing_is_left();
+}
+
+#[test]
 fn a_start_whose_second_port_is_taken_opens_nothing() {
     let Some(owner) = Owner::new() else { return };
     let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();

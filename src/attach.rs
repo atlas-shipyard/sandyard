@@ -432,6 +432,8 @@ fn attach_with(
                 tell_supervisor: false,
             })
         },
+        // Nor does the run end for this program alone.
+        || false,
     )?;
     match connected {
         ChannelOutcome::Detached => {

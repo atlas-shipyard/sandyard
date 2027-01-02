@@ -457,7 +457,7 @@ impl Job<'_> {
         watch.check()?;
         let output = output?;
         if output.status_code != 0 {
-            let detail = escape_untrusted(output.stderr.trim_ascii(), 1000);
+            let detail = crate::report::said_by_git(&output.stderr, 1000);
             return Err(Refusal::new(
                 RefusalKind::GitFailed,
                 format!("Git could not make the copy for the test.\n{detail}"),
@@ -770,8 +770,8 @@ fn clean(
             let left = job.script("compare", &wanted.tree, words, None)?.wrong;
             if let Some(name) = left.first() {
                 return Err(refuse(format!(
-                    "\"{}\" in the copy for the test is not the file of your base commit.",
-                    escape_untrusted(name, 300)
+                    "{} in the copy for the test is not the file of your base commit.",
+                    crate::report::quoted_name(name, 300)
                 )));
             }
             wanted.is_all(&duplicate)?;
@@ -837,8 +837,8 @@ pub(super) fn each_entry(
 }
 
 pub(super) fn wrong_place(path: &Path, what: &str) -> Refusal {
-    let path = escape_untrusted(path.as_os_str().as_bytes(), 300);
-    refuse(format!("\"{path}\" in the copy for the test: {what}"))
+    let path = crate::report::quoted_name(path.as_os_str().as_bytes(), 300);
+    refuse(format!("{path} in the copy for the test: {what}"))
 }
 
 fn is_top_git(depth: usize, name: &OsStr) -> bool {
@@ -1067,10 +1067,10 @@ fn look_again(
 ) -> SandyardResult<Names> {
     let is_other = |name: &[u8]| wanted.is_some_and(|wanted| wanted.covers(name));
     let differs = |name: &[u8]| {
-        let name = escape_untrusted(name, 300);
+        let name = crate::report::quoted_name(name, 300);
         Refusal::new(
             RefusalKind::UnsafeFolder,
-            format!("The copy for the test is not the commit {}: \"{name}\".", first.commit),
+            format!("The copy for the test is not the commit {}: {name}.", first.commit),
         )
         .with_hint(
             "The second look found a difference that the first one should have taken away. The history in \

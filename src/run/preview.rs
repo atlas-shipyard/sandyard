@@ -3,7 +3,8 @@
 use super::{LaunchPlan, ONE_PASSWORD_HINT, plan_launch, texts};
 use crate::escape::escape_untrusted;
 use crate::model::{
-    MODEL_RECORD_DAMAGED_HINT_PREFIX, MODEL_SERVER_MISSING_HINT, MODEL_STORE_STRAY_HINT,
+    MODEL_KEY_UNUSABLE_HINT, MODEL_RECORD_DAMAGED_HINT_PREFIX, MODEL_SERVER_MISSING_HINT,
+    MODEL_STORE_STRAY_HINT,
 };
 use crate::presets::{MODEL_NOT_PASSED_HINT, MODEL_PRESET_UNSUPPORTED_HINT};
 use crate::project_settings::{PROJECT_CPU_MINIMUM, SETTINGS_LINK};
@@ -24,6 +25,11 @@ use std::io::{self, Write};
 /// contain a diff of the settings file, and a parser can quote any part of the command line.
 pub(crate) fn refusal(error: Refusal) -> Refusal {
     let message = match error.kind {
+        RefusalKind::MissingProtection
+            if error.hint.as_deref() == Some(MODEL_KEY_UNUSABLE_HINT) =>
+        {
+            return Refusal::with_code(error.kind, error.code, error.message);
+        }
         RefusalKind::InvalidCommand if error.hint.as_deref() == Some(ONE_PASSWORD_HINT) => {
             ONE_PASSWORD_HINT
         }
@@ -220,7 +226,10 @@ fn write_plan(out: &mut impl Write, plan: &LaunchPlan) -> io::Result<()> {
         writeln!(out, "Key routes: none")?;
     }
     for (key, server) in &plan.key_routes {
-        writeln!(out, "Key route: {key} -> {server}")?;
+        match plan.unusable_keys.iter().find(|(name, _)| name == key) {
+            Some((_, line)) => writeln!(out, "{line}")?,
+            None => writeln!(out, "Key route: {key} -> {server}")?,
+        }
     }
     if let Some(model) = &plan.model_route {
         let trial = match model.passed_with {
@@ -431,4 +440,162 @@ mod tests {
         let failed = preview_written(Err(full)).unwrap_err();
         assert_eq!(failed.kind, RefusalKind::OutputFailed);
     }
+
+    /// A project whose run reaches `api.example.com`, and a made-up key for it.
+    fn project_with_a_key() -> (tempfile::TempDir, SandyardPaths) {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let paths = SandyardPaths::with_base(&dir.path().canonicalize().unwrap());
+        let git = dir.path().join("work/.git");
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir(git.join("refs")).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.config_file,
+            "allowed_servers = ['api.example.com']\n",
+        )
+        .unwrap();
+        let binding = crate::types::KeyBinding {
+            name: "model".into(),
+            host: "api.example.com".into(),
+            port: 443,
+            header: "x-api-key".into(),
+            methods: vec!["POST".into()],
+            paths: vec!["/v1/".into()],
+        };
+        crate::keys::run_key_add_scoped_with(
+            &paths,
+            &binding,
+            &[dir.path().join("work")],
+            false,
+            &mut &b"made-up-key\n"[..],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(std::path::Path::new("/nonexistent/systemd-creds")),
+            None,
+        )
+        .unwrap();
+        (dir, paths)
+    }
+
+    /// What `--dry-run` says of a plain command in the project of `dir`.
+    fn shown(
+        dir: &tempfile::TempDir,
+        paths: &SandyardPaths,
+        model_server: Option<&str>,
+    ) -> SandyardResult<String> {
+        let mut request = RunRequest {
+            project_dir: dir.path().join("work"),
+            preset: None,
+            command: vec!["true".into()],
+            yard: None,
+            unattended_flag: false,
+            overrides: Default::default(),
+            resolve: false,
+            resolve_command: String::new(),
+            live: false,
+            options: Default::default(),
+            read_only: vec![],
+            env: vec![],
+            detach_keys: None,
+        };
+        request.options.model_server = model_server.map(str::to_owned);
+        let asked = super::super::Asked::read(paths, request)?;
+        let yard = crate::yards::preview_yard(paths, &asked.project, None, None, false)?;
+        let plan = super::super::resolve(paths, &asked, &yard.layout, None, || ())?;
+        let mut out = Vec::new();
+        write_plan(&mut out, &plan).unwrap();
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    fn private_file(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_preview_does_not_say_that_a_key_serves_which_no_request_can_use() {
+        let route = "Key route: model -> api.example.com:443";
+        let add = "sandyard key add model";
+        let binding = "--host api.example.com --header x-api-key --method POST --path /v1/";
+        let secrets = |paths: &SandyardPaths| crate::secrets::secrets_dir_path(paths).unwrap();
+        for (state, why) in [
+            ("plain", "it is not encrypted"),
+            ("gone", "its secret is missing"),
+            ("pending", "its last update was interrupted"),
+        ] {
+            let (dir, paths) = project_with_a_key();
+            let readable = shown(&dir, &paths, None).unwrap();
+            assert!(readable.contains(route), "{readable}");
+            assert!(!readable.contains("cannot be read"), "{readable}");
+            match state {
+                // The store has encrypted since.
+                "plain" => private_file(&secrets(&paths).join(".backend"), b"systemd-creds-user\n"),
+                "gone" => std::fs::remove_file(secrets(&paths).join("api-key.model")).unwrap(),
+                _ => private_file(
+                    &crate::keys::keys_dir_path(&paths)
+                        .unwrap()
+                        .join(".pending.model"),
+                    b"",
+                ),
+            }
+            let text = shown(&dir, &paths, None).unwrap();
+            assert!(!text.contains(route), "{text}");
+            assert!(text.contains(why), "{text}");
+            assert!(text.contains("--skip-key model"), "{text}");
+            let project = dir.path().canonicalize().unwrap().join("work");
+            let command = match state {
+                // Without its secret the key keeps no project.
+                "gone" => format!("`{add} --project {} {binding}`", project.display()),
+                _ => format!("`{add} {binding}`"),
+            };
+            assert!(text.contains(&command), "{command}\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_model_server_whose_key_no_request_can_use_starts_no_run() {
+        let (dir, paths) = project_with_a_key();
+        let certificate = dir.path().join("cert.pem");
+        std::fs::write(&certificate, CERTIFICATE).unwrap();
+        crate::model::run_model_add_with(
+            &paths,
+            "local",
+            crate::model::ModelProgram::LlamaServer,
+            "127.0.0.1:8443",
+            &certificate,
+            &["m".into()],
+            true,
+            false,
+            &mut &b"made-up-key\n"[..],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(std::path::Path::new("/nonexistent/systemd-creds")),
+        )
+        .unwrap();
+        let readable = shown(&dir, &paths, Some("local")).unwrap();
+        assert!(readable.contains("Model server: local"), "{readable}");
+        let secrets = crate::secrets::secrets_dir_path(&paths).unwrap();
+        private_file(&secrets.join(".backend"), b"systemd-creds-user\n");
+        let said = refusal(shown(&dir, &paths, Some("local")).unwrap_err());
+        assert_eq!(said.kind, RefusalKind::MissingProtection, "{said}");
+        let command = "sandyard model add local --server llama-server --address 127.0.0.1:8443 \
+                       --certificate FILE --model m --key";
+        assert!(said.message.contains("it is not encrypted"), "{said}");
+        assert!(said.message.contains(command), "{said}");
+    }
+
+    const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\n\
+         MIIBkjCCATigAwIBAgIUZybzzirJFz8JG6n0/+nywuZrwuowCgYIKoZIzj0EAwIw\n\
+         FTETMBEGA1UEAwwKbW9kZWwudGVzdDAgFw0yNzAxMDExNTEyMDJaGA8yMTI2MTIw\n\
+         ODE1MTIwMlowFTETMBEGA1UEAwwKbW9kZWwudGVzdDBZMBMGByqGSM49AgEGCCqG\n\
+         SM49AwEHA0IABEJlQv1CGJ8y5e3ngFhu1yGNvP38D3akbIhCisxykiTMv5fWMmeS\n\
+         npFj1NDB+oFYTEicYkGpSPRUK4xKYpC66l+jZDBiMB0GA1UdDgQWBBTLoZ+SuMQX\n\
+         dutb6Ecxa8aZ9CBzzjAfBgNVHSMEGDAWgBTLoZ+SuMQXdutb6Ecxa8aZ9CBzzjAP\n\
+         BgNVHRMBAf8EBTADAQH/MA8GA1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0EAwIDSAAw\n\
+         RQIhAIwZgb8ohkYPlhITRmsz/E25GUovtGcw90Q6e8Si4ANaAiBJChYbNmcvLsYl\n\
+         lR6bPREVt2G9Gt96sXVykdLPebv1Hg==\n\
+         -----END CERTIFICATE-----\n";
 }

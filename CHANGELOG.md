@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.0
+
+- **A fast release:** complete tests on Ubuntu 24.04 (Linux 7.0, not 6.8) and 26.04, checks of the installed program
+  also on Arch and Debian 13. No overnight tests, no Omarchy. The last release with the full round of checks is 0.6.0.
+- **Pasting a key at `sandyard push on` no longer leaks to your shell.** After a paste of more lines, Ctrl-C or a stop
+  signal, the rest is discarded, and no refusal repeats it. Ctrl-C and Ctrl-D cancel with Sandyard's refusal exit code.
+- **A warning when an agent's program leads into a Git project where agents work**: at each start, in `check --agent`
+  and in [`tools add`](docs/commands.md#sandyard-tools). Nothing that started in 0.8 is refused for it.
+- **The end of an answer on a published port** is passed on for up to 2 seconds when the command of a yard ends by
+  itself. [Limits](docs/limits.md) says when it can still be lost.
+- **A start says when no request can use a stored key**, and how to store it again. With `--model-server` it refuses.
+- A key file with a second link, as from a [backup that links files](docs/problems.md), is named with its repair.
+- `sandyard push on --yard` says when it leaves pushing off for other yards because the GitHub remote has changed. When
+  GitHub gives no token for a pull request, the advice names the right permissions of the App.
+- **`delete` looks at your branches again before a yard goes**; `prune --yes` and `run --rm` now ask about every commit
+  counted as yours. A start or `undo` replacing a copy can lose a synced commit: [keep it on a branch](docs/limits.md).
+- `sandyard run` names an output that cannot be written, such as a file on a full disk, and then never exits with 0.
+- The log names the cause when Linux ends a yard for memory, also when the folder of the runs is full.
+- Names that an agent chose stand in quotes, without long runs of spaces, in `ls --waiting`, `log` and more messages.
+- `sandyard check --agent` says why it could not read a damaged project or a current folder that is gone.
+- `sandyard allow` no longer promises "from the next start" for a yard that is starting, and printed commands
+  work for a branch that begins with a dash. `prove --ten` ignores what was typed before its question.
+- **`sandyard prove` on a slow computer** no longer says `not held` only because `sandyard run` took long to end after its
+  yard, or because the second yard reached its own time limit. It says [`invalid`](docs/prove.md) and to try again. A
+  yard that works on without its network filter is now always `not held`; before, this could read as `invalid`.
+
 ## 0.8.0
 
 - **A first start with less typing.** When a yard cannot show your agent, `sandyard run` prints a `sandyard tools add`

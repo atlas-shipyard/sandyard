@@ -680,7 +680,10 @@ fn a_conflict_stops_the_start_and_the_agent_can_solve_it() {
     let tip = commit(&owner, "mine", "mine\n");
 
     let err = refused(&owner, "git-conflict");
-    assert!(err.contains("change the same lines:\n  file\n"), "{err}");
+    assert!(
+        err.contains("change the same lines:\n  \"file\"\n"),
+        "{err}"
+    );
     let words = "--memory 512M --max-processes 128 --cpus 1.5 --time-limit 120s";
     let way = format!("sandyard run --resolve --yard=yard-1 {words} -- /bin/sh -c 'echo started'");
     assert_eq!(commands(&err), [&way]);
@@ -884,7 +887,7 @@ fn files_in_the_way_stop_the_start() {
             git(&project, &["commit", "-qm", "An ignored file"]);
             let err = refused(&owner, "uncommitted-work");
             let found: Vec<_> = err.lines().filter(|l| l.starts_with("  ")).collect();
-            let named = names.iter().map(|name| format!("  {name}"));
+            let named = names.iter().map(|name| format!("  \"{name}\""));
             let mut expected: Vec<_> = named.collect();
             expected.push(format!("  {}", commands(&err)[0]));
             let mut found: Vec<_> = found.into_iter().map(str::to_owned).collect();
@@ -926,13 +929,13 @@ fn a_long_list_of_files_is_cut_and_says_so() {
     work(&owner, "rm file-?1?");
     all("2");
     let err = refused(&owner, "uncommitted-work");
-    assert!(err.contains("\n  file-119\n  and 30 more\n"), "{err}");
+    assert!(err.contains("\n  \"file-119\"\n  and 30 more\n"), "{err}");
     work(
         &owner,
         "git checkout -q .; for f in file-*; do echo x > $f; done",
     );
     let err = refused(&owner, "uncommitted-work");
-    assert!(err.contains("\n  file-019\n  and more\n"), "{err}");
+    assert!(err.contains("\n  \"file-019\"\n  and more\n"), "{err}");
 }
 
 #[test]
@@ -2167,7 +2170,7 @@ fn what_the_owner_has_taken_back_never_comes_back_in_silence() {
     let (_, err) = resolve(&owner, "true");
     let names = format!(
         "to bring its own commits onto `yours/main`, but not these, which you have taken back:\n  \
-         {second} The owner's second\n  {old} The owner's secret\nThen `sandyard diff`"
+         \"{second} The owner's second\"\n  \"{old} The owner's secret\"\nThen `sandyard diff`"
     );
     assert!(err.contains(&names), "{err}");
     assert_eq!(commands(&err), [""; 0]);
@@ -3023,7 +3026,7 @@ fn another_branch_gives_a_new_copy_and_names_what_is_gone() {
             assert!(err.contains(kept), "{err}");
         }
         assert!(
-            err.contains(&format!("Run `sandyard admit` again for:\n  {name}\n")),
+            err.contains(&format!("Run `sandyard admit` again for:\n  \"{name}\"\n")),
             "{err}"
         );
         assert!(!record.exists());
@@ -3684,7 +3687,7 @@ fn text_from_a_copy_cannot_imitate_a_message() {
     let Some(owner) = Owner::new() else { return };
     let project = project(&owner);
     let name = "a\n  sandyard land\n\u{1b}[2J";
-    let shown = "\n  a\\n  sandyard land\\n\\x1b[2J\n";
+    let shown = "\n  \"a\\n \\…(1 more spaces)sandyard land\\n\\x1b[2J\"\n";
     commit(&owner, name, "1\n");
     commit(&owner, ".gitattributes", "file filter=evil\n");
     let file = "\"$(printf 'a\\n  sandyard land\\n\\033[2J')\"";
@@ -3704,7 +3707,10 @@ fn text_from_a_copy_cannot_imitate_a_message() {
     fs::write(&config, honest.clone() + evil).unwrap();
     commit(&owner, "file", "two\n");
     let err = refused(&owner, "uncommitted-work");
-    assert!(err.contains("\nx\\n  sandyard land\\n"), "{err}");
+    assert!(
+        err.contains("\nx\\n \\…(1 more spaces)sandyard land\\n"),
+        "{err}"
+    );
     let lines = commands(&err);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("sandyard run --resolve "));
@@ -4245,7 +4251,10 @@ fn a_rewritten_or_conflicting_delivery_stops_the_start_and_keeps_both() {
     let next = commit(&owner, "file", "owner 2\n");
     deliver(&owner);
     let err = refused(&owner, "git-conflict");
-    assert!(err.contains("change the same lines:\n  file\n"), "{err}");
+    assert!(
+        err.contains("change the same lines:\n  \"file\"\n"),
+        "{err}"
+    );
     let (_, err) = resolve(&owner, "true");
     assert!(err.contains(AS_A_BRANCH), "{err}");
     assert_eq!(

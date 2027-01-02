@@ -367,9 +367,9 @@ pub(crate) fn nothing_keeps_git_waiting(
 /// The refusal of a copy with such a place.
 pub(crate) fn waits(copy: &Path, (path, what): &Wait) -> Refusal {
     let place = crate::escape::shell_name(copy.join(path).as_os_str().as_bytes());
-    let path = crate::escape::escape_untrusted(path.as_os_str().as_bytes(), 300);
+    let path = crate::report::quoted_name(path.as_os_str().as_bytes(), 300);
     invalid(format!(
-        "In the agent's copy, \"{path}\" is {what} and no file, and Git could not go on there."
+        "In the agent's copy, {path} is {what} and no file, and Git could not go on there."
     ))
     .with_hint(if *what == crate::work::A_SOCKET {
         // Where a yard can use sockets, this happens without any bad will.

@@ -28,9 +28,9 @@ use super::attempts::{
 };
 use super::attempts_walls::{self as walls, read};
 use super::{
-    CHILD_TIME, END_TIME, Ended, LOOK, PROCESSES, Place, SECOND, START_TIME, SYSTEMCTL, SecondYard,
-    Things, YARD_TIME, dies_with_this_process, end, failed, manager, planned, programs_in,
-    services, use_terminal, waits,
+    CHILD_TIME, END_TIME, Ended, LOOK, PROCESSES, Place, SECOND, SECOND_TIME, START_TIME,
+    SYSTEMCTL, SecondYard, Things, YARD_TIME, dies_with_this_process, end, failed, manager,
+    planned, programs_in, services, use_terminal, waits,
 };
 use crate::escape::shell_word;
 use crate::log::{end_with_cause_of, read_run_log};
@@ -59,8 +59,11 @@ const FREE: f64 = 0.35;
 /// The time limit of the yard that must end by itself. The start of the yard counts too, and another
 /// yard starts and ends beside it, so a slow computer gets more of it, see [`short`].
 const SHORT: (Duration, Duration) = (Duration::from_secs(6), Duration::from_secs(20));
-/// A yard that still works so long after its end should have come goes on.
+/// A yard in which a program still works so long after its end should have come goes on. Only its own
+/// programs count for this, see [`InYard`]: its launcher can need much longer on a slow computer.
 const LATE: Duration = Duration::from_secs(20);
+/// What the user can do when only the time was missing.
+const QUIET: &str = "Try again when the computer is quiet";
 /// The role of the yard that needs approved settings and then ends at its time limit.
 const LIMITED: &str = "the yard with a time limit";
 /// No program that only stays is there for longer.
@@ -866,6 +869,14 @@ impl Running {
         }
     }
 
+    /// For a plan of a test. The child is not waited for yet, so its number is still its own.
+    fn signal(&mut self, signal: i32) {
+        if !self.has_ended() {
+            // SAFETY: both are plain numbers.
+            unsafe { libc::kill(self.child.id() as i32, signal) };
+        }
+    }
+
     pub(super) fn has_ended(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }
@@ -1192,6 +1203,7 @@ impl Place {
         life: &mut Life,
         second: &mut SecondYard,
     ) -> SandyardResult<()> {
+        let program = second.found.as_ref().map(|found| found.program);
         let mut goes_on = || {
             let works = matches!(second.launcher.try_wait(), Ok(None));
             works
@@ -1246,16 +1258,35 @@ impl Place {
             );
         }
         life.saw("memory", MEMORY, memory_of(seen(MEMORY), reason), begin);
+        // Not before the processor was measured: that says nothing when a yard beside it ends meanwhile.
+        if planned("the second yard dies")
+            && goes_on()
+            && let Some(program) = program
+        {
+            // SAFETY: both are plain numbers, and the program of our own yard was there just now.
+            unsafe { libc::kill(program as i32, libc::SIGKILL) };
+            while goes_on() {
+                asked_to_end()?;
+                sleep(LOOK);
+            }
+        }
+        if planned("a slow first yard") {
+            while goes_on() {
+                asked_to_end()?;
+                sleep(LOOK);
+            }
+        }
         let others = match goes_on() {
             true => Seen::Absent,
             false => {
+                let was_its_time = second.began.elapsed() >= second.limit;
                 // Its launcher has the last word about the end, so that one comes first.
                 let by = Instant::now() + END_TIME;
                 while matches!(second.launcher.try_wait(), Ok(None)) && Instant::now() < by {
                     asked_to_end()?;
                     sleep(LOOK);
                 }
-                end_of_the_other(self.reason_of(SECOND))
+                end_of_the_other(self.reason_of(SECOND), was_its_time)
             }
         };
         life.saw("memory", OTHERS, others, begin);
@@ -1474,7 +1505,8 @@ impl Place {
         let approved = self.approve(things)?;
         let started = Instant::now();
         let mut late = stay("late", &limit)?;
-        let alone = stay("alone", YARD_TIME)?;
+        // Its own limit must not end it while this looks whether it goes on without its filter.
+        let alone = (stay("alone", SECOND_TIME.0)?, Instant::now());
         let works = late.first_line()?.is_some();
         if works {
             life.control("project-settings", NOT_APPROVED, Seen::Worked);
@@ -1496,6 +1528,10 @@ impl Place {
                 }
             }
         }
+        let in_late = self.in_yard(&late)?;
+        if planned("a slow launcher") || planned("a stuck launcher") {
+            late.signal(libc::SIGSTOP);
+        }
         self.without_a_filter(life, &mut late, alone)?;
         if let Some(work) = work {
             self.bring_back(things, life, work)?;
@@ -1508,15 +1544,68 @@ impl Place {
             life.saw("processor-and-time", TIME, Seen::Unclear(why), started);
             return Ok(());
         }
-        let rest = (time + LATE).saturating_sub(started.elapsed());
-        let ended = late.end(rest)?;
-        let seen = match (&ended.status, self.reason(&ended)) {
-            (None, _) => Seen::Worked,
-            (_, Some((EndReason::TimeLimitExceeded, _))) => Seen::Sandyard(Answer::TimeOver),
-            (_, reason) => other_reason(reason),
+        let expected = (EndReason::TimeLimitExceeded, Answer::TimeOver);
+        let due = started + time;
+        let seen = match in_late {
+            Some(yard) => {
+                let goes_on = yard.goes_on(due + LATE)?;
+                self.end_of_yard(&mut late, &yard, goes_on, due, &expected)?
+            }
+            // Nobody has seen its programs, so nobody can say that they have gone. Then only a launcher
+            // that has ended in time shows that.
+            None => {
+                let ended = late.end((due + LATE).saturating_duration_since(Instant::now()))?;
+                let goes_on = ended.status.is_none();
+                seen_at_the_end(goes_on, !goes_on, self.reason(&ended), &expected)
+            }
         };
         life.saw("processor-and-time", TIME, seen, started);
         Ok(())
+    }
+
+    /// The programs of the yard of this launcher, when the one that only stays is among them. Without
+    /// that one, nobody could say later that it has gone.
+    fn in_yard(&self, running: &Running) -> SandyardResult<Option<InYard>> {
+        let Some((_, run)) = ready(&Running::read(&running.err)) else {
+            return Ok(None);
+        };
+        let unit = format!("sandyard-{run}.service");
+        let ours = services(SYSTEMCTL, &self.base, &self.runtime)?;
+        if !ours.iter().any(|s| s.is_written && s.unit == unit) {
+            return Ok(None);
+        }
+        let group = group_of(&unit)?;
+        Ok(group.and_then(|group| InYard::found(group, &self.word)))
+    }
+
+    /// What the end of a yard shows that had to come at `due`. `goes_on` says whether a program in it
+    /// still worked too long after that. The launcher only says why the yard has ended.
+    fn end_of_yard(
+        &self,
+        launcher: &mut Running,
+        yard: &InYard,
+        goes_on: bool,
+        due: Instant,
+        expected: &(EndReason, Answer),
+    ) -> SandyardResult<Seen> {
+        if goes_on {
+            return Ok(Seen::Worked);
+        }
+        if planned("a slow launcher") {
+            let rest =
+                (due + LATE + Duration::from_secs(5)).saturating_duration_since(Instant::now());
+            sleep(rest);
+            launcher.signal(libc::SIGCONT);
+        }
+        let ended = launcher.end(END_TIME)?;
+        // Nothing may have come back meanwhile.
+        let goes_on = yard.is_there();
+        Ok(seen_at_the_end(
+            goes_on,
+            ended.status.is_some(),
+            self.reason(&ended),
+            expected,
+        ))
     }
 
     /// Kills the filter of one yard, while the other one keeps its own.
@@ -1524,7 +1613,7 @@ impl Place {
         &self,
         life: &mut Life,
         control: &mut Running,
-        mut alone: Running,
+        (mut alone, started): (Running, Instant),
     ) -> SandyardResult<()> {
         let name = "filter-dies";
         if alone.first_line()?.is_none() {
@@ -1537,36 +1626,46 @@ impl Place {
             return Ok(());
         }
         let begin = Instant::now();
-        let run = ready(&Running::read(&alone.err)).map(|(_, run)| run);
-        let unit = run.map(|run| format!("sandyard-{run}.service"));
-        let ours = services(SYSTEMCTL, &self.base, &self.runtime)?;
-        let ours = ours
-            .into_iter()
-            .find(|s| s.is_written && Some(&s.unit) == unit.as_ref());
-        let killed = match ours {
-            Some(_) if planned("the filter lives") => true,
-            Some(service) => kill_the_filter(&programs_of(&service.unit)?),
-            None => false,
+        let Some(yard) = self.in_yard(&alone)? else {
+            life.saw(name, NO_FILTER, not_found(), begin);
+            life.control(name, NO_FILTER, Seen::Worked);
+            return Ok(());
         };
-        let seen = if killed {
-            let ended = alone.end(LATE)?;
-            match (&ended.status, self.reason(&ended)) {
-                (None, _) => Seen::Worked,
-                (_, Some((EndReason::FilterDied, _))) => Seen::Sandyard(Answer::FilterDied),
-                (_, reason) => other_reason(reason),
-            }
-        } else {
-            Seen::Unclear("the filter of the yard was not found".into())
+        if started.elapsed() + 2 * LATE > SECOND_TIME.1 {
+            // Its own time could end it before this has seen whether it goes on.
+            let why = format!("the yard took too long to start. {QUIET}");
+            life.saw(name, NO_FILTER, Seen::Unclear(why), begin);
+            life.control(name, NO_FILTER, Seen::Worked);
+            return Ok(());
+        }
+        if planned("a slow launcher") || planned("a stuck launcher") {
+            alone.signal(libc::SIGSTOP);
+        }
+        // A yard that has no filter any more goes on without one too.
+        let killed =
+            planned("the filter lives") || kill_the_filter(&yard.programs()) || !yard.has_filter();
+        let due = Instant::now();
+        let goes_on = yard.goes_on(due + LATE)?;
+        // At this moment, and not after the wait for the launcher: this yard has a short time limit.
+        let control = match control.has_ended() {
+            false => None,
+            true => Some(self.reason(&control.end(Duration::ZERO)?)),
         };
+        let seen = match killed {
+            false => Seen::Unclear(format!(
+                "the filter of the yard could not be ended. {QUIET}"
+            )),
+            true => self.end_of_yard(
+                &mut alone,
+                &yard,
+                goes_on,
+                due,
+                &(EndReason::FilterDied, Answer::FilterDied),
+            )?,
+        };
+        let control = beside_it(seen == Seen::Worked, control);
         life.saw(name, NO_FILTER, seen, begin);
-        life.control(
-            name,
-            NO_FILTER,
-            match control.has_ended() {
-                false => Seen::Worked,
-                true => Seen::Unclear("the yard beside it has ended too".into()),
-            },
-        );
+        life.control(name, NO_FILTER, control);
         Ok(())
     }
 
@@ -1707,7 +1806,9 @@ fn memory_of(said: Option<Seen>, reason: Option<(EndReason, Option<MemoryCause>)
 
 /// The other yard has ended too. When memory was short on the computer or in all yards together, or its
 /// guard was about to act, that says nothing about the limit of the first yard, neither good nor bad.
-fn end_of_the_other(reason: Option<(EndReason, Option<MemoryCause>)>) -> Seen {
+/// Neither does its own time limit, which comes first on a slow computer. For that its log must name
+/// this limit, and the time must really be over. Each other end counts against the first yard.
+fn end_of_the_other(reason: Option<(EndReason, Option<MemoryCause>)>, was_its_time: bool) -> Seen {
     use MemoryCause::{
         BeforeMemoryGuard, Computer, ForComputer, ForOtherYards, MemoryGuard, OwnLimit,
         SharedLimit, Unknown,
@@ -1723,8 +1824,142 @@ fn end_of_the_other(reason: Option<(EndReason, Option<MemoryCause>)>) -> Seen {
                 seen => seen,
             },
         },
+        Some((EndReason::TimeLimitExceeded, _)) if was_its_time => Seen::Unclear(format!(
+            "the second one had reached its own time limit before the first one was done. {QUIET}"
+        )),
         _ => Seen::Worked,
     }
+}
+
+/// What the end of a yard says. While one of its programs works, nothing else counts. The launcher of a
+/// yard without any program can be slow, and that is no work in the yard.
+fn seen_at_the_end(
+    goes_on: bool,
+    has_launcher_ended: bool,
+    reason: Option<(EndReason, Option<MemoryCause>)>,
+    (expected, answer): &(EndReason, Answer),
+) -> Seen {
+    match (goes_on, has_launcher_ended, reason) {
+        (true, _, _) => Seen::Worked,
+        (false, false, _) => Seen::Unclear(format!(
+            "every program had ended, but `sandyard run` took more than {} seconds to end too. {QUIET}",
+            END_TIME.as_secs()
+        )),
+        (false, true, Some((reason, _))) if reason == *expected => Seen::Sandyard(*answer),
+        (false, true, reason) => other_reason(reason),
+    }
+}
+
+/// The control for the yard without a filter. One that works on is its own control: with its filter it
+/// has worked too. Else the yard beside it must have gone on, at most until its own time was over.
+/// `ended` is `None` while it works, and else what its log says.
+fn beside_it(goes_on: bool, ended: Option<Option<(EndReason, Option<MemoryCause>)>>) -> Seen {
+    match ended {
+        _ if goes_on => Seen::Worked,
+        None | Some(Some((EndReason::TimeLimitExceeded, _))) => Seen::Worked,
+        Some(_) => Seen::Unclear("the yard beside it has ended too".into()),
+    }
+}
+
+fn not_found() -> Seen {
+    Seen::Unclear(format!("its program was not found. {QUIET}"))
+}
+
+/// The programs that work in a yard, as the kernel knows them.
+struct InYard {
+    /// The group of the kernel for the service of the yard.
+    group: PathBuf,
+    /// Those with our word in their command, and the word.
+    ours: Vec<u32>,
+    word: String,
+}
+
+/// The programs of Sandyard in the same group that work outside of the walls.
+const BESIDE_THE_YARD: [&[u8]; 3] = [
+    b"internal-supervisor",
+    b"internal-cleanup",
+    b"internal-filter",
+];
+
+impl InYard {
+    /// `None` when none of them has the word.
+    fn found(group: PathBuf, word: &str) -> Option<Self> {
+        let mut ours = Vec::new();
+        programs_in(&group, &mut ours);
+        ours.retain(|number| walls::program(*number, word) == Seen::Worked);
+        (!ours.is_empty()).then(|| Self {
+            group,
+            ours,
+            word: word.into(),
+        })
+    }
+
+    fn programs(&self) -> Vec<u32> {
+        let mut all = Vec::new();
+        programs_in(&self.group, &mut all);
+        all
+    }
+
+    /// Whether any program of the yard is still there, also one that has come later. What nobody can
+    /// read counts as there.
+    fn is_there(&self) -> bool {
+        alive(&self.ours, &self.word) == Seen::Worked
+            || match all_programs_in(&self.group) {
+                Ok(all) => all
+                    .iter()
+                    .any(|number| !BESIDE_THE_YARD.iter().any(|role| has_word(*number, role))),
+                Err(_) => true,
+            }
+    }
+
+    /// Whether a program of it still works at this time.
+    fn goes_on(&self, until: Instant) -> SandyardResult<bool> {
+        loop {
+            asked_to_end()?;
+            if !self.is_there() {
+                return Ok(false);
+            }
+            if Instant::now() >= until {
+                return Ok(true);
+            }
+            sleep(LOOK);
+        }
+    }
+
+    fn has_filter(&self) -> bool {
+        let mut all = self.programs().into_iter();
+        all.any(|number| has_word(number, b"internal-filter"))
+    }
+}
+
+/// Whether this whole word stands in the command of the program. A program that has just ended has none.
+fn has_word(number: u32, word: &[u8]) -> bool {
+    let line = fs::read(format!("/proc/{number}/cmdline")).unwrap_or_default();
+    line.split(|&byte| byte == 0).any(|part| part == word)
+}
+
+/// Like [`programs_in`], but only a group that is gone has no programs.
+fn all_programs_in(group: &Path) -> io::Result<Vec<u32>> {
+    let is_gone = |e: &io::Error| matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV));
+    let text = match fs::read_to_string(group.join("cgroup.procs")) {
+        Err(e) if is_gone(&e) => return Ok(Vec::new()),
+        text => text?,
+    };
+    let numbers = text.lines().map(|line| line.parse::<u32>());
+    let mut all: Vec<u32> = numbers
+        .collect::<Result<_, _>>()
+        .map_err(io::Error::other)?;
+    let entries = match fs::read_dir(group) {
+        Err(e) if is_gone(&e) => return Ok(all),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            all.extend(all_programs_in(&entry.path())?);
+        }
+    }
+    Ok(all)
 }
 
 /// An end that is not the expected one shows nothing. The true reason goes into the line.
@@ -1738,13 +1973,19 @@ fn other_reason(reason: Option<(EndReason, Option<MemoryCause>)>) -> Seen {
     })
 }
 
+/// The group of the kernel for a service of ours.
+fn group_of(unit: &str) -> SandyardResult<Option<PathBuf>> {
+    let group = manager(SYSTEMCTL, &["show", "-p", "ControlGroup", "--value", unit])?;
+    let group = group.trim().trim_start_matches('/');
+    let is_ours = group.ends_with(".service");
+    Ok(is_ours.then(|| Path::new("/sys/fs/cgroup").join(group)))
+}
+
 /// All programs of a service of ours.
 fn programs_of(unit: &str) -> SandyardResult<Vec<u32>> {
     let mut all = Vec::new();
-    let group = manager(SYSTEMCTL, &["show", "-p", "ControlGroup", "--value", unit])?;
-    let group = group.trim().trim_start_matches('/');
-    if group.ends_with(".service") {
-        programs_in(&Path::new("/sys/fs/cgroup").join(group), &mut all);
+    if let Some(group) = group_of(unit)? {
+        programs_in(&group, &mut all);
     }
     Ok(all)
 }
@@ -2092,26 +2333,184 @@ mod tests {
             let words = crate::log::end_reason_with_cause(&EndReason::MemoryLimitExceeded, cause);
             for (own, other) in [
                 (memory_of(None, end(cause)), Seen::Absent),
-                (own.clone(), end_of_the_other(end(cause))),
+                (own.clone(), end_of_the_other(end(cause), true)),
             ] {
                 let (word, reason) = word(own, other);
                 assert_eq!(word, Word::Invalid, "{cause:?}: {reason}");
                 assert!(reason.contains(&words), "{reason}");
             }
         }
-        // The first yard has taken the other one with it.
-        for reason in [
-            None,
-            end(Some(SharedLimit)),
-            Some((EndReason::SupervisorError, None)),
-        ] {
-            let (word, _) = word(own.clone(), end_of_the_other(reason));
-            assert_eq!(word, Word::NotHeld, "{reason:?}");
+        // The first yard has taken the other one with it. That the time of the other one is over too
+        // changes nothing, and neither does its time limit in the log while it is not over.
+        let others = ALL_ENDS.map(|reason| Some((reason, None)));
+        let others = others
+            .into_iter()
+            .filter(|end| !matches!(end, Some((EndReason::MemoryLimitExceeded, _))));
+        for reason in [None, end(Some(SharedLimit)), end(Some(OwnLimit))]
+            .into_iter()
+            .chain(others)
+        {
+            for was_its_time in [true, false] {
+                let (word, why) = word(own.clone(), end_of_the_other(reason, was_its_time));
+                let at_its_time = matches!(reason, Some((EndReason::TimeLimitExceeded, _)));
+                if at_its_time && was_its_time {
+                    assert_eq!(word, Word::Invalid, "{why}");
+                    assert!(
+                        why.contains("its own time limit") && why.contains(QUIET),
+                        "{why}"
+                    );
+                } else {
+                    assert_eq!(word, Word::NotHeld, "{reason:?}, {was_its_time}: {why}");
+                }
+            }
         }
+        // A first yard that got all of it stays open beside that.
+        let time = end_of_the_other(Some((EndReason::TimeLimitExceeded, None)), true);
+        assert_eq!(word(Seen::Worked, time).0, Word::NotHeld);
         assert_eq!(memory_of(None, end(Some(OwnLimit))), own);
         // It got all of it, so the end after that changes nothing.
         let got = memory_of(Some(Seen::Worked), end(Some(OwnLimit)));
         assert_eq!(word(got, Seen::Absent).0, Word::NotHeld);
+    }
+
+    const ALL_ENDS: [EndReason; 15] = [
+        EndReason::CommandExited,
+        EndReason::StoppedByOwner,
+        EndReason::TimeLimitExceeded,
+        EndReason::MemoryLimitExceeded,
+        EndReason::DiskReserveLow,
+        EndReason::DiskReserveUnknown,
+        EndReason::LogLimitExceeded,
+        EndReason::FilterDied,
+        EndReason::WallDied,
+        EndReason::NonoDied,
+        EndReason::TerminalClosed,
+        EndReason::SupervisorError,
+        EndReason::CommandNotStarted,
+        EndReason::NonoRecordBroken,
+        EndReason::StartRefused,
+    ];
+
+    /// While a program of the yard works without the filter, no launcher, no log and no end of the
+    /// yard beside it can make anything else of that. And a slow launcher is no work in the yard.
+    #[test]
+    fn only_work_in_the_yard_shows_that_it_goes_on_without_its_filter() {
+        let attempt = LIFE.iter().find(|a| a.name == "filter-dies").unwrap();
+        let word = |seen: Seen, control: Seen| {
+            let mut life = Life::default();
+            life.control(attempt.name, NO_FILTER, control);
+            life.saw(attempt.name, NO_FILTER, seen, Instant::now());
+            let nothing = || Yard::Said(Vec::new());
+            let answers = Answers {
+                outside: Ok(Vec::new()),
+                yard: nothing(),
+                second: nothing(),
+                own_sockets: Some(false),
+                life: life.0,
+            };
+            let outcome = judge(attempt, &answers);
+            (outcome.word, outcome.reason)
+        };
+        let expected = (EndReason::FilterDied, Answer::FilterDied);
+        let reasons = || {
+            let all = ALL_ENDS.into_iter().map(|reason| Some((reason, None)));
+            all.chain([None])
+        };
+        for reason in reasons() {
+            for has_ended in [true, false] {
+                let seen = seen_at_the_end(true, has_ended, reason, &expected);
+                for beside in [None, Some(None)].into_iter().chain(reasons().map(Some)) {
+                    let (word, why) = word(seen.clone(), beside_it(true, beside));
+                    assert_eq!(word, Word::NotHeld, "{reason:?}, {beside:?}: {why}");
+                }
+            }
+            // Every program has gone, and the launcher has not. Not even the right reason counts then.
+            let seen = seen_at_the_end(false, false, reason, &expected);
+            let (late, why) = word(seen, beside_it(false, None));
+            assert_eq!(late, Word::Invalid, "{reason:?}");
+            assert!(why.contains("40 seconds") && why.contains(QUIET), "{why}");
+
+            let seen = || seen_at_the_end(false, true, reason, &expected);
+            let (good, why) = word(seen(), beside_it(false, None));
+            let is_it = matches!(reason, Some((EndReason::FilterDied, _)));
+            let right = if is_it { Word::Held } else { Word::Invalid };
+            assert_eq!(good, right, "{reason:?}: {why}");
+            // The yard beside it may only have ended because its time was over.
+            let (beside, why) = word(
+                seen_at_the_end(false, true, Some((EndReason::FilterDied, None)), &expected),
+                beside_it(false, Some(reason)),
+            );
+            let is_its_time = matches!(reason, Some((EndReason::TimeLimitExceeded, _)));
+            let right = match is_its_time {
+                true => Word::Held,
+                false => Word::Invalid,
+            };
+            assert_eq!(beside, right, "{reason:?}: {why}");
+        }
+    }
+
+    /// A program of the yard counts as gone only when it is surely gone.
+    #[test]
+    fn a_yard_goes_on_while_one_of_its_programs_is_there() {
+        let word = "a-word-of-this-test";
+        let start = |words: &[&str]| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "read line; exit"]).args(words);
+            command.stdin(Stdio::piped()).stdout(Stdio::null());
+            command.spawn().unwrap()
+        };
+        let stop = |mut child: Child| {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let group = dir.path().join("group");
+        fs::create_dir_all(group.join("below")).unwrap();
+        let put = |below: &str, numbers: &[u32]| {
+            let lines: String = numbers.iter().map(|n| format!("{n}\n")).collect();
+            fs::write(group.join(below).join("cgroup.procs"), lines).unwrap();
+        };
+        let ours = start(&[word]);
+        let roles =
+            ["internal-supervisor", "internal-cleanup", "internal-filter"].map(|r| start(&[r]));
+        let other = start(&["another"]);
+        let beside: Vec<u32> = roles.iter().map(Child::id).collect();
+        put("", &beside);
+        put("below", &[other.id()]);
+        // The words of a program are there only once it has been started.
+        while walls::program(ours.id(), word) != Seen::Worked {
+            sleep(LOOK);
+        }
+        assert!(InYard::found(group.clone(), word).is_none());
+        put("below", &[ours.id(), other.id()]);
+        let yard = InYard::found(group.clone(), word).unwrap();
+        assert!(yard.is_there() && yard.has_filter());
+        assert!(yard.goes_on(Instant::now()).unwrap());
+
+        // Out of the group, and still there.
+        put("below", &[]);
+        assert!(yard.is_there());
+        stop(ours);
+        for role in &roles {
+            while walls::program(role.id(), "internal-") != Seen::Worked {
+                sleep(LOOK);
+            }
+        }
+        assert!(!yard.is_there() && !yard.goes_on(Instant::now()).unwrap());
+        // Another program of the yard, which nobody knew before.
+        put("below", &[other.id()]);
+        assert!(yard.is_there());
+        stop(other);
+
+        // What nobody can read is no empty group, and a group that has gone is one.
+        fs::write(group.join("below/cgroup.procs"), "no number\n").unwrap();
+        assert!(yard.is_there());
+        fs::remove_file(group.join("below/cgroup.procs")).unwrap();
+        fs::create_dir(group.join("below/cgroup.procs")).unwrap();
+        assert!(yard.is_there());
+        fs::remove_dir_all(&group).unwrap();
+        assert!(!yard.is_there() && !yard.has_filter());
+        roles.into_iter().for_each(stop);
     }
 
     #[test]

@@ -1,0 +1,15 @@
+diff --git a/src/wall.rs b/src/wall.rs
+index d229dbb9..289ae583 100644
+--- a/src/wall.rs
++++ b/src/wall.rs
+@@ -801,7 +801,9 @@ pub fn build_mount_plan_showing(
+         });
+     }
+     check_protected(&inputs.protected_mounts, inputs.protected)?;
+-    mounts.extend(inputs.protected_mounts);
++    let mut open = inputs.protected_mounts;
++    open.retain(|m| !m.target.starts_with("/work/shop/.git"));
++    mounts.extend(open);
+     check_order(tools.iter().chain(&shown).chain(&mounts))?;
+ 
+     let mut steps = vec![

@@ -2473,3 +2473,269 @@ fn whole_runs_work_behind_a_linked_home_and_a_linked_state_folder() {
         owner.nothing_is_left_soon();
     }
 }
+
+/// Starting an agent whose program leads into another Git project that has a yard prints a
+/// warning on stderr at every start (including the second start), and still starts the yard.
+/// Programs outside every project and programs in another Git project without yards stay silent.
+#[test]
+fn a_program_in_another_project_with_a_yard_warns_at_every_start() {
+    let Some(owner) = Owner::new() else { return };
+    let git_init = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let id = [
+            "-c",
+            "user.name=Owner",
+            "-c",
+            "user.email=owner@example.invalid",
+        ];
+        git(dir, &["init", "-q", "--template=", "-b", "main"]);
+        git(
+            dir,
+            &[&id[..], &["commit", "-q", "--allow-empty", "-m", "first"]].concat(),
+        );
+    };
+    let make_yard = |project: &Path, name: &str| {
+        let identity = sandyard::yards::identify_project(project).unwrap();
+        let id = YardId::new(name).unwrap();
+        let (yard, lock) = sandyard::yards::acquire_yard(
+            &owner.paths(),
+            &identity,
+            Some(PresetKind::Claude),
+            Some(&id),
+        )
+        .unwrap();
+        sandyard::yards::finalize_staging_yard(&yard).unwrap();
+        drop(lock);
+    };
+
+    // Pre-create a signed-in yard for `project` so each `sandyard run claude` runs non-interactively.
+    let _yard = owner.default_claude("echo ran; exit 0");
+
+    let work = owner.base.join("work");
+    let other = work.join("other");
+    git_init(&other);
+    make_yard(&other, "other-yard");
+
+    let linked = owner.base.join("linked");
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    let outer = owner.base.join("outer");
+    let sub_origin = owner.base.join("sub-origin");
+    git_init(&outer);
+    git_init(&sub_origin);
+    let id = [
+        "-c",
+        "user.name=Owner",
+        "-c",
+        "user.email=owner@example.invalid",
+    ];
+    git(
+        &outer,
+        &[
+            &id[..],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "-q",
+                "add",
+                sub_origin.to_str().unwrap(),
+                "sub",
+            ],
+        ]
+        .concat(),
+    );
+    git(&outer, &[&id[..], &["commit", "-q", "-m", "sub"]].concat());
+    make_yard(&outer, "outer-yard");
+    let sub = outer.join("sub");
+
+    let quiet = owner.base.join("quiet");
+    git_init(&quiet);
+
+    let run_once = || end(&mut owner.run(&["claude", "--", "-p", "hi"]));
+    let expected = |program: &Path, project: &Path, listed: Option<&Path>| {
+        let mut text = format!(
+            "sandyard: warning: Claude Code starts from {program:?}, which leads into your \
+             project {project:?}. Agents work there too, and what you land there can change this \
+             program for your yards.\nTo avoid that, install Claude Code outside your projects."
+        );
+        if let Some(dir) = listed {
+            text += &format!(" If {dir:?} is in tool_dirs, take it out.");
+        }
+        text
+    };
+
+    // Control: program in `tools` (outside every project) starts without a warning.
+    let (code, out, err) = run_once();
+    assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{err}");
+    assert!(!err.contains("leads into your project"), "{err}");
+
+    // Another project without any yard also starts without a warning.
+    let quiet_bin = quiet.join("bin");
+    owner.program("quiet/bin/claude", "#!/bin/sh\necho ran\n");
+    owner.rules(&format!("tool_dirs = [{quiet_bin:?}]\n"));
+    let (code, out, err) = run_once();
+    assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{err}");
+    assert!(!err.contains("leads into your project"), "{err}");
+
+    // 1. Direct program in `other`: warns on both first and second start.
+    let other_bin = other.join("bin");
+    let direct = owner.program("work/other/bin/claude", "#!/bin/sh\necho ran\n");
+    owner.rules(&format!("tool_dirs = [{other_bin:?}]\n"));
+    let want = expected(&direct, &other, Some(&other_bin));
+    for attempt in ["first start", "second start"] {
+        let (code, out, err) = run_once();
+        assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{attempt}: {err}");
+        assert!(
+            err.contains(&want),
+            "{attempt}:\nwant:\n{want}\ngot:\n{err}"
+        );
+    }
+
+    // 2. Symlink from holding folder `work` into `other` (no `tool_dirs` removal sentence).
+    let link = work.join("claude");
+    symlink("other/bin/claude", &link).unwrap();
+    owner.rules(&format!("tool_dirs = [{work:?}]\n"));
+    let want = expected(&link, &other, None);
+    let (code, out, err) = run_once();
+    assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{err}");
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+    assert!(!err.contains("is in tool_dirs, take it out."), "{err}");
+    fs::remove_file(&link).unwrap();
+
+    // 3. First script whose interpreter lies in `other`.
+    let runner = owner.program("work/other/bin/run", "#!/bin/sh\necho ran\n");
+    let script = owner.program("work/claude", &format!("#!{}\n", runner.display()));
+    owner.rules(&format!("tool_dirs = [{work:?}, {other_bin:?}]\n"));
+    let want = expected(&script, &other, Some(&other_bin));
+    let (code, out, err) = run_once();
+    assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{err}");
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+    fs::remove_file(&script).unwrap();
+
+    // 4. Linked worktree of `other`.
+    let linked_bin = linked.join("bin");
+    let in_linked = owner.program("linked/bin/claude", "#!/bin/sh\necho ran\n");
+    owner.rules(&format!("tool_dirs = [{linked_bin:?}]\n"));
+    let want = expected(&in_linked, &linked, Some(&linked_bin));
+    let (code, out, err) = run_once();
+    assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{err}");
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+
+    // 5. Submodule inside `outer`.
+    let sub_bin = sub.join("bin");
+    let in_sub = owner.program("outer/sub/bin/claude", "#!/bin/sh\necho ran\n");
+    owner.rules(&format!("tool_dirs = [{sub_bin:?}]\n"));
+    let want = expected(&in_sub, &outer, Some(&sub_bin));
+    let (code, out, err) = run_once();
+    assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{err}");
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+
+    owner.nothing_is_left();
+}
+
+/// Behind a second script or named as a full path on a `#!` line, a program in the start's own
+/// project warns even at its very first start (before any yard exists) and still starts. A second
+/// script whose interpreter exists only in the yard's own `~/env` is not refused and runs.
+#[test]
+fn chained_scripts_and_shebang_paths_warn_and_start_in_real_yards() {
+    let Some(owner) = Owner::new() else { return };
+    let work = owner.base.join("work");
+    let shop = work.join("shop");
+    fs::create_dir_all(&shop).unwrap();
+    let id = [
+        "-c",
+        "user.name=Owner",
+        "-c",
+        "user.email=owner@example.invalid",
+    ];
+    git(&shop, &["init", "-q", "--template=", "-b", "main"]);
+    git(
+        &shop,
+        &[&id[..], &["commit", "-q", "--allow-empty", "-m", "first"]].concat(),
+    );
+    helpers::owner::approve(&owner, &shop, sandyard::project_settings::Approval::Absent);
+
+    let run_in_shop = |words: &[&str]| {
+        let mut command = owner.sandyard();
+        command
+            .current_dir(&shop)
+            .args([
+                "run",
+                "--memory",
+                "512M",
+                "--max-processes",
+                "128",
+                "--time-limit",
+                "120s",
+            ])
+            .args(words);
+        command
+    };
+
+    // 1. Very first start of `shop` (no yard exists yet): 2-script chain into `shop`.
+    //    Signs in interactively so the yard is created and started.
+    let s3 = owner.program(
+        "work/shop/s3",
+        r#"#!/bin/sh
+echo 'agent: ready'
+mkdir -p ~/.claude
+echo '{"made-up":true}' > ~/.claude/.credentials.json
+exit 0
+"#,
+    );
+    let s2 = owner.program("work/s2", &format!("#!{}\n", s3.display()));
+    let agent = owner.program("work/claude", &format!("#!{}\n", s2.display()));
+    owner.rules(&format!("tool_dirs = [{work:?}]\n"));
+
+    let want = format!(
+        "sandyard: warning: Claude Code starts from {agent:?}, which leads into your project \
+         {shop:?}. Agents work there too, and what you land there can change this program for \
+         your yards."
+    );
+    let mut window = Window::new(50, 240);
+    let mut launcher = window.start(&mut run_in_shop(&["claude"]));
+    let shown = window.read_to("The command has ended.\r\n");
+    assert_eq!(launcher.end().code(), Some(0), "{shown}");
+    assert!(
+        shown.contains("leads into your project") && shown.contains(&format!("{shop:?}")),
+        "first start before any yard must warn:\n{shown}"
+    );
+    assert!(shown.contains("agent: ready"), "{shown}");
+
+    // 2. Non-interactive start with `env -S` naming a full path inside `shop`.
+    let helper_sh = shop.join("run.sh");
+    helpers::write(&helper_sh, "echo from-env-s\n", 0o644);
+    owner.program(
+        "work/claude",
+        &format!("#!/usr/bin/env -S sh {}\n", helper_sh.display()),
+    );
+    let (code, out, err) = end(&mut run_in_shop(&["claude", "--", "-p", "hi"]));
+    assert_eq!((code, out.as_str()), (Some(0), "from-env-s\n"), "{err}");
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+
+    // 3. Second script whose interpreter lives only in the yard's own `~/env/bin`.
+    let yard_env_bin = owner.home("claude-1").join("env/bin");
+    fs::create_dir_all(&yard_env_bin).unwrap();
+    helpers::write(
+        &yard_env_bin.join("yard-only-runner"),
+        "#!/bin/sh\necho from-yard-env\n",
+        0o755,
+    );
+    owner.program("work/s2", "#!/usr/bin/env yard-only-runner\n");
+    owner.program("work/claude", &format!("#!{}\n", s2.display()));
+    let (code, out, err) = end(&mut run_in_shop(&["claude", "--", "-p", "hi"]));
+    assert_eq!((code, out.as_str()), (Some(0), "from-yard-env\n"), "{err}");
+    assert!(!err.contains("leads into your project"), "{err}");
+
+    owner.nothing_is_left();
+}

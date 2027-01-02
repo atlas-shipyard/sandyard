@@ -1,0 +1,16 @@
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 16af008f..aef0b8d0 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -5158,10 +5158,7 @@ impl OutputFilter {
+     }
+ 
+     pub fn filter_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+-        self.screen.was_open = self.screen.open;
+-        for &b in bytes {
+-            self.step(b, out);
+-        }
++        out.extend_from_slice(bytes);
+     }
+ 
+     /// Whether no sequence and no letter is cut here.

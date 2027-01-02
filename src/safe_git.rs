@@ -95,7 +95,7 @@ pub enum Input {
 type Settings = Vec<(OsString, OsString)>;
 
 /// What [`SafeGit::owner`] accepts: the subcommands that Sandyard uses, each with the exact options
-/// that it uses. Only `--path=` takes a variable suffix. Every other word with a `-` at its
+/// that it uses. Only `--path=` takes a variable suffix, and `--contains=` a commit number. Every other word with a `-` at its
 /// beginning is refused, also a shortened or a joined spelling. No option here takes its value
 /// from the next word, so none can swallow one.
 ///
@@ -109,6 +109,14 @@ const OWNER_COMMANDS: &[(&str, &[&str])] = &[
     ("check-attr", &["-z", "--stdin", "--cached"]),
     ("config", &["--includes", "-z", "--get", "--bool"]),
     ("diff-index", &["--cached", "--raw", "-z"]),
+    (
+        "for-each-ref",
+        &[
+            "--count=1",
+            "--format=%(objectname):%(refname)",
+            "--contains=",
+        ],
+    ),
     (
         "diff-tree",
         &[
@@ -521,7 +529,16 @@ impl<'a> SafeGit<'a> {
                     if input == known[0] && path.as_bytes().starts_with(known[1].as_bytes()));
             }
             let mut options = words.iter().filter(|w| is_option(w));
-            options.all(|o| known.iter().any(|k| o == k))
+            // The only other option with a suffix takes a commit number and nothing else.
+            let is_commit = |o: &OsString| {
+                let number = o.as_bytes().strip_prefix(b"--contains=");
+                number.is_some_and(|n| n.len() == 40 && n.iter().all(u8::is_ascii_hexdigit))
+            };
+            let fits = |o: &OsString, k: &&str| match *k {
+                "--contains=" => first == "for-each-ref" && is_commit(o),
+                k => o == k,
+            };
+            options.all(|o| known.iter().any(|k| fits(o, k)))
         };
         let has = |option: &str| words.iter().any(|w| w == option);
         // A short name would be a file in the owner's folder.
@@ -645,7 +662,7 @@ const PROBE_REPAIR: &str = "This check runs Git in a folder of its own. Repair w
 
 /// The refusal for a Git command that ended with an error. It repeats Git's own words.
 pub fn failed(name: &str, output: &SafeGitOutput) -> Refusal {
-    let said = escape_untrusted(output.stderr.trim_ascii(), 600);
+    let said = crate::report::said_by_git(&output.stderr, 600);
     // Git's words when `GIT_ALLOW_PROTOCOL` stops it: "transport 'ssh' not allowed".
     let hint = if said.contains("transport '") && said.contains("' not allowed") {
         "Sandyard uses local paths only, and one of your Git settings turns the path of the project \
@@ -842,6 +859,12 @@ fn ask_place(
 
 #[cfg(test)]
 std::thread_local! {
+    /// A program in the place of Git for the commands of this thread, for example one that waits.
+    pub(crate) static STAND_IN: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+std::thread_local! {
     /// Only for the probe trap test: leaves `core.fsmonitor` on for the current thread.
     static ALLOW_FSMONITOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1002,8 +1025,14 @@ fn command(time_limit: Duration, max_file: Option<u64>, args: &[OsString]) -> Co
         // Nor other parents for a commit. No file can ever lie below /dev/null.
         ("GIT_GRAFT_FILE", "/dev/null/grafts"),
     ]);
+    #[cfg(test)]
+    let stand_in = STAND_IN.with_borrow(Clone::clone);
+    #[cfg(test)]
+    let git_program = stand_in.as_deref().unwrap_or(Path::new(GIT)).as_os_str();
+    #[cfg(not(test))]
+    let git_program = OsStr::new(GIT);
     let mut words = vec![
-        OsStr::new(GIT),
+        git_program,
         OsStr::new("--no-pager"),
         OsStr::new("--no-optional-locks"),
     ];

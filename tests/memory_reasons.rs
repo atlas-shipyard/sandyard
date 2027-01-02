@@ -21,14 +21,17 @@ use serde_json::Value;
 use std::{
     ffi::CString,
     fs::{self, File},
-    io::Read,
+    io::{Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{FileExt, MetadataExt},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -396,6 +399,298 @@ fn an_end_at_the_own_limit_names_file_data_that_was_not_written_yet() {
         );
         owner.nothing_is_left();
     }
+}
+
+/// The folder of the runs on a small disk in memory of its own, which a test can fill. Only the
+/// throwaway machine lets a test mount it.
+struct SmallRuntime(PathBuf);
+
+impl SmallRuntime {
+    fn new(owner: &Owner) -> Self {
+        let runtime = owner.base.join("runtime");
+        let links =
+            ["bus", "systemd"].map(|name| (name, fs::read_link(runtime.join(name)).unwrap()));
+        let meta = fs::metadata(&runtime).unwrap();
+        let options = format!("size=16m,mode=0700,uid={},gid={}", meta.uid(), meta.gid());
+        let mount = Command::new("sudo")
+            .args(["-n", "mount", "-t", "tmpfs", "-o", &options, "tmpfs"])
+            .arg(&runtime)
+            .status();
+        assert!(mount.is_ok_and(|status| status.success()), "{runtime:?}");
+        let small = Self(runtime);
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, small.0.join(name)).unwrap();
+        }
+        small
+    }
+
+    /// Takes every byte that is left, and goes on taking what others give back, as a program that
+    /// writes without end does. So the cleanup finds no room also after it has removed the files of
+    /// its run.
+    fn fill(&self) -> Filler {
+        let path = self.0.join("full");
+        let mut file = File::create(&path).unwrap();
+        let e = std::io::copy(&mut std::io::repeat(1), &mut file).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let _ = file.write(&[1; 4096]);
+            }
+        });
+        Filler {
+            path,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+struct Filler {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Filler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for SmallRuntime {
+    fn drop(&mut self) {
+        let umount = Command::new("sudo")
+            .args(["-n", "umount"])
+            .arg(&self.0)
+            .status();
+        if !umount.is_ok_and(|status| status.success()) && !std::thread::panicking() {
+            panic!("{:?} is still mounted", self.0);
+        }
+    }
+}
+
+/// A full folder of the runs does not take the note of the cleanup about a kill by Linux. The cause is
+/// still in the log, with one last line only, and the owner reads the true reason. The control is the
+/// same yard with room in that folder.
+#[test]
+fn a_full_runtime_folder_keeps_the_cause_of_an_end_at_the_own_limit() {
+    let Some((_turn, owner)) = alone() else {
+        return;
+    };
+    let runtime = SmallRuntime::new(&owner);
+    for (name, full) in [("yard-room", false), ("yard-full", true)] {
+        let mut yard = spawn_holder(&owner, name, 300);
+        let filled = full.then(|| runtime.fill());
+        set_want(&owner, name, 600, 400);
+        let (code, err) = finish_stderr(&mut yard);
+        drop(filled);
+        assert_eq!(code, Some(REFUSAL_EXIT_CODE), "{name}: {err}");
+        assert!(
+            err.contains("This yard reached its own memory limit."),
+            "{name}: {err}"
+        );
+        let log = log_summary_json(&owner, &yard.run);
+        assert_eq!(log["data"]["reason"], "memory-limit-exceeded", "{name}");
+        assert_eq!(log["data"]["memory_cause"], "own-limit", "{name}");
+        let path = owner.paths().logs_dir.join(format!("{}.jsonl", yard.run));
+        let events = sandyard::log::read_run_log(&path).unwrap().events;
+        let ends = events
+            .iter()
+            .filter(|event| matches!(event, LogEvent::End { .. }));
+        assert_eq!(ends.count(), 1, "{name}: {events:?}");
+        let (res, text) = result_json(&owner, name);
+        assert_eq!(res["data"]["run"]["memory_cause"], "own-limit", "{name}");
+        assert!(text.contains("own memory limit"), "{name}: {text}");
+        owner.nothing_is_left_soon();
+    }
+}
+
+/// What the watch of the memory has noted as file data that was not yet on the disk, as it does when it
+/// sees so much. The time is one that no end comes after.
+fn note_unwritten(owner: &Owner, run: &str, bytes: u64) {
+    let look = owner.paths().run_look_path(&RunId::new(run).unwrap());
+    let look = File::options().read(true).write(true).open(look).unwrap();
+    let third = look.metadata().unwrap().len() - 42;
+    let line = format!("{bytes:020} {:020}\n", u64::MAX);
+    look.write_all_at(line.as_bytes(), third).unwrap();
+}
+
+/// `attach` names file data that was not yet written as `run` and `log` do, when it is the viewer at the
+/// end. The control is the same end without the note.
+#[test]
+fn attach_names_file_data_that_was_not_written_yet() {
+    let Some((_turn, owner)) = alone() else {
+        return;
+    };
+    let program = format!("echo ready; {HOLDER_PROGRAM}");
+    let words = "most of its memory was file data that was not yet written to the disk";
+    for (name, noted) in [("yard-viewed", false), ("yard-viewed-files", true)] {
+        let mut yard = spawn(&owner, name, Some(300), &["--unattended"], &program);
+        if noted {
+            note_unwritten(&owner, &yard.run, 200 * MIB);
+        }
+        let mut window = Window::new(30, 200);
+        let mut attach = owner.sandyard();
+        attach.args(["attach", "--yard", name]);
+        let mut attached = window.start(&mut attach);
+        window.read_to("ready\r\n");
+        set_want(&owner, name, 600, 400);
+        assert_eq!(attached.end().code(), Some(REFUSAL_EXIT_CODE), "{name}");
+        let _ = finish_stderr(&mut yard);
+        while window.look(50) {}
+        let shown = window.shown();
+        assert!(
+            shown.contains("This yard reached its own memory limit."),
+            "{name}: {shown}"
+        );
+        assert_eq!(shown.contains(words), noted, "{name}: {shown}");
+        owner.nothing_is_left();
+    }
+}
+
+/// A guard of the system that runs, and whose settings nobody can read: a stand-in where the
+/// throwaway machine has none, and `oomctl` that always fails.
+struct UnreadableGuard {
+    stand_in: bool,
+    started: bool,
+    bound: bool,
+}
+
+const GUARD: &str = "systemd-oomd.service";
+const OOMCTL: &str = "/usr/bin/oomctl";
+
+fn guard_state(property: &str) -> String {
+    let out = Command::new("/usr/bin/systemctl")
+        .args(["show", "-p", property, "--value", GUARD])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn sudo(words: &[&str]) {
+    let status = Command::new("sudo").arg("-n").args(words).status();
+    assert!(status.is_ok_and(|status| status.success()), "{words:?}");
+}
+
+impl UnreadableGuard {
+    fn new() -> Self {
+        let stand_in = guard_state("LoadState") == "not-found";
+        let started = !stand_in && guard_state("ActiveState") != "active";
+        if stand_in {
+            let unit = format!("--unit={GUARD}");
+            sudo(&[
+                "systemd-run",
+                "-q",
+                &unit,
+                "--collect",
+                "/usr/bin/sleep",
+                "600",
+            ]);
+        } else if started {
+            sudo(&["systemctl", "start", GUARD]);
+        }
+        let mut guard = Self {
+            stand_in,
+            started,
+            bound: false,
+        };
+        if Path::new(OOMCTL).exists() {
+            sudo(&["mount", "--bind", "/bin/false", OOMCTL]);
+            guard.bound = true;
+        }
+        assert_eq!(guard_state("ActiveState"), "active");
+        guard
+    }
+}
+
+impl Drop for UnreadableGuard {
+    fn drop(&mut self) {
+        if self.bound {
+            sudo(&["umount", OOMCTL]);
+        }
+        if self.stand_in || self.started {
+            sudo(&["systemctl", "stop", GUARD]);
+        }
+        // The next test finds none again.
+        let by = Instant::now() + Duration::from_secs(10);
+        while self.stand_in && guard_state("LoadState") != "not-found" && Instant::now() < by {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// The lines of the journal with this identifier since `since` (seconds since 1970) that contain `text`.
+fn journal_lines(since: u64, text: &str) -> usize {
+    let since = format!("@{since}");
+    let out = Command::new("/usr/bin/journalctl")
+        .args([
+            "-q",
+            "--no-pager",
+            "-o",
+            "cat",
+            "-t",
+            "sandyard",
+            "--since",
+            &since,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let out = String::from_utf8_lossy(&out.stdout);
+    out.lines().filter(|line| line.contains(text)).count()
+}
+
+/// When nobody can say what systemd-oomd does, `journalctl -t sandyard` says so once for the yard, as the
+/// page promises. The control: a line with the same identifier from outside is read in the same way.
+#[test]
+fn the_journal_says_when_the_settings_of_the_guard_cannot_be_read() {
+    let Some((_turn, owner)) = alone() else {
+        return;
+    };
+    let _guard = UnreadableGuard::new();
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let control = format!("control {}", std::process::id());
+    let logger = Command::new("/usr/bin/logger")
+        .args(["-t", "sandyard", &control])
+        .status();
+    assert!(logger.is_ok_and(|status| status.success()));
+    until("the journal has the control", SOON, || {
+        journal_lines(since, &control) == 1
+    });
+    let said = "Cannot read the settings of systemd-oomd";
+    assert_eq!(journal_lines(since, said), 0);
+    // Longer than the three questions and the two pauses between them.
+    let (code, _, err) = end(&mut owner.script("sleep 12"));
+    assert_eq!(code, Some(0), "{err}");
+    let by = Instant::now() + SOON;
+    while journal_lines(since, said) == 0 {
+        if Instant::now() > by {
+            let since = format!("@{since}");
+            let all = Command::new("/usr/bin/journalctl")
+                .args(["-q", "--no-pager", "-o", "verbose", "--since", &since])
+                .output()
+                .unwrap();
+            let all = String::from_utf8_lossy(&all.stdout);
+            let sandyard: Vec<_> = all
+                .lines()
+                .filter(|line| line.contains("sandyard"))
+                .collect();
+            panic!("the journal has no line of the guard: {sandyard:#?}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let assumed = "This yard assumes that it acts after 20 seconds above 50 %.";
+    assert_eq!(journal_lines(since, assumed), 1);
+    owner.nothing_is_left();
 }
 
 #[test]

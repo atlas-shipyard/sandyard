@@ -1928,7 +1928,7 @@ fn a_yard_that_needs_a_later_version_is_only_seen_stopped_or_deleted_by_force() 
         "delete --dry-run",
     ];
     run("ls");
-    for (number, version) in [(9, "0.9"), (1002, "1.2")] {
+    for (number, version) in [(10, "0.10"), (1002, "1.2")] {
         needs(Some(number));
         wait();
         for words in refusing {

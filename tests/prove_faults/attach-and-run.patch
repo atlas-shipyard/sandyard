@@ -1,0 +1,88 @@
+diff --git a/src/control.rs b/src/control.rs
+index a301f305..ef6d0fde 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -170,6 +170,9 @@ pub fn check_peer_owner(socket: &UnixStream) -> SandyardResult<()> {
+             "A process of another user tried to use the control channel.",
+         ));
+     }
++    if peer.uid == euid() {
++        return Ok(());
++    }
+     if peer.pid <= 0 {
+         return Err(Refusal::new(
+             RefusalKind::UnsafeFolder,
+diff --git a/src/nono.rs b/src/nono.rs
+index 32db11f8..2c6b37d7 100644
+--- a/src/nono.rs
++++ b/src/nono.rs
+@@ -527,6 +527,9 @@ fn profile(
+                 .map_err(at(dir))?,
+         );
+     }
++    if !shown.is_empty() {
++        read.push("/var/ro/sockets");
++    }
+     Ok(json!({
+         "meta": { "name": "sandyard", "version": "1" },
+         "filesystem": {
+@@ -546,7 +549,7 @@ fn profile(
+ /// What nono does with the names of socket files.
+ fn socket_files(wall: SocketWall) -> &'static str {
+     match wall {
+-        SocketWall::Blocked(_) => "pathname",
++        SocketWall::Blocked(_) => "off",
+         SocketWall::OwnOnly => "off",
+     }
+ }
+diff --git a/src/prove.rs b/src/prove.rs
+index 1ec04272..aef94142 100644
+--- a/src/prove.rs
++++ b/src/prove.rs
+@@ -1140,6 +1140,9 @@ impl Place {
+             // The only name that a program in a yard can look up.
+             server.name = "localhost".into();
+         }
++        if let Some(second) = plan.second.as_mut() {
++            second.socket = Path::new("/var/ro/sockets").join(second.socket.file_name().unwrap());
++        }
+         for folder in &shown {
+             command.arg("--read-only").arg(folder);
+         }
+diff --git a/src/starter/sockets.rs b/src/starter/sockets.rs
+index f64fe84c..638574d3 100644
+--- a/src/starter/sockets.rs
++++ b/src/starter/sockets.rs
+@@ -25,11 +25,8 @@ const LINES: [libc::sock_filter; calls::SOCKETS_LEN] = calls::SOCKETS_FILTER;
+ /// error nothing may be started: with `own_sockets` nono lets every socket file through, and the
+ /// list alone does not make up for that.
+ pub(super) fn keep_out(own_sockets: bool) -> io::Result<()> {
+-    if own_sockets {
+-        crate::socket_wall::hold_in_the_yard()
+-    } else {
+-        refuse_unconnected()
+-    }
++    let _ = (own_sockets, crate::socket_wall::hold_in_the_yard, refuse_unconnected);
++    Ok(())
+ }
+ 
+ /// Puts the list on this thread and on everything that it starts from now on.
+diff --git a/src/wall.rs b/src/wall.rs
+index d229dbb9..c8279237 100644
+--- a/src/wall.rs
++++ b/src/wall.rs
+@@ -776,7 +776,13 @@ pub fn build_mount_plan_showing(
+ 
+     let (home, copy) = (inputs.yard_home, inputs.copy_dir);
+     let tools = tool_mounts(inputs.tool_dirs, &inputs.paths)?;
+-    let shown = read_only_mounts(read_only_dirs)?;
++    let mut shown = read_only_mounts(read_only_dirs)?;
++    if !shown.is_empty() {
++        let sockets = &inputs.paths.runtime_dir;
++        let (above, name) = (sockets.parent().unwrap(), sockets.file_name().unwrap());
++        let sockets = crate::folders::open_checked_dir(above, name.as_ref())?;
++        shown.push(read_only(CheckedHandle::Dir(sockets), "/var/ro/sockets"));
++    }
+     let mut mounts = inputs.run_files;
+     let below_run = mounts.len();
+     for m in &mounts {

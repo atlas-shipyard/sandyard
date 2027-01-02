@@ -1,0 +1,31 @@
+diff --git a/src/nono.rs b/src/nono.rs
+index 32db11f8..82db9663 100644
+--- a/src/nono.rs
++++ b/src/nono.rs
+@@ -546,7 +546,7 @@ fn profile(
+ /// What nono does with the names of socket files.
+ fn socket_files(wall: SocketWall) -> &'static str {
+     match wall {
+-        SocketWall::Blocked(_) => "pathname",
++        SocketWall::Blocked(_) => "off",
+         SocketWall::OwnOnly => "off",
+     }
+ }
+diff --git a/src/starter/sockets.rs b/src/starter/sockets.rs
+index f64fe84c..638574d3 100644
+--- a/src/starter/sockets.rs
++++ b/src/starter/sockets.rs
+@@ -25,11 +25,8 @@ const LINES: [libc::sock_filter; calls::SOCKETS_LEN] = calls::SOCKETS_FILTER;
+ /// error nothing may be started: with `own_sockets` nono lets every socket file through, and the
+ /// list alone does not make up for that.
+ pub(super) fn keep_out(own_sockets: bool) -> io::Result<()> {
+-    if own_sockets {
+-        crate::socket_wall::hold_in_the_yard()
+-    } else {
+-        refuse_unconnected()
+-    }
++    let _ = (own_sockets, crate::socket_wall::hold_in_the_yard, refuse_unconnected);
++    Ok(())
+ }
+ 
+ /// Puts the list on this thread and on everything that it starts from now on.

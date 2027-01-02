@@ -4334,3 +4334,165 @@ fn waited_for_attach_hint_commands_work_with_two_yards_from_outside_git() {
 
     owner.nothing_is_left();
 }
+
+/// `sandyard task` warns on stderr at every start when the agent program leads into another Git
+/// project with a yard, starts the yard as usual, and keeps stdout as one unchanged JSON report.
+#[test]
+fn a_task_with_a_program_in_another_project_warns_on_stderr_and_keeps_json() {
+    let Some(owner) = Owner::new() else { return };
+    let git_init = |dir: &Path| {
+        fs::create_dir_all(dir).unwrap();
+        let id = [
+            "-c",
+            "user.name=Owner",
+            "-c",
+            "user.email=owner@example.invalid",
+        ];
+        git(dir, &["init", "-q", "--template=", "-b", "main"]);
+        git(
+            dir,
+            &[&id[..], &["commit", "-q", "--allow-empty", "-m", "first"]].concat(),
+        );
+    };
+    let make_yard = |project: &Path, name: &str| {
+        let identity = sandyard::yards::identify_project(project).unwrap();
+        let id = sandyard::types::YardId::new(name).unwrap();
+        let (yard, lock) = sandyard::yards::acquire_yard(
+            &owner.paths(),
+            &identity,
+            Some(sandyard::types::PresetKind::Claude),
+            Some(&id),
+        )
+        .unwrap();
+        sandyard::yards::finalize_staging_yard(&yard).unwrap();
+        drop(lock);
+    };
+
+    let yard = owner.default_claude("exit 0");
+
+    let other = owner.base.join("other");
+    git_init(&other);
+    make_yard(&other, "other-yard");
+
+    let linked = owner.base.join("linked");
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    let outer = owner.base.join("outer");
+    let sub_origin = owner.base.join("sub-origin");
+    git_init(&outer);
+    git_init(&sub_origin);
+    let id = [
+        "-c",
+        "user.name=Owner",
+        "-c",
+        "user.email=owner@example.invalid",
+    ];
+    git(
+        &outer,
+        &[
+            &id[..],
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "-q",
+                "add",
+                sub_origin.to_str().unwrap(),
+                "sub",
+            ],
+        ]
+        .concat(),
+    );
+    git(&outer, &[&id[..], &["commit", "-q", "-m", "sub"]].concat());
+    make_yard(&outer, "outer-yard");
+    let sub = outer.join("sub");
+
+    let quiet = owner.base.join("quiet");
+    git_init(&quiet);
+
+    let expected = |program: &Path, project: &Path, listed: Option<&Path>| {
+        let mut text = format!(
+            "sandyard: warning: Claude Code starts from {program:?}, which leads into your \
+             project {project:?}. Agents work there too, and what you land there can change this \
+             program for your yards.\nTo avoid that, install Claude Code outside your projects."
+        );
+        if let Some(dir) = listed {
+            text += &format!(" If {dir:?} is in tool_dirs, take it out.");
+        }
+        text
+    };
+    let run_task = || {
+        let (code, out, err) = end(&mut task(&owner, "120s", &["claude", "--", "-p", "hi"]));
+        assert_eq!(code, Some(EXIT_WITHOUT_COMMITS), "{out}{err}");
+        let rep = parse_and_validate_single_report(&out);
+        assert_eq!(rep.end, TaskEnd::WithoutCommits);
+        (out, err)
+    };
+
+    // Control outside every project: valid JSON on stdout, no warning on stderr.
+    let (_, err) = run_task();
+    assert!(!err.contains("sandyard: warning:"), "{err}");
+
+    // Another project without any yard: no warning.
+    let quiet_bin = quiet.join("bin");
+    owner.program("quiet/bin/claude", "#!/bin/sh\nexit 0\n");
+    owner.rules(&format!("tool_dirs = [{quiet_bin:?}]\n"));
+    let (_, err) = run_task();
+    assert!(!err.contains("sandyard: warning:"), "{err}");
+
+    // Direct program in `other`: warns on stderr at both first and second start; stdout stays JSON.
+    let other_bin = other.join("bin");
+    let waits = "#!/bin/sh\ntouch ~/begun; until test -e ~/finish; do sleep 0.05; done\n";
+    let direct = owner.program("other/bin/claude", waits);
+    owner.rules(&format!("tool_dirs = [{other_bin:?}]\n"));
+    let want = expected(&direct, &other, Some(&other_bin));
+    for attempt in ["first start", "second start"] {
+        let [begun, finish] = ["begun", "finish"].map(|name| owner.home(&yard).join(name));
+        for old in [&begun, &finish] {
+            let _ = fs::remove_file(old);
+        }
+        let words = ["claude", "--", "-p", "hi"];
+        let mut caller = Caller::start(&mut task(&owner, "120s", &words));
+        until("the agent has begun", PATIENCE, || begun.exists());
+        // At the start, not after hours of work together with the report.
+        let err = Caller::text(&caller.err);
+        assert!(
+            err.contains(&want),
+            "{attempt}:\nwant:\n{want}\ngot:\n{err}"
+        );
+        fs::write(&finish, "").unwrap();
+        assert_eq!(caller.end().code(), Some(EXIT_WITHOUT_COMMITS), "{attempt}");
+        let report = parse_and_validate_single_report(&caller.said());
+        assert_eq!(report.end, TaskEnd::WithoutCommits, "{attempt}");
+        // Once in the whole task, so also not again with the report.
+        let err = Caller::text(&caller.err);
+        assert_eq!(err.matches(&want).count(), 1, "{attempt}:\n{err}");
+    }
+
+    // Linked worktree of `other`.
+    let linked_bin = linked.join("bin");
+    let in_linked = owner.program("linked/bin/claude", "#!/bin/sh\nexit 0\n");
+    owner.rules(&format!("tool_dirs = [{linked_bin:?}]\n"));
+    let want = expected(&in_linked, &linked, Some(&linked_bin));
+    let (_, err) = run_task();
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+
+    // Submodule inside `outer`.
+    let sub_bin = sub.join("bin");
+    let in_sub = owner.program("outer/sub/bin/claude", "#!/bin/sh\nexit 0\n");
+    owner.rules(&format!("tool_dirs = [{sub_bin:?}]\n"));
+    let want = expected(&in_sub, &outer, Some(&sub_bin));
+    let (_, err) = run_task();
+    assert!(err.contains(&want), "want:\n{want}\ngot:\n{err}");
+
+    owner.nothing_is_left();
+}
