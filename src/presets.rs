@@ -74,6 +74,22 @@ pub fn get_preset(kind: PresetKind) -> SandyardResult<PresetSpec> {
     }
 }
 
+/// Returns specifications for every built-in preset, in a fixed order.
+pub(crate) fn all_presets() -> SandyardResult<Vec<PresetSpec>> {
+    const KINDS: [PresetKind; 4] = [
+        PresetKind::Claude,
+        PresetKind::Codex,
+        PresetKind::Grok,
+        PresetKind::Omp,
+    ];
+    for kind in KINDS {
+        match kind {
+            PresetKind::Claude | PresetKind::Codex | PresetKind::Grok | PresetKind::Omp => {}
+        }
+    }
+    KINDS.into_iter().map(get_preset).collect()
+}
+
 /// What the preset accepts in the owner's name. The start message must show this text.
 pub fn accepted_for_the_owner(kind: PresetKind) -> Option<&'static str> {
     match kind {
@@ -131,7 +147,7 @@ pub fn key_route_env(
         // `env_http_headers`.
         PresetKind::Codex => Ok(Vec::new()),
         PresetKind::Grok => grok::key_route_env(url, header, placeholder),
-        PresetKind::Omp => Ok(Vec::new()),
+        PresetKind::Omp => omp::key_route_env(header).map(|()| Vec::new()),
     }
 }
 
@@ -880,8 +896,13 @@ fn advice(help: Help, agent: &str, name: &str, tool_dirs: &[CheckedDir], owner: 
         shown_path(&owner.paths.config_file)
     );
     match help {
-        Help::Admit { dirs, way } => admit(&dirs, &way, tool_dirs, owner)
-            .unwrap_or_else(|e| format!("{}. {install}", e.message)),
+        // A folder that no yard may show has its own repair, and `tool_dirs` is none.
+        Help::Admit { dirs, way } => {
+            admit(&dirs, &way, tool_dirs, owner).unwrap_or_else(|e| match e.hint {
+                Some(repair) => format!("{}. {repair}", e.message),
+                None => format!("{}. {install}", e.message),
+            })
+        }
         Help::Ask(command) => format!(
             "Run `{command}` outside the yard, and list the folder of the program that it names \
              in tool_dirs."
@@ -994,7 +1015,16 @@ fn run_by(file: &Path, shown: &[PathBuf]) -> Option<(String, Result<Walked, Prob
     // A full path replaces the folder in front of it.
     let places = SYSTEM_BIN_DIRS.map(|dir| Path::new(dir).join(&name));
     let found = places.iter().find_map(|path| walk(path, shown).transpose());
-    let found = found.unwrap_or_else(|| Err(problem("the yard does not have", Help::Install)));
+    // A yard looks for a name without a path in these folders alone, whatever `tool_dirs` has.
+    let install = match is_plain_env_line(file) {
+        false => Help::Install,
+        true => Help::Say(format!(
+            "Install `{}` so that it is in /usr/bin, /usr/local/bin or /bin, where a yard looks \
+             for the program of a script, or install a build of the agent that is one program.",
+            escape_control_chars(&name, false)
+        )),
+    };
+    let found = found.unwrap_or_else(|| Err(problem("the yard does not have", install)));
     Some((name, found))
 }
 
@@ -1391,20 +1421,39 @@ fn split_shebang_words(line: &str) -> Vec<String> {
 }
 
 /// The program that a script names in its first line. With `env`, this is the name after it.
+/// The program that runs the script `file`, as 0.9 read it: the first word of the first line, or,
+/// after `env`, the first word that is no option and no variable.
 fn interpreter(file: &Path) -> Option<String> {
-    let mut start = Vec::new();
-    // Linux itself reads as much.
-    let mut file = File::open(file).ok()?.take(256);
-    file.read_to_end(&mut start).ok()?;
-    let line = start.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
-    let line = String::from_utf8_lossy(line);
-    let mut words = line.split_whitespace();
+    let words = first_line_words(file)?;
+    let mut words = words.iter();
     let program = words.next()?;
     let name = match program.ends_with("/env") {
         true => words.find(|word| !word.starts_with('-') && !word.contains('=')),
         false => None,
     };
     Some(name.unwrap_or(program).to_owned())
+}
+
+/// The words of the first line of the script `file`, split at blanks.
+fn first_line_words(file: &Path) -> Option<Vec<String>> {
+    let mut start = Vec::new();
+    // Linux itself reads as much.
+    let mut file = File::open(file).ok()?.take(256);
+    file.read_to_end(&mut start).ok()?;
+    let line = start.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(line);
+    Some(line.split_whitespace().map(str::to_owned).collect())
+}
+
+/// Whether the first line of `file` is `env` and one name without a path, as
+/// `#!/usr/bin/env node`. Only then is it sure that a yard looks for it in the system folders.
+fn is_plain_env_line(file: &Path) -> bool {
+    first_line_words(file).is_some_and(|words| {
+        matches!(&words[..], [env, name]
+            if env.ends_with("/env")
+                && !name.starts_with('-')
+                && !name.contains(['=', '/']))
+    })
 }
 
 #[cfg(test)]
@@ -1456,5 +1505,96 @@ mod tests {
             assert_eq!(found, Some(*entry));
             assert!(!PASSED_MODEL_COMBINATIONS[..at].contains(entry));
         }
+    }
+
+    /// A script whose `env` line names a program that the system folders do not have names that
+    /// program, and does not send the owner to `tool_dirs`: a yard looks for it in the system
+    /// folders alone. Options of `env` are read as `env` reads them.
+    #[test]
+    fn a_script_for_a_missing_program_names_that_program_and_reads_env_options() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let base = tempfile::tempdir_in(&target).unwrap();
+        let home = fs::canonicalize(base.path()).unwrap();
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let agent = bin.join("claude");
+        fs::write(&agent, "#!/usr/bin/env nonexistent-node-xyz\n").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = SandyardPaths::with_base(&home.join("sandyard-state"));
+        let var = |name: &str| (name == "HOME").then(|| home.clone().into());
+        let owner = crate::tools::Owner::new(&home, var, &paths).unwrap();
+        let tool_dirs =
+            crate::tools::validate_tool_dirs(std::slice::from_ref(&bin), &owner).unwrap();
+        let preset = get_preset(PresetKind::Claude).unwrap();
+        let err = find_agent_program(&preset, &tool_dirs, &owner, None).unwrap_err();
+        let hint = err.hint.as_deref().unwrap_or("");
+        assert!(
+            err.message
+                .contains("a script for \"nonexistent-node-xyz\""),
+            "{}",
+            err.message
+        );
+        assert!(hint.contains("`nonexistent-node-xyz`"), "{hint}");
+        assert!(!hint.contains("tool_dirs"), "{hint}");
+
+        // Every line is read as 0.9 reads it, so that a script that starts there starts here.
+        for (line, program) in [
+            ("#!/usr/bin/env -S -- NAME=1 sh\n", "sh"),
+            ("#!/usr/bin/env -S node --flag\n", "node"),
+            ("#!/usr/bin/env -u NODE_OPTIONS node\n", "NODE_OPTIONS"),
+            ("#!/usr/bin/env NAME=1 node\n", "node"),
+            ("#!/usr/bin/env node\n", "node"),
+            ("#!/bin/sh -e\n", "/bin/sh"),
+        ] {
+            let script = bin.join("env-flag");
+            fs::write(&script, line).unwrap();
+            assert_eq!(interpreter(&script).as_deref(), Some(program), "{line:?}");
+        }
+
+        // Only a line with `env` and one name gets the hint with that name. Every other one
+        // keeps the hint of 0.9.
+        // A name with a slash is a path, which `env` starts as it is, so it is no plain line.
+        for line in [
+            "#!/usr/bin/env -S nonexistent-node-xyz --flag\n",
+            "#!/usr/bin/env /opt/no-such-script-engine\n",
+        ] {
+            fs::write(&agent, line).unwrap();
+            let err = find_agent_program(&preset, &tool_dirs, &owner, None).unwrap_err();
+            let hint = err.hint.as_deref().unwrap_or("");
+            assert!(
+                hint.starts_with("Install Claude Code so that `claude`"),
+                "{line:?}: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_agent_in_a_folder_that_no_yard_shows_keeps_the_reason_of_that_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let base = tempfile::tempdir_in(&target).unwrap();
+        let home = fs::canonicalize(base.path()).unwrap();
+        let dir = home.join(".claude/local");
+        fs::create_dir_all(&dir).unwrap();
+        let agent = dir.join("claude");
+        fs::write(&agent, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = SandyardPaths::with_base(&home.join("sandyard-state"));
+        let var = |name: &str| (name == "HOME").then(|| home.clone().into());
+        let owner = crate::tools::Owner::new(&home, var, &paths).unwrap();
+        let preset = get_preset(PresetKind::Claude).unwrap();
+        let search = std::ffi::OsString::from(&dir);
+        let err = find_agent_program(&preset, &[], &owner, Some(&search)).unwrap_err();
+        let hint = err.hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("Keys and sign-ins can lie there.")
+                && !hint.contains("put that folder in `tool_dirs`"),
+            "disallowed agent folder should keep no_tool_folder's hint and not tell the user to \
+             put that folder in tool_dirs:\nmessage={}\nhint={hint}",
+            err.message
+        );
     }
 }

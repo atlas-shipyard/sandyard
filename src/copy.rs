@@ -25,6 +25,8 @@ const LONG: Duration = Duration::from_secs(30 * 60);
 const MAX_LINES: usize = 200;
 /// With more files of one kind than this, a folder becomes one line.
 const MAX_IN_FOLDER: usize = 10;
+/// The kind of a changed file with the Git LFS filter, see [`with_git_lfs`].
+const LFS_CHANGED: &str = "changed-lfs";
 const MAX_NAME: usize = 300;
 /// What a longer path keeps of its folders. The file name has at most 255 bytes on a disk, and
 /// stays complete even when each of them becomes `\xff`.
@@ -341,21 +343,93 @@ pub(crate) fn left_out(place: &RecordedPlace) -> SandyardResult<Vec<String>> {
         ])
         .args(["--ignore-submodules=all", "--untracked-files=normal"])
         .read()?;
-    Ok(left_out_lines(&found))
+    Ok(left_out_lines(&found, &with_git_lfs(place, &found)?))
+}
+
+/// The files that differ from the last commit only in the folder and that have the Git LFS filter.
+/// Sandyard's Git runs no filter, so it compares such a file with its pointer and calls it changed,
+/// also when `git status` with Git LFS does not. Whether it is, is not looked at: a file is
+/// neither read nor hashed.
+fn with_git_lfs(place: &RecordedPlace, found: &[u8]) -> SandyardResult<BTreeSet<Vec<u8>>> {
+    let input: Vec<u8> = found
+        .split(|b| *b == 0)
+        .filter(|e| e.len() > 3 && e.starts_with(b" M "))
+        .flat_map(|e| e[3..].iter().copied().chain([0]))
+        .collect();
+    if input.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let answer = SafeGit::owner(place)
+        .args(["check-attr", "-z", "--stdin", "--cached", "filter"])
+        .input(Input::Bytes(input))
+        .read()?;
+    // Three parts for each file: its name, `filter` and the value.
+    let parts: Vec<&[u8]> = answer.split(|b| *b == 0).collect();
+    let lfs: BTreeSet<&[u8]> = parts
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|[_, _, value]| *value == b"lfs")
+        .map(|[name, _, _]| *name)
+        .collect();
+    if lfs.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // A file whose kind or executable bit is not that of the last commit has a change that Git
+    // shows too. It gets no mark. The index is that of the last commit for these files.
+    let tree = SafeGit::owner(place)
+        .args(["ls-tree", "-r", "-z", "--full-tree", "HEAD"])
+        .read()?;
+    let folder = crate::folders::anchor(&place.worktree)?;
+    let mut marked = BTreeSet::new();
+    for entry in tree.split(|b| *b == 0) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let (head, name) = (&entry[..tab], &entry[tab + 1..]);
+        if !lfs.contains(name) {
+            continue;
+        }
+        let executable = match head.split(|b| *b == b' ').next() {
+            Some(b"100644") => false,
+            Some(b"100755") => true,
+            _ => continue,
+        };
+        let found = crate::folders::child(&folder, Path::new(OsStr::from_bytes(name)));
+        let Ok(meta) = found.and_then(|file| file.metadata()) else {
+            continue;
+        };
+        use std::os::unix::fs::PermissionsExt;
+        if meta.is_file() && (meta.permissions().mode() & 0o100 != 0) == executable {
+            marked.insert(name.to_vec());
+        }
+    }
+    Ok(marked)
 }
 
 /// Turns the output of `git status -z` into lines: first each file with the name of a secret, and
 /// then all others. Both parts are in the order of Git: changed, new, ignored.
-fn left_out_lines(found: &[u8]) -> Vec<String> {
+fn left_out_lines(found: &[u8], lfs: &BTreeSet<Vec<u8>>) -> Vec<String> {
     // Two letters, a space and the name. Whole folders end with a slash.
-    let entries = found.split(|b| *b == 0).filter(|e| e.len() > 3);
-    let entries = entries.map(|entry| {
+    let entries: Vec<&[u8]> = found.split(|b| *b == 0).filter(|e| e.len() > 3).collect();
+    // What the index no longer has is still in the last commit, and Git names it twice then.
+    let taken_out: BTreeSet<&[u8]> = entries
+        .iter()
+        .filter(|e| e[0] == b'D')
+        .map(|e| &e[3..])
+        .collect();
+    // `new` and `ignored` are what the last commit does not have, as for `sandyard admit`.
+    let entries = entries.into_iter().filter_map(|entry| {
+        let name = &entry[3..];
         let kind = match &entry[..2] {
+            b"??" | b"!!" if taken_out.contains(name) => return None,
             b"??" => "new",
             b"!!" => "ignored",
+            [b'A', y] if *y != b'D' => "new",
+            _ if lfs.contains(name) => LFS_CHANGED,
             _ => "changed",
         };
-        (kind, &entry[3..])
+        Some((kind, name))
     });
     let (secret, others): (Vec<_>, Vec<_>) = entries.partition(|(_, name)| is_secret(name));
 
@@ -364,20 +438,48 @@ fn left_out_lines(found: &[u8]) -> Vec<String> {
         *count.entry((*kind, split_path(name).0)).or_insert(0) += 1;
     }
     let mut shown = BTreeSet::new();
-    let line = |kind: &str, name: &[u8]| format!("{kind} \"{}\"", show_path(name));
+    let line = |kind: &str, name: &[u8], entries: Option<usize>| {
+        let (word, mark) = match kind {
+            LFS_CHANGED => ("changed", Some("Git LFS")),
+            _ => (kind, None),
+        };
+        let more = match (mark, entries) {
+            (Some(mark), Some(n)) => format!(" ({mark}, {n} entries)"),
+            (Some(mark), None) => format!(" ({mark})"),
+            (None, Some(n)) => format!(" ({n} entries)"),
+            (None, None) => String::new(),
+        };
+        format!("{word} \"{}\"{more}", show_path(name))
+    };
     let rest = others.iter().filter_map(|(kind, name)| {
         let folder = split_path(name).0;
         match count[&(*kind, folder)] {
             many if many > MAX_IN_FOLDER && !folder.is_empty() => {
                 let first = shown.insert((*kind, folder));
-                first.then(|| format!("{} ({many} entries)", line(kind, folder)))
+                first.then(|| line(kind, folder, Some(many)))
             }
-            _ => Some(line(kind, name)),
+            _ => Some(line(kind, name, None)),
         }
     });
     let mut rest: Vec<_> = rest.collect();
+    // The shortening line says when all that it leaves out is changed: such a file cannot be
+    // admitted, see [`start_message`].
+    let all_changed = |from: usize| {
+        rest.get(from..)
+            .unwrap_or_default()
+            .iter()
+            .all(|line| line.starts_with("changed "))
+    };
+    let shortened = rest.len() > MAX_LINES;
+    let only_changed_left_out = shortened && all_changed(MAX_LINES - 1);
     shorten(&mut rest);
-    let mut lines: Vec<_> = secret.iter().map(|(kind, name)| line(kind, name)).collect();
+    if let Some(last) = rest.last_mut().filter(|_| only_changed_left_out) {
+        last.push_str(" changed");
+    }
+    let mut lines: Vec<_> = secret
+        .iter()
+        .map(|(kind, name)| line(kind, name, None))
+        .collect();
     lines.append(&mut rest);
     lines
 }
@@ -559,7 +661,12 @@ pub fn start_message(
         "Not committed, so the agent does not get:",
         &missing,
     );
-    if !missing.is_empty() {
+    // `admit` takes no file that Git tracks, and the last line can stand for more files.
+    let untracked = |line: &String| {
+        !line.starts_with("changed ")
+            && !(line.starts_with("and ") && line.ends_with(" more changed"))
+    };
+    if missing.iter().any(untracked) {
         let admit = here("sandyard admit FILE");
         let _ = writeln!(
             text,
@@ -608,6 +715,7 @@ mod tests {
                 .map(|e| format!("{e}\0"))
                 .collect::<String>()
                 .as_bytes(),
+            &BTreeSet::new(),
         )
     }
 
@@ -638,6 +746,35 @@ mod tests {
         assert_eq!(
             lines(&top[..MAX_LINES]).last().unwrap(),
             "ignored \"00199\""
+        );
+    }
+
+    /// What the last commit has is `changed`, and only what it does not have is `new` or
+    /// `ignored`, since `sandyard admit` takes only such a file: a new file in the index is `new`,
+    /// and a file taken out of the index but still in the last commit is `changed`, once.
+    #[test]
+    fn a_file_is_new_by_the_last_commit_and_not_by_the_index() {
+        let found = [
+            "A  staged.txt",
+            "AM staged-changed.txt",
+            "D  old.txt",
+            "?? old.txt",
+            "D  old.log",
+            "!! old.log",
+            " M plain.txt",
+            "?? other.txt",
+        ];
+        let found: Vec<String> = found.iter().map(|e| (*e).to_owned()).collect();
+        assert_eq!(
+            lines(&found),
+            [
+                "new \"staged.txt\"",
+                "new \"staged-changed.txt\"",
+                "changed \"old.txt\"",
+                "changed \"old.log\"",
+                "changed \"plain.txt\"",
+                "new \"other.txt\"",
+            ]
         );
     }
 
@@ -845,5 +982,194 @@ mod tests {
                 "\"server.key\" (only in an older commit)",
             ]
         );
+    }
+
+    /// A clone whose Git LFS files are in place: Git with the filter calls it clean, and Sandyard's
+    /// Git, which runs no filter, calls each such file changed. It stays in the list, marked as a
+    /// Git LFS file, and the start says why and that nothing is to do. `admit` is offered only
+    /// for a file that Git does not track, also when the list is shortened. The controls: a
+    /// changed ordinary file has no mark, and a new file brings the offer back.
+    #[test]
+    fn a_git_lfs_file_is_named_as_such_and_admit_only_for_a_file_that_git_does_not_track() {
+        use std::os::unix::fs::PermissionsExt;
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let base = tempfile::tempdir_in(&target).unwrap();
+        let root = fs::canonicalize(base.path()).unwrap();
+        let (home, store) = (root.join("home"), root.join("store"));
+        let (origin, cloned) = (root.join("origin"), root.join("cloned"));
+        for dir in [&home, &store, &origin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        // A filter in the form of Git LFS: the pointer names the SHA-256 and the size.
+        let script = |name: &str, body: String| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\nset -e\n{body}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let store_text = store.to_str().unwrap();
+        let clean = script(
+            "clean",
+            format!(
+                "t=\"{store_text}/incoming\"\ncat >\"$t\"\n\
+                 o=$(sha256sum \"$t\" | cut -d' ' -f1)\ns=$(wc -c <\"$t\")\n\
+                 mv \"$t\" \"{store_text}/$o\"\n\
+                 printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize %s\\n' \
+                 \"$o\" $s\n"
+            ),
+        );
+        let smudge = script(
+            "smudge",
+            format!("o=$(sed -n 's/^oid sha256://p')\ncat \"{store_text}/$o\"\n"),
+        );
+        let filters = [
+            format!("filter.lfs.clean={clean}"),
+            format!("filter.lfs.smudge={smudge}"),
+            "filter.lfs.required=true".to_owned(),
+        ];
+        let git = |cwd: &Path, args: &[&str]| {
+            use crate::handover::fixtures::{git_program, test_git};
+            let mut command = test_git::git_command_with(cwd, &git_program());
+            // The control must not refresh the index, which would hide what is looked at.
+            command.env("HOME", &home).env("GIT_OPTIONAL_LOCKS", "0");
+            for filter in &filters {
+                command.args(["-c", filter]);
+            }
+            let out = command.args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "`git` {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "user.name", "Test"]);
+        git(&origin, &["config", "user.email", "test@example.invalid"]);
+        fs::write(
+            origin.join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        fs::write(origin.join("data.bin"), "real binary payload\n").unwrap();
+        fs::write(origin.join("other.bin"), "another payload\n").unwrap();
+        fs::write(origin.join("plain.txt"), "plain\n").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-q", "-m", "add lfs files"]);
+        git(&root, &["clone", "-q", "origin", "cloned"]);
+        for filter in &filters {
+            let (key, value) = filter.split_once('=').unwrap();
+            git(&cloned, &["config", key, value]);
+        }
+        // Each file was written after the index, as after `git lfs pull`, so Git looks again.
+        let later = SystemTime::now() + Duration::from_secs(5);
+        for name in ["data.bin", "other.bin"] {
+            let file = fs::OpenOptions::new()
+                .append(true)
+                .open(cloned.join(name))
+                .unwrap();
+            file.set_modified(later).unwrap();
+        }
+        assert_eq!(
+            git(&cloned, &["status", "--porcelain=v1"]),
+            "",
+            "the control"
+        );
+
+        let look = |label: &str| {
+            let project = crate::yards::identify_project(&cloned).unwrap();
+            let state = root.join(format!("state-{label}"));
+            fs::create_dir(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+            let meta = create_initial_copy(&project, &state.join("copy"), &state.join("meta.json"))
+                .unwrap();
+            let message = start_message(&project, &meta, &[]);
+            (meta.uncommitted_excluded, message)
+        };
+        let (left, message) = look("clean");
+        assert_eq!(
+            left,
+            [
+                "changed \"data.bin\" (Git LFS)",
+                "changed \"other.bin\" (Git LFS)"
+            ],
+            "{message}"
+        );
+        // Only the mark: no sentence about such files, which could not be short and true for
+        // every file that has the filter.
+        assert!(!message.contains("Sandyard runs no Git LFS"), "{message}");
+        assert!(!message.contains("nothing to do"), "{message}");
+        assert!(!message.contains("sandyard admit FILE"), "{message}");
+        assert!(message.contains("The project uses Git LFS."), "{message}");
+
+        // A changed executable bit is a change that Git shows too: the file has no mark. Without
+        // any marked file there is no note.
+        let mode = |name: &str, bits: u32| {
+            fs::set_permissions(cloned.join(name), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode("data.bin", 0o755);
+        let (left, message) = look("mode");
+        assert_eq!(
+            left,
+            ["changed \"data.bin\"", "changed \"other.bin\" (Git LFS)"],
+            "{message}"
+        );
+        mode("other.bin", 0o755);
+        let (left, message) = look("modes");
+        assert_eq!(
+            left,
+            ["changed \"data.bin\"", "changed \"other.bin\""],
+            "{message}"
+        );
+        assert!(!message.contains("Sandyard runs no Git LFS"), "{message}");
+        for name in ["data.bin", "other.bin"] {
+            mode(name, 0o644);
+        }
+
+        // A changed ordinary file has no mark, and it cannot be admitted: it is committed.
+        fs::write(cloned.join("plain.txt"), "changed\n").unwrap();
+        let (left, message) = look("changed");
+        assert_eq!(left[2], "changed \"plain.txt\"", "{message}");
+        assert!(!message.contains("sandyard admit FILE"), "{message}");
+
+        // Also behind the line that shortens a long list.
+        for n in 0..MAX_LINES {
+            fs::write(cloned.join(format!("many-{n:03}.txt")), "one\n").unwrap();
+        }
+        git(&cloned, &["add", "."]);
+        git(
+            &cloned,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ]
+            .into_iter()
+            .chain(["commit", "-q", "-m", "many"])
+            .collect::<Vec<_>>(),
+        );
+        for n in 0..MAX_LINES {
+            fs::write(cloned.join(format!("many-{n:03}.txt")), "two\n").unwrap();
+        }
+        let (left, message) = look("many");
+        assert_eq!(left.len(), MAX_LINES, "{message}");
+        let last = left.last().unwrap();
+        assert!(
+            last.starts_with("and ") && last.ends_with(" more changed"),
+            "{message}"
+        );
+        assert!(!message.contains("sandyard admit FILE"), "{message}");
+
+        // A new file brings the offer back, also when only the shortening line stands for it.
+        fs::write(cloned.join("zz-new.txt"), "new\n").unwrap();
+        let (left, message) = look("new");
+        let last = left.last().unwrap();
+        assert!(
+            last.starts_with("and ") && last.ends_with(" more"),
+            "{message}"
+        );
+        assert!(!message.contains("zz-new"), "{message}");
+        assert!(message.contains("sandyard admit FILE"), "{message}");
     }
 }

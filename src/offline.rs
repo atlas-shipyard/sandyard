@@ -783,6 +783,11 @@ struct More {
     from_base: Vec<Vec<u8>>,
 }
 
+/// Whether this value, as the answer of a job, fits into a reply, with room for the words around it.
+pub(crate) fn fits_a_reply(value: &impl serde::Serialize) -> bool {
+    encode(value, REPLY - 1024).is_ok()
+}
+
 fn encode(value: &impl serde::Serialize, limit: u64) -> SandyardResult<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(invalid)?;
     if bytes.len() as u64 > limit {
@@ -1265,18 +1270,46 @@ pub(crate) fn waiting(
 }
 
 /// The work facts for [`crate::task::report`], counted from `query.start_commit` for `query.run_id`.
-/// Prints nothing to stderr.
+/// It says on stderr only the fixed sentences of a wait. The task holds its [`terminal::StopLine`]
+/// until its report is out. `asked_by_the_end` is how many requests to stop had come when the run
+/// gave back control; a later one ends this look, see [`task_answer`].
 pub(crate) fn task_facts(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
     query: TaskQuery,
+    asked_by_the_end: u64,
 ) -> SandyardResult<crate::task::report::TaskWorkFacts> {
     let more = More {
         task: Some(query),
         ..More::default()
     };
-    call_about(Job::TaskFacts, paths, yard, project, more)
+    // Before the look begins, so that none of its moments goes unheard.
+    ASKED_BY_THE_END.store(asked_by_the_end, Ordering::SeqCst);
+    let answer = in_a_thread_with(Job::TaskFacts, paths, yard, project, more);
+    task_answer(&answer, asked_by_the_end)
+}
+
+/// How many requests to stop had come when the run of a task gave back control.
+static ASKED_BY_THE_END: AtomicU64 = AtomicU64::new(0);
+
+/// The answer of the look after a task. A request to stop that came before `asked_by_the_end`, as
+/// the Ctrl-C that stopped the run, ends nothing more. Every later one ends the look at once, also
+/// one that came before this wait began, and then there is no answer.
+fn task_answer<T>(
+    answer: &Receiver<SandyardResult<T>>,
+    asked_by_the_end: u64,
+) -> SandyardResult<T> {
+    ASKED_BY_THE_END.store(asked_by_the_end, Ordering::SeqCst);
+    let asked_again = || {
+        terminal::StopLine::times_asked() > ASKED_BY_THE_END.load(Ordering::SeqCst)
+            || terminal::asked_to_end().is_err()
+    };
+    let (answer, stopped) = stop_when(answer, asked_again);
+    match stopped {
+        true => Err(invalid("The look at the work was stopped.")),
+        false => answer.unwrap_or_else(no_answer),
+    }
 }
 
 /// Looks into every copy of the yard, and ends after this time. Nothing is changed.
@@ -1289,24 +1322,64 @@ pub(crate) fn look(
     call(Job::Look { seconds }, paths, yard, project)
 }
 
-/// Duplicates one copy of the yard into a new checkpoint folder inside the offline service.
+/// Duplicates one copy of the yard into a new checkpoint folder inside the offline service. The first
+/// Ctrl-C waits for the service to end and for the cleanup, as for `diff`, and a second one ends the
+/// command at once. After a whole answer the caller says what is done, and only then ends the command
+/// with [`terminal::end_if_asked`].
 pub(crate) fn checkpoint(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
 ) -> SandyardResult<String> {
-    call(Job::Checkpoint, paths, yard, project)
+    to_the_end(
+        crate::checkpoint::Action::Checkpoint,
+        yard,
+        &mut io::stderr(),
+        || in_a_thread(Job::Checkpoint, paths, yard, project),
+    )
 }
 
 /// Duplicates a checkpoint of one copy into a fresh folder and swaps it in: the one with this number, or
-/// the newest.
+/// the newest. Ctrl-C as for [`checkpoint`].
 pub(crate) fn undo(
     paths: &SandyardPaths,
     yard: &YardId,
     project: &Path,
     asked: Option<u64>,
 ) -> SandyardResult<crate::checkpoint::Undone> {
-    call(Job::Undo { asked }, paths, yard, project)
+    to_the_end(
+        crate::checkpoint::Action::Undo,
+        yard,
+        &mut io::stderr(),
+        || in_a_thread(Job::Undo { asked }, paths, yard, project),
+    )
+}
+
+/// Waits for the answer while Ctrl-C, `SIGTERM` and `SIGHUP` only ask the service to end. When it was asked
+/// to end and the answer is not whole, the owner reads that nobody can confirm what it has done, and the
+/// command ends.
+fn to_the_end<T>(
+    action: crate::checkpoint::Action,
+    yard: &YardId,
+    err_out: &mut impl Write,
+    ask: impl FnOnce() -> Receiver<SandyardResult<T>>,
+) -> SandyardResult<T> {
+    let late = terminal::LateEnd::hold();
+    let answer = ask();
+    let (answer, _) = stop_when(&answer, || terminal::asked_to_end().is_err());
+    drop(late);
+    match answer {
+        Some(Ok(done)) => Ok(done),
+        answer => {
+            if terminal::asked_to_end().is_err() {
+                // `None`: the wait has ended before the service and its cleanup.
+                let said = crate::checkpoint::stopped(action, yard, answer.is_some());
+                let _ = writeln!(err_out, "{said}");
+                terminal::end_if_asked();
+            }
+            answer.unwrap_or_else(no_answer)
+        }
+    }
 }
 
 /// Removes the yard of a run that has ended, unless something in it speaks against it. After an error
@@ -2036,8 +2109,7 @@ fn call_about<T: serde::de::DeserializeOwned>(
     if let Some(problem) = crate::setup::installation_problem() {
         return Err(problem);
     }
-    let runtime_dir =
-        env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| invalid("No user runtime directory."))?;
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR").ok_or_else(no_runtime_dir)?;
     let exe = env::current_exe().map_err(invalid)?;
     let program = crate::service::executable(&exe)?;
     let (slots, max_wait, _measure) = queue_settings(paths);
@@ -2049,7 +2121,6 @@ fn call_about<T: serde::de::DeserializeOwned>(
         _ => (unit(), max_wait),
     };
     let slots_folder = slots_dir()?;
-    let quiet = job == Job::TaskFacts;
     #[cfg(debug_assertions)]
     let queued_at = Instant::now();
     call_about_in(
@@ -2061,11 +2132,7 @@ fn call_about<T: serde::de::DeserializeOwned>(
             waited: &WAITED_NANOS,
         },
         stop_waiting,
-        move || {
-            if !quiet {
-                tell_waiting_once();
-            }
-        },
+        tell_waiting_once,
         || {
             // Measure the actual wait independently of the counter that limits it.
             #[cfg(debug_assertions)]
@@ -2105,10 +2172,8 @@ fn call_about<T: serde::de::DeserializeOwned>(
                 .flatten();
             let command = systemd_run_command(&unit, &limits, &runtime_dir, program);
             ask_service(command, &request, job, &mut |line| {
-                if !quiet {
-                    // Nobody may hear it any more, and `eprintln!` would panic.
-                    let _ = writeln!(io::stderr(), "{line}");
-                }
+                // Nobody may hear it any more, and `eprintln!` would panic.
+                let _ = writeln!(io::stderr(), "{line}");
             })
             .map(|res| (before, res))
         },
@@ -2125,19 +2190,8 @@ fn call_about<T: serde::de::DeserializeOwned>(
                     _ => "The offline yard, in which Git reads the agent's copy,",
                 };
                 let runtime = Some(Path::new(&runtime_dir));
-                let too_long = service::too_long_for_a_socket(&text, runtime, 0);
-                let mut refusal = invalid(format!("{what} {end}")).with_hint(match job {
-                    _ if let Some(hint) = too_long => hint,
-                    // `diff` has more time, and the run is over.
-                    Job::Report => format!(
-                        "To see the work in the yard: {}",
-                        printed::here("sandyard diff")
-                    ),
-                    _ => {
-                        "Try again. `sandyard check` says whether the walls work on this computer."
-                            .into()
-                    }
-                });
+                let mut refusal =
+                    invalid(format!("{what} {end}")).with_hint(what_helps(job, &text, runtime));
                 // Only these answers tell a limit of time apart from an error.
                 if matches!(
                     job,
@@ -2151,6 +2205,27 @@ fn call_about<T: serde::de::DeserializeOwned>(
         },
         |e| not_started(job, e),
     )
+}
+
+/// The refusal when the folder for the sockets of the user is not set, as after `su` or `sudo`. Its
+/// hint is the one that every other command gives for that cause.
+fn no_runtime_dir() -> Refusal {
+    invalid("No user runtime directory.").with_hint(service::NO_USER_SESSION)
+}
+
+/// What the owner can do after the service has failed and said `text`: first what helps for a cause
+/// that the systemd of the user names, in the words of every other command, then what helps after
+/// this `job`.
+fn what_helps(job: Job, text: &str, runtime: Option<&Path>) -> String {
+    match job {
+        _ if let Some(hint) = service::what_helps(text, runtime) => hint,
+        // `diff` has more time, and the run is over.
+        Job::Report => format!(
+            "To see the work in the yard: {}",
+            printed::here("sandyard diff")
+        ),
+        _ => "Try again. `sandyard check` says whether the walls work on this computer.".into(),
+    }
 }
 
 /// An error before the service has been started, or when `systemd-run` could not be started. Only
@@ -2405,7 +2480,7 @@ mod tests {
             .review_repo_dir
             .with_file_name(".handover-yard-1");
         let (paths, project) = (&case.paths, &case.project.worktree_root);
-        drop(case.lock);
+        crate::yards::tests::release(case.lock);
         let answer = |job, is_success, reply: &str| {
             let reply = Ok(reply.as_bytes().to_vec());
             whole_answer::<u32>(
@@ -2545,11 +2620,174 @@ mod tests {
         let paths = crate::types::SandyardPaths::with_base(dir.path());
         let yard = crate::types::YardId::new("test").unwrap();
         let problem = super::result(&paths, &yard, dir.path(), None).unwrap_err();
-        let expected = crate::setup::installation_problem()
-            .unwrap_or_else(|| invalid("No user runtime directory."));
+        let expected = crate::setup::installation_problem().unwrap_or_else(super::no_runtime_dir);
         assert_eq!(problem, expected);
         assert!(!blocked(), "SIGINT stayed blocked after result");
         println!("checked the mask");
+    }
+
+    /// Ctrl-C, or the end of the terminal, during `checkpoint` or `undo` waits for the service and says
+    /// what is known of it. Each case runs in a process of its own, which the signal ends. The service is a
+    /// thread here, which sees the Ctrl-C and then answers, fails in the queue, exchanges the folder of the
+    /// copy, or never ends.
+    #[test]
+    fn a_ctrl_c_in_checkpoint_or_undo_waits_for_the_end_and_says_what_is_done() {
+        use crate::checkpoint::Action;
+        use std::os::unix::process::ExitStatusExt;
+        const INNER: &str = "SANDYARD_TEST_UNDO_INTERRUPT";
+        let name = "offline::tests::a_ctrl_c_in_checkpoint_or_undo_waits_for_the_end_and_says_what_is_done";
+        let Some(case) = env::var_os(INNER) else {
+            let dir = private_tempdir();
+            let run = |case: &str| {
+                let copy = dir.path().join(case);
+                fs::create_dir(&copy).unwrap();
+                let began = Instant::now();
+                // Only for the start: the process can take the admission lock.
+                let guard = crate::yards::FORK_GUARD.read().unwrap();
+                let child = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                    .env(INNER, case)
+                    .env("SANDYARD_TEST_COPY", &copy)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                drop(guard);
+                let out = child.wait_with_output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout).into_owned()
+                    + &String::from_utf8_lossy(&out.stderr);
+                (out.status.signal(), said, began.elapsed())
+            };
+            // The control: without the wait, the Ctrl-C ends the process at once.
+            let (signal, said, _) = run("control");
+            assert_eq!(signal, Some(libc::SIGINT), "{said}");
+            assert!(!said.contains("answer"), "{said}");
+
+            for (case, signal) in [
+                ("checkpoint", libc::SIGINT),
+                ("undo", libc::SIGINT),
+                ("hangup", libc::SIGHUP),
+            ] {
+                let (ended, said, _) = run(case);
+                assert_eq!(ended, Some(signal), "{case}: {said}");
+                assert!(said.contains("answer 7"), "{case}: {said}");
+            }
+            // Before the service has started, for example in the queue, while it works, and after the
+            // exchange: without a whole answer nobody can confirm what it has done.
+            let undone = "Stopped. Sandyard could not confirm whether it restored the copy of yard test. \
+                          If the copy is available, run `sandyard diff`, and run `sandyard prune` to look \
+                          for kept copies.";
+            let saved = "Stopped. Sandyard could not confirm whether the checkpoint of yard test was saved.";
+            for (case, sentence) in [
+                ("queued", undone),
+                ("exchanged", undone),
+                ("failed checkpoint", saved),
+            ] {
+                let (signal, said, _) = run(case);
+                assert_eq!(signal, Some(libc::SIGINT), "{case}: {said}");
+                assert!(said.contains(sentence), "{case}: {said}");
+                assert!(
+                    !said.contains("Cleanup may be incomplete."),
+                    "{case}: {said}"
+                );
+            }
+            // A second Ctrl-C ends it at once, also when the service does not end.
+            let (signal, said, took) = run("twice");
+            assert_eq!(signal, Some(libc::SIGINT), "{said}");
+            assert!(!said.contains("Stopped"), "{said}");
+            assert!(took < super::STOP_TIME, "{took:?}");
+            // A service that does not end is waited for only so long, and its cleanup may not be done.
+            let late = "Cleanup may be incomplete. The next checkpoint or undo will retry cleanup \
+                        when it can lock the yard.";
+            for (case, sentence) in [("never", undone), ("never checkpoint", saved)] {
+                let (signal, said, took) = run(case);
+                assert_eq!(signal, Some(libc::SIGINT), "{case}: {said}");
+                assert!(
+                    said.contains(sentence) && said.contains(late),
+                    "{case}: {said}"
+                );
+                assert!(took >= super::STOP_TIME, "{took:?}");
+            }
+            return;
+        };
+        // As in a terminal, whatever another test in the parent held back or ignored when it started this.
+        // SAFETY: takes plain numbers and a live set that holds only numbers.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            for signal in [libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::sigaddset(&raw mut set, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        }
+        let case = case.to_str().unwrap().to_owned();
+        let copy = std::path::PathBuf::from(env::var_os("SANDYARD_TEST_COPY").unwrap());
+        let yard = crate::types::YardId::new("test").unwrap();
+        let signal = if case == "hangup" {
+            libc::SIGHUP
+        } else {
+            libc::SIGINT
+        };
+        // To this thread, which lets the signal through.
+        // SAFETY: only asks for the number of this thread.
+        let test = unsafe { libc::pthread_self() };
+        let end = move || {
+            // SAFETY: takes plain numbers, and the thread of the test lives until the signal ends it.
+            assert_eq!(unsafe { libc::pthread_kill(test, signal) }, 0);
+        };
+        if case == "control" {
+            end();
+            std::thread::sleep(Duration::from_secs(5));
+            println!("answer");
+            return;
+        }
+        // The service: it begins, the owner asks to end, and then it does what the case says.
+        let service = move |case: String, copy: std::path::PathBuf| {
+            let (send, answer) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                end();
+                if case == "twice" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    end();
+                }
+                let asked = Instant::now();
+                while terminal::asked_to_end().is_ok() {
+                    assert!(asked.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let answer: SandyardResult<u32> = match case.as_str() {
+                    "never" | "never checkpoint" | "twice" => {
+                        std::thread::sleep(Duration::from_secs(60));
+                        return;
+                    }
+                    "exchanged" => {
+                        // The restored copy takes the place of the old one.
+                        let new = copy.with_extension("new");
+                        fs::create_dir(&new).unwrap();
+                        fs::rename(&copy, copy.with_extension("old")).unwrap();
+                        fs::rename(&new, &copy).unwrap();
+                        Err(invalid("The service was stopped."))
+                    }
+                    "queued" => Err(invalid("Interrupted while waiting for an offline command.")),
+                    "failed checkpoint" => Err(invalid("The service was stopped.")),
+                    _ => Ok(7),
+                };
+                let _ = send.send(answer);
+            });
+            answer
+        };
+        let action = match case.as_str() {
+            "checkpoint" | "failed checkpoint" | "never checkpoint" => Action::Checkpoint,
+            _ => Action::Undo,
+        };
+        let answer = super::to_the_end(action, &yard, &mut io::stderr(), || {
+            service(case.clone(), copy.clone())
+        });
+        // As `checkpoint` and `undo` do with a whole answer.
+        println!("answer {}", answer.unwrap());
+        terminal::end_if_asked();
+        unreachable!("the signal ends the process");
     }
 
     /// The signal goes only to the thread of this test, which holds it back.
@@ -3634,6 +3872,104 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("the cpu controller")
+        );
+    }
+
+    /// After a task, Sandyard looks at the work while it still holds Ctrl-C and the other signals
+    /// that ended the run. A new one of them ends that look at once: Ctrl-C, `SIGTERM` and a closed
+    /// terminal. The one that stopped the run ends nothing more. Its own process holds the signals,
+    /// so the test runs itself again.
+    #[test]
+    fn a_new_stop_ends_the_look_after_a_task() {
+        const INNER: &str = "SANDYARD_TEST_TASK_LOOK";
+        if std::env::var_os(INNER).is_none() {
+            let name = "offline::tests::a_new_stop_ends_the_look_after_a_task";
+            let _guard = crate::yards::FORK_GUARD.read().unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(INNER, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("each stop counted"));
+            return;
+        }
+        let _line = terminal::StopLine::open().unwrap();
+        // The Ctrl-C that stopped the run came before.
+        // SAFETY: takes a plain signal number, and the stop line has its handler.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        assert!(terminal::StopLine::was_asked());
+        let slow = |answer: SandyardResult<u32>| {
+            let (send, got) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_millis(300);
+                // A service that is stopped answers at once.
+                while Instant::now() < end
+                    && !super::STOPPING.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = send.send(answer);
+            });
+            got
+        };
+        let by_the_end = terminal::StopLine::times_asked();
+        let answer = slow(Ok(7));
+        assert_eq!(super::task_answer(&answer, by_the_end).unwrap(), 7);
+        // A second one between the start of the look and its first look at the answer.
+        let answer = slow(Ok(7));
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let began = Instant::now();
+        let got = super::task_answer(&answer, by_the_end);
+        assert!(got.is_err(), "before the wait: {got:?}");
+        assert!(began.elapsed() < Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(350));
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let answer = slow(Ok(7));
+            let asks = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                // SAFETY: as above.
+                assert_eq!(unsafe { libc::raise(signal) }, 0);
+            });
+            let by_the_end = terminal::StopLine::times_asked();
+            let began = Instant::now();
+            let got = super::task_answer(&answer, by_the_end);
+            asks.join().unwrap();
+            assert!(got.is_err(), "{signal}: {got:?}");
+            assert!(began.elapsed() < Duration::from_millis(250), "{signal}");
+        }
+        println!("each stop counted");
+    }
+
+    /// When the systemd of the user cannot be reached, an offline command says what helps in the words
+    /// of every other command for that cause, and no hint of another system. The controls: another
+    /// failure keeps the hint of its command.
+    #[test]
+    fn an_offline_command_names_what_helps_when_systemd_cannot_be_reached() {
+        let session = "Start a new login session as this user, not with `su` or `sudo`.";
+        assert_eq!(super::no_runtime_dir().hint.as_deref(), Some(session));
+        let dir = private_tempdir();
+        let runtime = Some(dir.path());
+        let failed =
+            "Failed to connect to user scope bus via local transport: No such file or directory";
+        for job in [Job::Result, Job::Report, Job::Checkpoint] {
+            assert_eq!(super::what_helps(job, failed, runtime), session);
+        }
+        // Without the signs of Debian there, no word of its package.
+        let debian =
+            crate::check::system_id(Path::new("/etc/os-release")).as_deref() == Some("debian");
+        if !debian {
+            fs::create_dir(dir.path().join("systemd")).unwrap();
+            fs::write(dir.path().join("systemd/private"), "").unwrap();
+            assert_eq!(super::what_helps(Job::Result, failed, runtime), session);
+        }
+        let other = "Job for sandyard-offline-1.service failed.";
+        assert!(super::what_helps(Job::Result, other, runtime).starts_with("Try again."));
+        let report = super::what_helps(Job::Report, other, runtime);
+        assert!(
+            report.starts_with("To see the work in the yard: "),
+            "{report}"
         );
     }
 }

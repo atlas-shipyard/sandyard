@@ -25,7 +25,7 @@
 //! `undo` alone never takes it, so that a second `undo` still gives the checkpoint. The owner gets its
 //! number.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
@@ -57,6 +57,7 @@ use crate::rules;
 use crate::safe_git::SafeGit;
 use crate::service;
 use crate::supervisor::Step;
+use crate::terminal;
 use crate::types::{
     CheckedDir, CopyMetadata, LandResult, OfflinePlan, OfflineYardSpec, ProjectIdentity, Refusal,
     RefusalKind, SandyardPaths, SandyardResult, YardId, YardLayout, YardLimits,
@@ -382,6 +383,9 @@ pub(crate) struct Saved {
     pub(crate) old_work: Vec<Kept>,
     /// The landings of old copies that count as saved, because a branch or tag of the owner has them.
     pub(crate) held: Vec<Claim>,
+    /// The old copies to which a commit was delivered, or that could not be asked about one. Each can
+    /// hold its last copy, so nothing offers a command that deletes them.
+    pub(crate) delivers: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -412,6 +416,8 @@ pub fn run_checkpoint_command(
     let id =
         offline::checkpoint(paths, &layout.yard_id, &project.worktree_root).map_err(explained)?;
     say(&saved_checkpoint(&id, &layout.yard_id));
+    // A Ctrl-C after the end of the service ends the command only now, once the owner has read it.
+    terminal::end_if_asked();
     Ok(())
 }
 
@@ -428,6 +434,28 @@ pub fn run_undo_command(
     asked: Option<u64>,
 ) -> SandyardResult<()> {
     run_undo_with(paths, project, yard, asked, offline::undo)
+}
+
+/// What the owner reads when `checkpoint` or `undo` was asked to end and its answer is not whole. Only a
+/// whole answer says what the offline yard has done. `ended` is false when there is no reply at all.
+pub(crate) fn stopped(action: Action, yard: &YardId, ended: bool) -> String {
+    let what = match action {
+        Action::Undo => format!(
+            "Stopped. Sandyard could not confirm whether it restored the copy of yard {yard}. If the copy \
+             is available, run `{}`, and run `sandyard prune` to look for kept copies.",
+            here("sandyard diff"),
+        ),
+        _ => format!(
+            "Stopped. Sandyard could not confirm whether the checkpoint of yard {yard} was saved."
+        ),
+    };
+    match ended {
+        true => what,
+        false => format!(
+            "{what} Cleanup may be incomplete. The next checkpoint or undo will retry cleanup when it can \
+             lock the yard."
+        ),
+    }
 }
 
 fn run_undo_with(
@@ -463,6 +491,8 @@ fn run_undo_with(
         say(&land::already_landed(there));
     }
     say(&undone.text(&layout.yard_id));
+    // As after `checkpoint`.
+    terminal::end_if_asked();
     Ok(())
 }
 
@@ -941,23 +971,23 @@ pub(crate) fn checkpoint_summary(
         no_work: vec![],
         old_work: vec![],
         held: vec![],
+        delivers: BTreeSet::new(),
     };
     let entries = list_checkpoints(&checkpoints_fd, &checkpoints_path)?;
     let (lost, held) = lost_and_held(&entries);
     saved.held = held;
     for StoredCheckpoint { id, mut note } in entries {
         saved.all += 1;
-        // As for the live copy, the owner can delete a yard after removing its
-        // project. A failed lookup for any other reason still counts as work.
-        if let Some(gone) = lost.get(&id)
-            && !(note.kept.is_some()
-                && note
-                    .meta
-                    .place
-                    .worktree
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
-        {
+        // An old copy whose worktree has nothing at its place and no Git folder, as after `git
+        // worktree remove` or when the whole project is deleted, asks nothing about what landed
+        // from it or was given to it. A worktree that was moved, or whose disk is not mounted now,
+        // still has its Git folder. An empty folder or any other error keeps the yard too.
+        let place = &note.meta.place;
+        let gone = note.kept.is_some()
+            && [&place.worktree, &place.git_dir].into_iter().all(|path| {
+                (path.symlink_metadata()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            });
+        if let Some(gone) = lost.get(&id).filter(|_| !gone) {
             let kind = if let Some(holds) = &mut note.kept {
                 holds.work.push("a landing to check".into());
                 "Old copy"
@@ -967,21 +997,31 @@ pub(crate) fn checkpoint_summary(
             *advice += &format!(" {kind} {id} records {}.", gone.advice());
         }
         // What you gave to an old copy can be its last copy, as for the present one. `delete` asks
-        // about each right before the yard goes, see `delete::witness`. A worktree without its
-        // `.git` asks nothing: the folder is gone, empty, or its Git has moved away. One whose
-        // `.git` is there and does not answer keeps the yard, and so does any other error.
-        let gone = note.meta.place.worktree.join(".git").symlink_metadata();
-        let gone = gone.is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        // about each right before the yard goes, see `delete::witness`.
+        let meta = &note.meta;
+        let given = meta.given.iter().chain(&meta.offers);
+        let delivered: Vec<_> = given.filter(|c| **c != meta.base_commit).cloned().collect();
+        // No command deletes such a copy, also when nothing is asked about it.
+        if note.kept.is_some() && !delivered.is_empty() {
+            saved.delivers.insert(id.clone());
+        }
         if let Some(holds) = note.kept.as_mut().filter(|_| !gone) {
             let meta = &note.meta;
-            let given = meta.given.iter().chain(&meta.offers);
             let owned = Owned {
-                delivered: given.filter(|c| **c != meta.base_commit).cloned().collect(),
+                delivered,
                 ..Owned::default()
             };
             match Claim::all(meta, &owned) {
-                Ok(claims) => saved.held.extend(claims),
-                Err(_) => holds.work.push("a delivery to check".into()),
+                Ok(claims) => {
+                    if !claims.is_empty() {
+                        saved.delivers.insert(id.clone());
+                    }
+                    saved.held.extend(claims);
+                }
+                Err(_) => {
+                    saved.delivers.insert(id.clone());
+                    holds.work.push("a delivery to check".into());
+                }
             }
         }
         match Kept::of(id.clone(), &note) {
@@ -1919,22 +1959,50 @@ fn give_up(store: &Path, id: &str) -> String {
     )
 }
 
-/// Each old copy with ignored files gets its own line in the list. As in the warning about
-/// free space, all sizes for one yard share a single budget.
-pub(crate) fn ignored_for_prune(layout: &YardLayout, mut copies: Vec<Kept>) -> Vec<String> {
-    copies.retain(|copy| copy.holds.ignored.count > 0);
+/// Instead of the command that deletes an old copy, for one to which a commit was delivered.
+/// It goes on after the number of the old copy, or after "It".
+pub(crate) const MAY_DELIVER: &str = "can hold the last copy of a commit that was delivered to it, \
+    so no command that deletes it is given here.";
+
+/// The command that deletes `kept`, or [`MAY_DELIVER`] for one in `delivers`. After "This command
+/// deletes ID for good: " or in its place.
+pub(crate) fn way_to_delete(
+    layout: &YardLayout,
+    kept: &Kept,
+    delivers: &BTreeSet<String>,
+) -> String {
+    match delivers.contains(kept.id()) {
+        true => format!("It {MAY_DELIVER}"),
+        false => format!(
+            "This command deletes {} for good: {}",
+            kept.id(),
+            kept.give_up(layout)
+        ),
+    }
+}
+
+/// Each old copy with ignored files or empty folders gets its own line in the list. As in the
+/// warning about free space, all sizes for one yard share a single budget.
+pub(crate) fn ignored_for_prune(
+    layout: &YardLayout,
+    mut copies: Vec<Kept>,
+    delivers: &BTreeSet<String>,
+) -> Vec<String> {
+    copies.retain(|copy| copy.holds.ignored.count > 0 || copy.holds.empty.count > 0);
     let store = layout.yard_dir.join(CHECKPOINTS_DIR);
     let mut counting = Counting::new(COUNTED, COUNT_TIME);
     let mut lines = Vec::new();
     for (n, kept) in copies.iter().enumerate() {
         let size = counting.size(&store, kept.id(), copies.len() - n);
         let size = size.as_deref().unwrap_or("of unknown size");
+        let only = match kept.holds.ignored.count > 0 {
+            true => " This may be the only copy of a file that Git ignores.",
+            false => "",
+        };
         lines.push(format!(
-            "{}, {size}. This may be the only copy of a file that Git ignores. \
-             This command deletes {} for good: {}",
+            "{}, {size}.{only} {}",
             kept.named(),
-            kept.id(),
-            kept.give_up(layout)
+            way_to_delete(layout, kept, delivers)
         ));
     }
     lines
@@ -5362,5 +5430,82 @@ pub(crate) mod tests {
             "{}",
             err.message
         );
+    }
+    /// An empty folder in the place of the worktree of an old copy can be a disk that is not mounted,
+    /// whose project still has what landed from the copy, or has lost it. Nobody can ask it, so the
+    /// landing still keeps the yard. The control: with nothing at that place, the project is gone,
+    /// and the landing keeps nothing.
+    #[test]
+    fn an_empty_folder_in_the_place_of_an_old_worktree_keeps_its_landing() {
+        let case = Case::new();
+        let layout = &case.spec.layout;
+        let owner = &case.spec.project.worktree_root;
+        land_copy(&case, "one");
+        case.leave(What::Ignored);
+        case.change(Change::Branch("side"));
+        case.start();
+        fs::remove_dir_all(owner).unwrap();
+        let saved = checkpoint_summary(layout, &mut String::new());
+        let saved = saved.unwrap().unwrap();
+        assert_eq!(saved.may_be_work, 0);
+        assert!(saved.old_work.is_empty());
+        fs::create_dir(owner).unwrap();
+        let mut advice = String::new();
+        let saved = checkpoint_summary(layout, &mut advice).unwrap().unwrap();
+        assert_eq!(saved.may_be_work, 1, "{advice}");
+        let work = &saved.old_work[0].holds;
+        assert!(work.text().contains("a landing to check"), "{work:?}");
+    }
+
+    /// The same absence as for deliveries: an old copy's landing keeps the yard unless both the
+    /// worktree and the Git folder recorded for it are gone. A worktree moved with `git worktree move`
+    /// still has its Git folder, so its landing keeps the yard; one removed with `git worktree remove`
+    /// keeps nothing.
+    #[test]
+    fn a_moved_worktree_keeps_the_landing_of_its_old_copy() {
+        use crate::update::tests::git;
+        for moved in [true, false] {
+            let case = Case::new();
+            let layout = &case.spec.layout;
+            let owner = case.spec.project.worktree_root.clone();
+            let before = git(&owner, &["rev-parse", "HEAD"]);
+            land_copy(&case, "one");
+            case.leave(What::Ignored);
+            case.change(Change::Branch("side"));
+            case.start();
+            let linked = owner.with_file_name("linked");
+            let linked_arg = linked.to_str().unwrap();
+            git(
+                &owner,
+                &["worktree", "add", "-q", "-b", "other", linked_arg, &before],
+            );
+            let saved = case.store().join("000001.json");
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+            let place = crate::safe_git::record_place(&yards::identify_project(&linked).unwrap());
+            old["meta"]["place"] = serde_json::to_value(place.unwrap()).unwrap();
+            fs::write(&saved, old.to_string()).unwrap();
+            // The landing is on no branch of the project any more.
+            git(&owner, &["switch", "-q", "--detach", &before]);
+            git(&owner, &["branch", "-q", "-D", "side"]);
+            git(&owner, &["branch", "-q", "-f", "main", &before]);
+            match moved {
+                true => {
+                    let there = owner.with_file_name("moved");
+                    git(
+                        &owner,
+                        &["worktree", "move", linked_arg, there.to_str().unwrap()],
+                    );
+                }
+                false => drop(git(&owner, &["worktree", "remove", "--force", linked_arg])),
+            }
+            let mut advice = String::new();
+            let saved = checkpoint_summary(layout, &mut advice).unwrap().unwrap();
+            let kept = saved
+                .old_work
+                .iter()
+                .any(|k| k.holds.text().contains("a landing to check"));
+            assert_eq!(kept, moved, "moved {moved}: {advice} {:?}", saved.old_work);
+        }
     }
 }

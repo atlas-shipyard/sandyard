@@ -78,6 +78,9 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "trailer",
     "expect",
     "http2-settings",
+    "accept-encoding",
+    "range",
+    "if-range",
     "proxy-connection",
     "proxy-authenticate",
     "proxy-authorization",
@@ -92,11 +95,29 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "x-original-url",
     "x-rewrite-url",
     "x-client-ip",
+];
+
+/// Names with which some web frameworks take a request for another method, as Rails, Laravel and
+/// Symfony do with `_method=DELETE`. No binding takes one as its header, and a key route refuses
+/// each of them in the query and takes each of them out of the headers.
+pub(crate) const METHOD_OVERRIDE_NAMES: &[&str] = &[
+    "_method",
+    "_http_method",
     "x-http-method-override",
     "x-http-method",
     "x-method-override",
-    "_method",
 ];
+
+/// Headers that `key add` of an earlier version took and that no binding takes now, as the route
+/// writes `Accept-Encoding` itself, takes `Range` and `If-Range` out, and takes `_http_method` out
+/// as a name that changes the method. A binding that was stored with one of them is still read, so
+/// that it stops no command and no start, but no request gets its key.
+const HEADERS_NO_LONGER_TAKEN: &[&str] = &["accept-encoding", "range", "if-range", "_http_method"];
+
+/// Whether a stored binding has a header from [`HEADERS_NO_LONGER_TAKEN`].
+pub(crate) fn header_no_longer_taken(header: &str) -> bool {
+    HEADERS_NO_LONGER_TAKEN.contains(&header.to_ascii_lowercase().as_str())
+}
 
 /// Header name prefixes reserved for HTTP payloads, proxies, or browser metadata.
 const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["content-", "x-forwarded-", "proxy-", "sec-"];
@@ -451,9 +472,17 @@ fn validate_granted_projects(
 /// port 80, internal/reserved hosts, subscription sign-in hosts (`F72`), invalid or reserved
 /// headers, disallowed HTTP methods, and overly wide or malformed path prefixes.
 pub fn validate_key_binding(binding: &KeyBinding) -> SandyardResult<KeyBinding> {
+    validate_binding(binding, false)
+}
+
+/// [`validate_key_binding`] for a stored binding, which may also have a header from
+/// [`HEADERS_NO_LONGER_TAKEN`].
+fn validate_binding(binding: &KeyBinding, stored: bool) -> SandyardResult<KeyBinding> {
     validate_key_name(&binding.name)?;
     let host = validate_key_host(&binding.host, binding.port)?;
-    validate_header_name(&binding.header)?;
+    if !(stored && header_no_longer_taken(&binding.header)) {
+        validate_header_name(&binding.header)?;
+    }
     let methods = validate_methods(&binding.methods)?;
     let paths = validate_paths(&binding.paths)?;
     Ok(KeyBinding {
@@ -470,7 +499,7 @@ pub fn validate_key_binding(binding: &KeyBinding) -> SandyardResult<KeyBinding> 
 /// unassigned record, `Some` with sorted deduplicated [`GrantedProject`] records for a scoped
 /// record) across [`validate_key_binding`] reconstruction.
 pub fn validate_stored_key(stored: &StoredKey) -> SandyardResult<StoredKey> {
-    let binding = validate_key_binding(&stored.binding)?;
+    let binding = validate_binding(&stored.binding, true)?;
     let projects = match &stored.projects {
         None => None,
         Some(raw) => Some(validate_granted_projects(raw)?),
@@ -879,6 +908,7 @@ fn load_stored_key_locked(
         return Err(interrupted_update_refusal(
             name,
             keeps_its_projects(paths, &slot, name).unwrap_or(false),
+            slot.scoped.as_ref().or(slot.legacy.as_ref()),
         ));
     }
     slot.into_effective()
@@ -944,8 +974,39 @@ fn load_key_for_project_inner(
     let _lock = lock_keys_dir(&dir, &dir_path)?;
     let stored = load_stored_key_locked(paths, &dir, &dir_path, name)?;
     check_key_project_scope(&stored, grant_id)?;
+    if header_no_longer_taken(&stored.binding.header) {
+        return Err(Refusal::new(
+            RefusalKind::InvalidRules,
+            format!(
+                "Key `{}` is bound to the header `{}`, which can no longer carry a key.",
+                escape_control_chars(name, false),
+                escape_control_chars(&stored.binding.header, false)
+            ),
+        )
+        .with_hint(format!(
+            "Store it again with another header, with the same key or a new one: `{}`.",
+            crate::printed::key_add(&with_any_header(&stored.binding), None)
+        )));
+    }
     let secret = read_key_secret(paths, name, creds_bin)?;
     Ok((stored.binding, secret))
+}
+
+/// `binding` with `HEADER` for its header, for a command that the owner completes.
+fn with_any_header(binding: &KeyBinding) -> KeyBinding {
+    KeyBinding {
+        header: "HEADER".to_owned(),
+        ..binding.clone()
+    }
+}
+
+/// `binding` as a command that stores its key again names it: with [`with_any_header`] for a
+/// header that no binding takes now.
+fn for_repair(binding: &KeyBinding) -> KeyBinding {
+    match header_no_longer_taken(&binding.header) {
+        true => with_any_header(binding),
+        false => binding.clone(),
+    }
 }
 
 fn resolve_command_project_dir(project: Option<&Path>) -> SandyardResult<PathBuf> {
@@ -976,6 +1037,43 @@ fn resolve_requested_projects(
     let mut out: Vec<GrantedProject> = map.into_values().collect();
     out.sort();
     Ok(out)
+}
+
+/// The refusal for a key whose secret file is there but empty, cut off or no key file of Sandyard.
+/// `key add` reads the old secret before it stores a new one, so the key goes first, and with it
+/// its projects. The command that adds it again has the limits of `stored`, the binding on disk,
+/// or, where the owner adds it with other limits, those of `typed`, with the stored ones beside.
+fn damaged_secret_refusal(
+    name: &str,
+    stored: Option<&KeyBinding>,
+    typed: Option<&KeyBinding>,
+) -> Refusal {
+    let safe = escape_control_chars(name, false);
+    let folder = Some(Path::new("FOLDER"));
+    let stored = stored.map(|b| crate::printed::key_add(&for_repair(b), folder));
+    let add = match (typed.map(|b| crate::printed::key_add(b, folder)), &stored) {
+        (Some(typed), Some(stored)) if typed != *stored => {
+            format!("{typed}` with `--project` for each project. The stored key had `{stored}")
+        }
+        (Some(command), _) => command,
+        (None, Some(command)) => command.clone(),
+        (None, None) => format!(
+            "sandyard key add {safe} --project FOLDER --host HOST --port PORT --header HEADER \
+             --method METHOD --path PREFIX"
+        ),
+    };
+    Refusal::new(
+        RefusalKind::MissingProtection,
+        format!("The secret file of key `{safe}` is empty or unusable. Nothing was changed."),
+    )
+    .with_hint(key_add_hint(
+        name,
+        format!(
+            "Have a replacement key ready and note the settings in `sandyard key ls`. Run `{}`, \
+             then `{add}` with `--project` for each project.",
+            crate::printed::key_rm(name)
+        ),
+    ))
 }
 
 fn missing_project_on_create_refusal(name: &str, has_legacy_unassigned: bool) -> Refusal {
@@ -1032,6 +1130,20 @@ fn run_key_add_scoped_inner(
                 let _pre_lock = lock_keys_dir(&dir, &dir_path)?;
                 refuse_same_variable(paths, &dir, &dir_path, &normalized.name)?;
                 let slot = read_key_slot_locked(&dir, &dir_path, &normalized.name)?;
+                // `key add` reads the old secret to put it back if it stops. One that cannot be
+                // read has to go first: that is known before the new key is asked for.
+                if !slot.has_pending
+                    && secret_exists_scoped(paths, SecretScope::ApiKey, &normalized.name)?
+                    && !secret_has_envelope_scoped(paths, SecretScope::ApiKey, &normalized.name)?
+                {
+                    let stored = slot.scoped.as_ref().or(slot.legacy.as_ref());
+                    let stored = stored.map(|s| &s.binding);
+                    return Err(damaged_secret_refusal(
+                        &normalized.name,
+                        stored,
+                        Some(&normalized),
+                    ));
+                }
                 let has_live_scoped = keeps_its_projects(paths, &slot, &normalized.name)?;
                 if requested_projects.is_empty() && !has_live_scoped {
                     let secret_is_there =
@@ -1230,7 +1342,7 @@ fn run_key_add_scoped_inner(
         }
         Ok(PublishStep::RenamedSyncFailed(post_rename_err)) => {
             return Err(post_rename_interrupted_add_refusal(
-                &normalized.name,
+                &normalized,
                 &post_rename_err,
             ));
         }
@@ -1240,20 +1352,20 @@ fn run_key_add_scoped_inner(
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::AfterScopedPublish) {
         return Err(post_rename_interrupted_add_refusal(
-            &normalized.name,
+            &normalized,
             &injected_stop_refusal("crash after scoped binding publish before legacy retirement"),
         ));
     }
 
     if has_legacy && let Err(err) = retire_legacy_binding(&dir, &dir_path, &normalized.name, fault)
     {
-        return Err(post_rename_interrupted_add_refusal(&normalized.name, &err));
+        return Err(post_rename_interrupted_add_refusal(&normalized, &err));
     }
 
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::AfterLegacyRetire) {
         return Err(post_rename_interrupted_add_refusal(
-            &normalized.name,
+            &normalized,
             &injected_stop_refusal("crash after legacy retirement before pending marker removal"),
         ));
     }
@@ -1261,13 +1373,13 @@ fn run_key_add_scoped_inner(
     #[cfg(any(test, debug_assertions))]
     if fault == Some(KeyFault::FailPendingMarkerRemove) {
         return Err(post_rename_interrupted_add_refusal(
-            &normalized.name,
+            &normalized,
             &injected_stop_refusal("failed removing pending marker after rename"),
         ));
     }
 
     if let Err(err) = remove_pending_marker(&dir, &dir_path, &normalized.name) {
-        return Err(post_rename_interrupted_add_refusal(&normalized.name, &err));
+        return Err(post_rename_interrupted_add_refusal(&normalized, &err));
     }
     if let Err(err) = sync_dir_fd(&dir, &dir_path) {
         return Err(add_in_effect_refusal(&normalized, &err));
@@ -1325,6 +1437,9 @@ fn run_key_grant_change_inner(
         Some(grant) => grant.folder.clone(),
         None => project_dir.clone(),
     };
+    if change == GrantChange::Revoke {
+        refuse_dots_after_a_name(&project_dir)?;
+    }
     let live_for_revoke = match change {
         GrantChange::Revoke => identify_project(&project_dir).ok(),
         GrantChange::Grant => None,
@@ -1340,18 +1455,27 @@ fn run_key_grant_change_inner(
         return Err(interrupted_update_refusal(
             name,
             keeps_its_projects(paths, &slot, name).unwrap_or(false),
+            slot.scoped.as_ref().or(slot.legacy.as_ref()),
         ));
     }
 
-    // Verify `secrets/` permissions and check secret presence. Granting requires a valid stored
-    // secret; revoking is allowed to reduce permissions even if a secret file is missing.
-    let _ = list_scoped(paths, SecretScope::ApiKey)?;
-    let has_secret = secret_exists_scoped(paths, SecretScope::ApiKey, name)?;
-    if change == GrantChange::Grant && !has_secret {
+    // Granting checks `secrets/` and every key in it, and needs a valid stored secret. Revoking
+    // reads no secret and only takes rights away, so neither a missing secret nor the bad file of
+    // another key stops it.
+    if change == GrantChange::Grant {
+        let _ = list_scoped(paths, SecretScope::ApiKey)?;
+    }
+    if change == GrantChange::Grant && !secret_exists_scoped(paths, SecretScope::ApiKey, name)? {
         let safe = escape_control_chars(name, false);
+        let add = match slot.scoped.as_ref().or(slot.legacy.as_ref()) {
+            Some(stored) => crate::printed::key_add(&for_repair(&stored.binding), Some(&folder)),
+            None => format!(
+                "sandyard key add {safe} --project {} --host HOST --header HEADER --path PREFIX",
+                shell_name(folder.as_os_str().as_bytes())
+            ),
+        };
         let hint = format!(
-            "Run `sandyard key add {safe} --project {} --host HOST --header HEADER --path PREFIX` again, or remove it with `{}`.",
-            shell_name(folder.as_os_str().as_bytes()),
+            "Run `{add}` again, or remove it with `{}`.",
             crate::printed::key_rm(name)
         );
         return Err(Refusal::new(
@@ -1359,6 +1483,16 @@ fn run_key_grant_change_inner(
             format!("Key `{safe}` has no stored secret."),
         )
         .with_hint(key_add_hint(name, hint)));
+    }
+    if change == GrantChange::Grant
+        && !secret_has_envelope_scoped(paths, SecretScope::ApiKey, name)?
+    {
+        let binding = slot
+            .scoped
+            .as_ref()
+            .or(slot.legacy.as_ref())
+            .map(|s| &s.binding);
+        return Err(damaged_secret_refusal(name, binding, None));
     }
 
     let has_legacy_on_disk = slot.legacy.is_some();
@@ -1368,6 +1502,7 @@ fn run_key_grant_change_inner(
 
     let mut shown_folder = escape_control_chars(&project_dir.to_string_lossy(), false);
     let mut earlier = false;
+    let (mut ended_count, mut stays) = (0, Vec::<GrantedProject>::new());
     let (updated_projects, changed) = match (&current.projects, change) {
         (None, GrantChange::Grant) => {
             let grant = grant_for_add.expect("resolved above");
@@ -1386,22 +1521,34 @@ fn run_key_grant_change_inner(
             (by_id.into_values().collect(), inserted)
         }
         (Some(existing), GrantChange::Revoke) => {
+            let live = live_for_revoke.as_ref();
+            let (ends, others) = match revoke_plan(existing, &project_dir, live) {
+                RevokePlan::Ends { ends, others } => (ends, others),
+                RevokePlan::Unclear(unclear) => {
+                    let grants = existing.clone();
+                    // What the refusal shows looks at folders, which can hang.
+                    drop(_lock);
+                    return Err(unclear_revoke_refusal(
+                        name,
+                        &project_dir,
+                        &grants,
+                        &unclear,
+                    ));
+                }
+            };
+            // A folder that holds a repository means that one. When it has no grant, what ends
+            // is of an earlier repository there, and the command says so.
+            earlier = live.is_some_and(|id| !existing.iter().any(|g| g.is_project(id)));
             let mut next = Vec::with_capacity(existing.len());
             let mut removed_folders = Vec::new();
-            // A folder that holds a repository means that one. Only when it has no grant does the
-            // path find the grant of an earlier repository there, and the command says so.
-            let live = live_for_revoke.as_ref();
-            let by_repository = live.is_some_and(|id| existing.iter().any(|g| g.is_project(id)));
-            earlier = live.is_some() && !by_repository;
-            for g in existing {
-                let hit = match live {
-                    Some(id) if by_repository => g.is_project(id),
-                    _ => g.names_path(&project_dir),
-                };
-                if hit {
+            for (at, g) in existing.iter().enumerate() {
+                if ends.contains(&at) {
                     // The hint names the folder as `grant` does: cleaned and absolute.
                     folder = g.folder.clone();
-                    removed_folders.push(escape_control_chars(&g.folder.to_string_lossy(), false));
+                    let shown = escape_control_chars(&g.folder.to_string_lossy(), false);
+                    if !removed_folders.contains(&shown) {
+                        removed_folders.push(shown);
+                    }
                 } else {
                     next.push(g.clone());
                 }
@@ -1409,10 +1556,24 @@ fn run_key_grant_change_inner(
             if !removed_folders.is_empty() {
                 shown_folder = removed_folders.join(", ");
             }
+            ended_count = ends.len();
+            stays = others.iter().map(|&at| existing[at].clone()).collect();
             (next, !removed_folders.is_empty())
         }
     };
 
+    // A grant of a key whose header `key add` no longer takes is kept, and counts after the repair.
+    let not_yet = if change == GrantChange::Grant && header_no_longer_taken(&current.binding.header)
+    {
+        format!(
+            "\nNo request gets key `{}` until it is stored again with another header, with the \
+             same key or a new one: `{}`.",
+            escape_control_chars(name, false),
+            crate::printed::key_add(&with_any_header(&current.binding), None)
+        )
+    } else {
+        String::new()
+    };
     let updated = validate_stored_key(&StoredKey {
         binding: current.binding,
         projects: Some(updated_projects),
@@ -1460,19 +1621,21 @@ fn run_key_grant_change_inner(
     if has_legacy_on_disk && let Err(err) = retire_legacy_binding(&dir, &dir_path, name, fault) {
         return Err(applied(&err));
     }
+    // What is only shown looks at folders, which can hang, so the key store is free first.
+    drop(lock);
 
     let safe_key = escape_control_chars(name, false);
     match (change, changed) {
         (GrantChange::Grant, true) => {
             let _ = writeln!(
                 stdout,
-                "Granted project `{shown_folder}` access to key `{safe_key}`."
+                "Granted project `{shown_folder}` access to key `{safe_key}`.{not_yet}"
             );
         }
         (GrantChange::Grant, false) => {
             let _ = writeln!(
                 stdout,
-                "Project `{shown_folder}` already has access to key `{safe_key}`."
+                "Project `{shown_folder}` already has access to key `{safe_key}`.{not_yet}"
             );
         }
         (GrantChange::Revoke, true) => {
@@ -1482,11 +1645,19 @@ fn run_key_grant_change_inner(
             );
             if earlier {
                 let here = escape_control_chars(&project_dir.to_string_lossy(), false);
+                let what = match ended_count {
+                    1 => "That grant was of a repository that is",
+                    _ => "Those grants were of repositories that are",
+                };
                 let _ = writeln!(
                     stdout,
-                    "That grant was of a repository that is no longer at `{here}`. The repository \
-                     there now had no grant for key `{safe_key}`."
+                    "{what} no longer at `{here}`. The repository there now had no grant for key \
+                     `{safe_key}`."
                 );
+            }
+            let left = updated.projects.as_deref().unwrap_or_default();
+            for line in still_allowed_lines(name, left, &stays) {
+                let _ = writeln!(stdout, "{line}");
             }
         }
         (GrantChange::Revoke, false) => {
@@ -1497,6 +1668,162 @@ fn run_key_grant_change_inner(
         }
     }
     Ok(())
+}
+
+/// Refuses a path for `key revoke` or `push revoke` with `..` after a name, without a look at the
+/// disk. The grants are compared with the cleaned spelling of a path, in which `a/..` cancels, while
+/// the file system follows a link at `a`, also to a folder that was moved or cannot be read. Only `..`
+/// at the start of a relative path is taken: the folder in which the command runs is known without
+/// links. `.` and a last slash change nothing.
+pub(crate) fn refuse_dots_after_a_name(path: &Path) -> SandyardResult<()> {
+    use std::path::Component;
+    let mut named = false;
+    for part in path.components() {
+        match part {
+            Component::ParentDir if named => {
+                return Err(Refusal::new(
+                    RefusalKind::InvalidCommand,
+                    "Nothing was revoked. Use `..` only at the start of a relative path.",
+                ));
+            }
+            Component::ParentDir | Component::CurDir => {}
+            _ => named = true,
+        }
+    }
+    Ok(())
+}
+
+/// Which grants of `existing` a `key revoke --project PATH` ends, and which others the path fits
+/// as well. A grant fits when `PATH` is or was its main folder or one of its worktrees, or when it
+/// is of the repository at `PATH` now. Those whose main folder it is or was, and the one of the
+/// repository there now, end. When there is none of these, one other that fits ends. When more
+/// than one other fits, only the owner knows which is meant: nothing changes. It looks at the
+/// records alone, never at a folder, so that it may run under the lock of the key store.
+enum RevokePlan {
+    Ends {
+        ends: Vec<usize>,
+        others: Vec<usize>,
+    },
+    Unclear(Vec<usize>),
+}
+
+fn revoke_plan(
+    existing: &[GrantedProject],
+    path: &Path,
+    live: Option<&crate::types::ProjectIdentity>,
+) -> RevokePlan {
+    let now_there = |g: &GrantedProject| live.is_some_and(|id| g.is_project(id));
+    let fitting: Vec<usize> = (0..existing.len())
+        .filter(|&at| existing[at].names_path(path) || now_there(&existing[at]))
+        .collect();
+    let (main, others): (Vec<usize>, Vec<usize>) = fitting
+        .iter()
+        .partition(|&&at| existing[at].has_main_folder(path) || now_there(&existing[at]));
+    match (main.is_empty(), others.len()) {
+        (false, _) => RevokePlan::Ends { ends: main, others },
+        (true, 0 | 1) => RevokePlan::Ends {
+            ends: others,
+            others: Vec::new(),
+        },
+        (true, _) => RevokePlan::Unclear(others),
+    }
+}
+
+/// The main folders of `chosen` grants, each once, in their order.
+fn main_folders<'a>(grants: &'a [GrantedProject], chosen: &[usize]) -> Vec<&'a Path> {
+    let mut folders: Vec<&Path> = Vec::new();
+    for &at in chosen {
+        let folder = grants[at].folder.as_path();
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// The `key revoke` command for `folder`, and what it ends when it is typed, among `grants` as
+/// they stand then: after a revoke the ones that are left, after a refusal all of them. Looks at
+/// the repository in `folder`, so never under the lock of the key store.
+fn what_revoke_ends(name: &str, grants: &[GrantedProject], folder: &Path) -> String {
+    let shown = shell_name(folder.as_os_str().as_bytes());
+    let command = crate::printed::key_command("revoke", name, Some(&shown));
+    #[cfg(test)]
+    AT_REVOKE_LOOKUP.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+    let live = identify_project(folder).ok();
+    match revoke_plan(grants, folder, live.as_ref()) {
+        RevokePlan::Ends { ends, .. } if ends.len() > 1 => {
+            let folders: Vec<String> = main_folders(grants, &ends)
+                .iter()
+                .map(|f| escape_control_chars(&f.to_string_lossy(), false))
+                .collect();
+            format!(
+                "`{command}`, which ends {} grants, of {}",
+                ends.len(),
+                folders.join(", ")
+            )
+        }
+        RevokePlan::Ends { .. } => format!("`{command}`"),
+        RevokePlan::Unclear(_) => format!("`{command}`, which is refused as this one is"),
+    }
+}
+
+/// The refusal for a path that was a worktree of more than one project, with the grants as they
+/// stay. Runs after the lock of the key store is given back.
+fn unclear_revoke_refusal(
+    name: &str,
+    path: &Path,
+    grants: &[GrantedProject],
+    unclear: &[usize],
+) -> Refusal {
+    let folders = main_folders(grants, unclear);
+    let shown: Vec<String> = folders
+        .iter()
+        .map(|f| escape_control_chars(&f.to_string_lossy(), false))
+        .collect();
+    let commands: Vec<String> = folders
+        .iter()
+        .map(|f| what_revoke_ends(name, grants, f))
+        .collect();
+    Refusal::new(
+        RefusalKind::InvalidCommand,
+        format!(
+            "`{}` was a worktree of more than one project with key `{}`: {}. Nothing was \
+             revoked.",
+            escape_control_chars(&path.to_string_lossy(), false),
+            escape_control_chars(name, false),
+            shown.join(", ")
+        ),
+    )
+    .with_hint(format!(
+        "Name the main folder of the project that you mean: {}.",
+        commands.join(" or ")
+    ))
+}
+
+/// The lines after a revoke for the grants that the path fits and that stay, with `left`, the
+/// grants that are left. Runs after the lock of the key store is given back.
+fn still_allowed_lines(
+    name: &str,
+    left: &[GrantedProject],
+    stays: &[GrantedProject],
+) -> Vec<String> {
+    let all: Vec<usize> = (0..stays.len()).collect();
+    main_folders(stays, &all)
+        .into_iter()
+        .map(|folder| {
+            // The folder may hold another project by now, so the grant is named by its record.
+            format!(
+                "A grant for key {} remains on record for main folder {}. To revoke that too: {}.",
+                escape_control_chars(name, false),
+                escape_control_chars(&folder.to_string_lossy(), false),
+                what_revoke_ends(name, left, folder)
+            )
+        })
+        .collect()
 }
 
 fn store_key_secret(
@@ -1563,6 +1890,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_MISSING_KEYS_DIR: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Runs where a revoke looks at the folder of another grant, only to show what it ends.
+    static AT_REVOKE_LOOKUP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn run_key_rm_inner(
@@ -1587,7 +1917,8 @@ fn run_key_rm_inner(
     let has_scoped_binding = raw.scoped_file.is_some();
     let has_pending = raw.pending_file.is_some();
     let scoped_handle = raw.scoped_dir;
-    let _ = list_scoped(paths, SecretScope::ApiKey)?;
+    // This checks `secrets/` and the file of this key only: the bad file of another key must not
+    // keep a key that the owner takes away.
     let has_secret = secret_exists_scoped(paths, SecretScope::ApiKey, name)?;
 
     #[cfg(test)]
@@ -1715,6 +2046,39 @@ pub(crate) struct KeyRow {
     unassigned: bool,
 }
 
+impl KeyRow {
+    /// The `key add` that stores this key again with every limit of its binding, and `HEADER` for
+    /// a header that no binding takes now. Without a binding, the limits are placeholders.
+    fn add_command(&self, with_project: bool) -> String {
+        let folder = with_project.then_some(Path::new("FOLDER"));
+        let Some(host) = &self.host else {
+            let project = if with_project {
+                " --project FOLDER"
+            } else {
+                ""
+            };
+            return format!(
+                "sandyard key add {}{project} --host HOST --header HEADER --path PREFIX --port \
+                 PORT --method METHOD",
+                crate::escape::shell_word(&self.name)
+            );
+        };
+        let header = self.header.clone().unwrap_or_default();
+        let binding = KeyBinding {
+            name: self.name.clone(),
+            host: host.clone(),
+            port: self.port.unwrap_or(443),
+            header: match header_no_longer_taken(&header) {
+                true => "HEADER".to_owned(),
+                false => header,
+            },
+            methods: self.methods.clone(),
+            paths: self.paths.clone(),
+        };
+        crate::printed::key_add(&binding, folder)
+    }
+}
+
 #[derive(serde::Serialize)]
 struct ListedProject {
     folder: String,
@@ -1816,7 +2180,7 @@ fn collect_listing(
                 secret_names.remove(name);
                 // Only an existing file without a pending update would be read by key add
                 // for rollback.
-                if slot.legacy.is_some() && slot.scoped.is_none() && !slot.has_pending {
+                if (slot.legacy.is_some() || slot.scoped.is_some()) && !slot.has_pending {
                     remove_first.insert(name.clone());
                 }
             }
@@ -1854,6 +2218,8 @@ fn collect_listing(
         } else if plain_names.contains(&name) {
             // Stored before this computer could encrypt keys: no route reads it as it is.
             "not-encrypted"
+        } else if header_no_longer_taken(&b.header) {
+            "header-not-taken"
         } else if unretired {
             "unfinished-migration"
         } else {
@@ -1896,6 +2262,11 @@ fn collect_listing(
     })
 }
 
+/// Why no request can use a key whose header no binding takes now.
+pub(crate) const OLD_HEADER: &str = "its header can no longer carry a key";
+/// Why a start names a key whose record, secret or folder of secrets could not be checked.
+const NOT_CHECKED: &str = "its secret could not be checked";
+
 /// A key that no request can use, as far as `key ls` sees it without decrypting.
 pub(crate) struct UnusableKey {
     pub name: String,
@@ -1906,8 +2277,8 @@ pub(crate) struct UnusableKey {
 
 /// Those of `names` that no request can use. `project` is the folder that `key add` names where it
 /// can no longer keep the key's projects. It asks for no lock that a start does not take already
-/// or that `key ls` does not take. A key that cannot be looked at is left out: its route refuses
-/// at the request, as before.
+/// or that `key ls` does not take. A key whose record, secret or folder of secrets cannot be
+/// checked is named too, as a request with it would fail.
 pub(crate) fn unusable_keys(
     paths: &SandyardPaths,
     names: &[&str],
@@ -1917,35 +2288,54 @@ pub(crate) fn unusable_keys(
         return Ok(Vec::new());
     };
     let _lock = lock_keys_dir(&dir, &dir_path)?;
-    let plain = list_scoped_plain_in_pinned_store(paths, SecretScope::ApiKey).unwrap_or_default();
+    // What a request looks at first: the folder of secrets, where no key is encrypted yet, all of
+    // its files. One other file of the wrong mode is left out where a key is encrypted.
+    let store = crate::secrets::check_store(paths);
+    let plain = crate::secrets::list_scoped_snapshot(paths, SecretScope::ApiKey).map(|s| s.plain);
     let mut found = Vec::new();
+    let not_checked = |name: &str| UnusableKey {
+        name: name.to_owned(),
+        why: NOT_CHECKED,
+        fix: "Run `sandyard key ls`, which names the file and how to repair it".to_owned(),
+    };
     for &name in names {
-        let (Ok(slot), Ok(readable), Ok(there)) = (
+        let (Ok(()), Ok(plain), Ok(slot), Ok(readable), Ok(there)) = (
+            &store,
+            &plain,
             read_key_slot_locked(&dir, &dir_path, name),
             secret_has_envelope_scoped(paths, SecretScope::ApiKey, name),
             secret_exists_scoped(paths, SecretScope::ApiKey, name),
         ) else {
+            found.push(not_checked(name));
             continue;
         };
         let pending = slot.has_pending;
-        let why = if !readable {
-            "its secret is missing"
-        } else if pending {
-            "its last update was interrupted"
-        } else if plain.iter().any(|other| other == name) {
-            "it is not encrypted: it was stored before this computer could encrypt keys"
-        } else {
-            continue;
-        };
         let keeps_projects = slot.scoped.is_some() && there;
         let Some(stored) = slot.into_effective() else {
+            continue;
+        };
+        let old_header = header_no_longer_taken(&stored.binding.header);
+        let why = if !readable {
+            "it cannot be read (its secret is missing)"
+        } else if pending {
+            "it cannot be read (its last update was interrupted)"
+        } else if plain.iter().any(|other| other == name) {
+            "it cannot be read (it is not encrypted: it was stored before this computer could \
+             encrypt keys)"
+        } else if old_header {
+            OLD_HEADER
+        } else {
             continue;
         };
         // Before `key add` replaces a secret, it reads the old one, except after an interrupted
         // update. A file that cannot be read has to go first, and its projects with it.
         let remove_first = there && !readable && !pending;
         let folder = (!keeps_projects || remove_first).then_some(project);
-        let add = crate::printed::key_add(&stored.binding, folder);
+        let binding = match old_header {
+            true => with_any_header(&stored.binding),
+            false => stored.binding,
+        };
+        let add = crate::printed::key_add(&binding, folder);
         let usual = if remove_first {
             format!("Run `{}`, then `{add}`", crate::printed::key_rm(name))
         } else {
@@ -1997,18 +2387,35 @@ fn write_listing(
         .collect();
     // `key grant` is refused while the update is interrupted and when the secret is gone, and it
     // does not help a key that is not encrypted.
-    let unassigned: Vec<(&str, &'static str)> = rows
+    let unassigned: Vec<(&str, &'static str, String)> = rows
         .iter()
         .filter(|row| row.unassigned && !replace.contains(row.name.as_str()))
-        .map(|row| (row.name.as_str(), row.state))
+        .map(|row| (row.name.as_str(), row.state, row.add_command(true)))
         .collect();
     // One without a project is named with the keys without a project, with a command for both.
-    let not_encrypted: Vec<&str> = rows
+    let not_encrypted: Vec<(&str, String)> = rows
         .iter()
         .filter(|row| {
             row.state == "not-encrypted" && !row.unassigned && !replace.contains(row.name.as_str())
         })
-        .map(|row| row.name.as_str())
+        .map(|row| (row.name.as_str(), row.add_command(false)))
+        .collect();
+    // A key of projects whose secret file `key add` would read and cannot: it goes first.
+    let damaged: Vec<(&str, String)> = rows
+        .iter()
+        .filter(|row| !row.unassigned && remove_first.contains(&row.name))
+        .filter(|row| !replace.contains(row.name.as_str()))
+        .map(|row| (row.name.as_str(), row.add_command(true)))
+        .collect();
+    // A binding of an earlier version whose header `key add` no longer takes.
+    let old_headers: Vec<(&str, &str, String)> = rows
+        .iter()
+        .filter(|row| row.state == "header-not-taken" && !row.unassigned)
+        .filter(|row| !replace.contains(row.name.as_str()))
+        .map(|row| {
+            let header = row.header.as_deref().unwrap_or_default();
+            (row.name.as_str(), header, row.add_command(false))
+        })
         .collect();
     let rows: Vec<_> = rows.iter().map(KeyRow::cells).collect();
     let headers = [
@@ -2057,7 +2464,7 @@ fn write_listing(
         )?;
     }
 
-    for (raw_name, state) in unassigned {
+    for (raw_name, state, add) in unassigned {
         let safe = escape_control_chars(raw_name, false);
         if remove_first.contains(raw_name) {
             writeln!(
@@ -2067,10 +2474,7 @@ fn write_listing(
                  it again."
             )?;
             writeln!(stdout, "  {}", crate::printed::key_rm(raw_name))?;
-            writeln!(
-                stdout,
-                "  sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX --port PORT --method METHOD"
-            )?;
+            writeln!(stdout, "  {add}")?;
             continue;
         }
         let refused = match state {
@@ -2078,6 +2482,7 @@ fn write_listing(
             "missing-secret" => Some("it has no secret"),
             // `key grant` would leave it as it is: only `key add` stores it encrypted.
             "not-encrypted" => Some("it was stored before this computer could encrypt keys"),
+            "header-not-taken" => Some("its header can no longer carry a key"),
             _ => None,
         };
         if let Some(why) = refused {
@@ -2086,10 +2491,7 @@ fn write_listing(
                 "Key `{safe}` is unassigned and usable by no project, and {why}. Give it a secret \
                  and a project again, or remove the key:"
             )?;
-            writeln!(
-                stdout,
-                "  sandyard key add {safe} --project FOLDER --host HOST --header HEADER --path PREFIX"
-            )?;
+            writeln!(stdout, "  {add}")?;
         } else {
             writeln!(
                 stdout,
@@ -2101,17 +2503,38 @@ fn write_listing(
         writeln!(stdout, "  {}", crate::printed::key_rm(raw_name))?;
     }
 
-    for raw_name in not_encrypted {
+    for (raw_name, add) in damaged {
+        let safe = escape_control_chars(raw_name, false);
+        writeln!(
+            stdout,
+            "Key `{safe}` has a secret file that is empty or unusable, and no yard gets it. Have a \
+             replacement key ready and note the settings above. Remove the key first, then add it \
+             again with each of its projects:"
+        )?;
+        writeln!(stdout, "  {}", crate::printed::key_rm(raw_name))?;
+        writeln!(stdout, "  {add}")?;
+    }
+
+    for (raw_name, add) in not_encrypted {
         let safe = escape_control_chars(raw_name, false);
         writeln!(
             stdout,
             "Key `{safe}` was stored before this computer could encrypt keys, and no yard gets it \
              as it is. Store it encrypted, with the same key or a new one:"
         )?;
+        writeln!(stdout, "  {add}")?;
+    }
+
+    for (name, header, add) in &old_headers {
         writeln!(
             stdout,
-            "  sandyard key add {safe} --host HOST --header HEADER --path PREFIX"
+            "Key `{}` is bound to the header `{}`, which can no longer carry a key, and no yard \
+             gets it. Store it again with another header, with the same key or a new one. This \
+             keeps its projects:",
+            escape_control_chars(name, false),
+            escape_control_chars(header, false)
         )?;
+        writeln!(stdout, "  {add}")?;
     }
 
     for raw_name in &unretired_legacy {
@@ -2157,19 +2580,31 @@ fn missing_key_refusal(name: &str) -> Refusal {
 }
 
 /// `keeps_its_projects` says whether `key add` without `--project` works again, see there.
-fn interrupted_update_refusal(name: &str, keeps_its_projects: bool) -> Refusal {
+/// `stored` is the record on disk, whose limits the command keeps.
+fn interrupted_update_refusal(
+    name: &str,
+    keeps_its_projects: bool,
+    stored: Option<&StoredKey>,
+) -> Refusal {
     let safe_name = escape_control_chars(name, false);
     let remove = crate::printed::key_rm(name);
+    let folder = (!keeps_its_projects).then_some(Path::new("FOLDER"));
+    let add = match stored {
+        Some(stored) => crate::printed::key_add(&for_repair(&stored.binding), folder),
+        None if keeps_its_projects => {
+            format!("sandyard key add {safe_name} --host HOST --header HEADER --path PREFIX")
+        }
+        None => format!(
+            "sandyard key add {safe_name} --project FOLDER --host HOST --header HEADER --path PREFIX"
+        ),
+    };
     let hint = if keeps_its_projects {
         format!(
-            "Run `sandyard key add {safe_name} --host HOST --header HEADER --path PREFIX` again \
-             (add `--project FOLDER` to grant another project), or remove it with `{remove}`."
+            "Run `{add}` again (add `--project FOLDER` to grant another project), or remove it \
+             with `{remove}`."
         )
     } else {
-        format!(
-            "Run `sandyard key add {safe_name} --project FOLDER --host HOST --header HEADER --path PREFIX` \
-             again, or remove it with `{remove}`."
-        )
+        format!("Run `{add}` again, or remove it with `{remove}`.")
     };
     Refusal::new(
         RefusalKind::MissingProtection,
@@ -2197,11 +2632,13 @@ fn unconfirmed_secret_refusal(name: &str, cause: &Refusal) -> Refusal {
     .with_hint(key_add_hint(name, hint))
 }
 
-fn post_rename_interrupted_add_refusal(name: &str, cause: &Refusal) -> Refusal {
+fn post_rename_interrupted_add_refusal(binding: &KeyBinding, cause: &Refusal) -> Refusal {
+    let name = binding.name.as_str();
     let safe_name = escape_control_chars(name, false);
     let hint = format!(
-        "Run `sandyard key add {safe_name} --host HOST --header HEADER --path PREFIX` again \
-         (add `--project FOLDER` to grant another project), or remove it with `{}`.",
+        "Run `{}` again (add `--project FOLDER` to grant another project), or remove it with \
+         `{}`.",
+        crate::printed::key_add(binding, None),
         crate::printed::key_rm(name)
     );
     Refusal::new(
@@ -2413,6 +2850,7 @@ fn validate_header_name(header: &str) -> SandyardResult<()> {
     }
     let lower = header.to_ascii_lowercase();
     if FORBIDDEN_HEADERS.contains(&lower.as_str())
+        || METHOD_OVERRIDE_NAMES.contains(&lower.as_str())
         || FORBIDDEN_HEADER_PREFIXES
             .iter()
             .any(|prefix| lower.starts_with(prefix))
@@ -2883,9 +3321,9 @@ fn read_bounded_line(
                     }
                     continue;
                 }
-                // Ctrl-C cancels. Ctrl-Z and Ctrl-\ invalidate the whole key,
-                // just like a broken paste marker or Ctrl-D within a paste.
-                if matched != 0 || matches!(ch, 3 | 26 | 28) || (pasted && ch == 4) {
+                // Ctrl-C and Ctrl-D cancel, as Ctrl-D does at the prompt of `push on`. Ctrl-Z and
+                // Ctrl-\ invalidate the whole key, just like a broken paste marker.
+                if matched != 0 || matches!(ch, 3 | 4 | 26 | 28) {
                     // From here on drain bytes without looking for a closer.
                     cancelled_at = Some(last_input);
                     break;
@@ -3587,10 +4025,15 @@ mod tests {
         check(unassigned_key_refusal(name), 3);
         check(missing_grant_refusal(name), 1);
         for keeps in [true, false] {
-            check(interrupted_update_refusal(name, keeps), 2);
+            check(interrupted_update_refusal(name, keeps, None), 2);
+            let stored = StoredKey {
+                binding: binding.clone(),
+                projects: None,
+            };
+            check(interrupted_update_refusal(name, keeps, Some(&stored)), 2);
         }
         check(unconfirmed_secret_refusal(name, &cause), 2);
-        check(post_rename_interrupted_add_refusal(name, &cause), 2);
+        check(post_rename_interrupted_add_refusal(&binding, &cause), 2);
         for left in [
             RemovalLeft::Secret,
             RemovalLeft::Records,
@@ -3886,6 +4329,10 @@ mod tests {
             "Proxy-Custom",
             "X-HTTP-Method-Override",
             "X-Method-Override",
+            "_Method",
+            "Accept-Encoding",
+            "Range",
+            "If-Range",
             "X-Forwarded-Server",
             "X-Forwarded-For",
             "X-Real-IP",
@@ -4295,6 +4742,198 @@ mod tests {
                 "expected refusal for folder {bad_folder:?}"
             );
         }
+    }
+
+    /// The start names a key whose stored header `key add` no longer takes, with the command that
+    /// stores it again with another header. The control: the same key before is usable.
+    /// A start names every key whose secret or store a request cannot use, also when the check of
+    /// a file fails: a key that is not encrypted beside another key whose file has the wrong mode,
+    /// and that other key itself. None is left out in silence. The control: with sound files only
+    /// the key that is not encrypted is named.
+    #[test]
+    fn a_start_names_a_key_whose_file_or_a_neighbour_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, paths) = test_paths();
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let no_creds = Path::new("/nonexistent/systemd-creds");
+        let creds = tmp.path().join("creds");
+        fs::write(
+            &creds,
+            "#!/bin/sh\ncase \" $* \" in\n*\" encrypt \"*) exec base64 -w0 ;;\n\
+             *\" decrypt \"*) exec base64 -d ;;\nesac\nexit 2\n",
+        )
+        .unwrap();
+        fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, bin) in [("alpha", no_creds), ("beta", creds.as_path())] {
+            let mut binding = sample_binding();
+            binding.name = name.to_owned();
+            binding.host = format!("api.{name}.example.com");
+            run_key_add_with(
+                &paths,
+                &binding,
+                false,
+                &mut &b"made-up-key\n"[..],
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(bin),
+            )
+            .unwrap();
+        }
+        let names = |found: Vec<UnusableKey>| -> Vec<(String, &'static str)> {
+            found.into_iter().map(|k| (k.name, k.why)).collect()
+        };
+        let plain = "it cannot be read (it is not encrypted: it was stored before this computer \
+                     could encrypt keys)";
+        let found = unusable_keys(&paths, &["alpha", "beta"], &project).unwrap();
+        assert_eq!(names(found), [("alpha".to_owned(), plain)], "the control");
+
+        let beta = crate::secrets::secrets_dir_path(&paths)
+            .unwrap()
+            .join("api-key.beta");
+        fs::set_permissions(&beta, fs::Permissions::from_mode(0o644)).unwrap();
+        let found = unusable_keys(&paths, &["alpha", "beta"], &project).unwrap();
+        let fixes: Vec<String> = found.iter().map(|k| k.fix.clone()).collect();
+        assert_eq!(
+            names(found),
+            [
+                ("alpha".to_owned(), plain),
+                ("beta".to_owned(), NOT_CHECKED),
+            ]
+        );
+        assert!(fixes[1].contains("`sandyard key ls`"), "{fixes:?}");
+
+        // Where no key is encrypted, a request looks at every file, so one such file stops both.
+        let (_tmp2, paths) = test_paths();
+        for name in ["alpha", "beta"] {
+            let mut binding = sample_binding();
+            binding.name = name.to_owned();
+            binding.host = format!("api.{name}.example.com");
+            run_key_add_with(
+                &paths,
+                &binding,
+                false,
+                &mut &b"made-up-key\n"[..],
+                &mut Vec::new(),
+                &mut Vec::new(),
+                Some(no_creds),
+            )
+            .unwrap();
+        }
+        assert!(
+            unusable_keys(&paths, &["alpha", "beta"], &project)
+                .unwrap()
+                .is_empty()
+        );
+        let beta = crate::secrets::secrets_dir_path(&paths)
+            .unwrap()
+            .join("api-key.beta");
+        fs::set_permissions(&beta, fs::Permissions::from_mode(0o644)).unwrap();
+        let found = unusable_keys(&paths, &["alpha", "beta"], &project).unwrap();
+        assert_eq!(
+            names(found),
+            [
+                ("alpha".to_owned(), NOT_CHECKED),
+                ("beta".to_owned(), NOT_CHECKED),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_start_names_a_key_with_a_header_that_is_no_longer_taken() {
+        let (_tmp, paths) = test_paths();
+        run_key_add_with(
+            &paths,
+            &sample_binding(),
+            false,
+            &mut &b"made-up-key\n"[..],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(Path::new("/nonexistent/systemd-creds")),
+        )
+        .unwrap();
+        let project = Path::new("/work/project");
+        let name = sample_binding().name;
+        assert!(unusable_keys(&paths, &[&name], project).unwrap().is_empty());
+        let record = keys_dir_path(&paths).unwrap().join(format!("{name}.json"));
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        json["header"] = serde_json::Value::from("Range");
+        fs::write(&record, serde_json::to_vec(&json).unwrap()).unwrap();
+        let found = unusable_keys(&paths, &[&name], project).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].why, "its header can no longer carry a key");
+        let add = crate::printed::key_add(&with_any_header(&sample_binding()), Some(project));
+        assert!(found[0].fix.contains(&add), "{}", found[0].fix);
+        assert!(add.contains("--header HEADER"), "{add}");
+    }
+
+    /// A revoke looks at the folders of other grants only to show what their commands end, and it
+    /// does so with the key store free, after a revoke and in its refusal, so that a folder that
+    /// hangs holds up no other command. The decision is made from the records.
+    #[test]
+    fn a_revoke_looks_at_other_folders_only_with_the_key_store_free() {
+        let (tmp, paths) = test_paths();
+        let git = |dir: &Path, args: &[&str]| {
+            use crate::handover::fixtures::{git_program, test_git};
+            let done = test_git::git_command_with(dir, &git_program())
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}");
+        };
+        let repo = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        };
+        let [a, b, w] = ["a", "b", "w"].map(|n| tmp.path().join(n));
+        repo(&a);
+        repo(&b);
+        let w_text = w.to_str().unwrap();
+        let change = |dir: &Path, change| {
+            run_key_grant_change_with(&paths, "model", Some(dir), change, &mut Vec::new(), None)
+        };
+        git(&a, &["worktree", "add", "-q", "-b", "wa", w_text]);
+        run_key_add_scoped_with(
+            &paths,
+            &sample_binding(),
+            std::slice::from_ref(&w),
+            false,
+            &mut &b"made-up-key\n"[..],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            Some(Path::new("/nonexistent/systemd-creds")),
+            None,
+        )
+        .unwrap();
+        git(&a, &["worktree", "remove", w_text]);
+        git(&b, &["worktree", "add", "-q", "-b", "wb", w_text]);
+        change(&w, GrantChange::Grant).unwrap();
+        git(&b, &["worktree", "remove", w_text]);
+
+        let free = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = free.clone();
+        let other = paths.clone();
+        AT_REVOKE_LOOKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let (path, dir) = ensure_keys_dir(&other).unwrap();
+                // A program that another test starts at this moment can hold a copy of the lock
+                // until it runs, so the lock is waited for a little.
+                let wait = Duration::from_millis(500);
+                let taken = lock_keys_dir_within(&dir, &path, false, wait);
+                seen.borrow_mut().push(taken.is_ok());
+            }));
+        });
+        // A refusal: `w` was a worktree of both.
+        assert!(change(&w, GrantChange::Revoke).is_err());
+        // A revoke of `a` after which the grant of `b` is named.
+        assert!(change(&a, GrantChange::Revoke).is_ok());
+        AT_REVOKE_LOOKUP.with(|hook| hook.borrow_mut().take());
+        let free = free.borrow();
+        assert!(!free.is_empty());
+        assert!(free.iter().all(|free| *free), "{free:?}");
     }
 
     #[test]

@@ -1189,7 +1189,7 @@ fn the_git_commands_of_a_refused_delivery_are_about_the_named_project() {
     assert_eq!(branch(&there), "main");
 
     git(&there, &["switch", "-qc", "other"]);
-    owner.types(&refused("branch-moved"), "Switch back with ", "");
+    owner.types(&refused("branch-moved"), "Go back with ", "");
     assert_eq!(branch(&there), "main");
 
     let mut rename = git_command(&there);

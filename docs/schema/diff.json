@@ -789,7 +789,7 @@
       ]
     },
     "other_yards": {
-      "description": "Comparison of the reviewed files against your branch and other yards of the same project. Omitted when no commits are reviewed.",
+      "description": "Comparison of the reviewed files against your branch and other yards of the same project. Omitted when no commits are reviewed or the reviewed commits change no files.",
       "$ref": "#/$defs/other_yards"
     },
     "last_test": {

@@ -1823,8 +1823,18 @@ fn attach_preset_key_route(
         None => add_key_route(paths, grant_id, yard, rules, binding, plan)?,
     };
     let route_url = format!("http://{route_name}");
+    let skip = crate::printed::name_option("--skip-key", &binding.name);
     let extra_vars =
-        presets::key_route_env(preset, &route_url, &binding.header, placeholder.as_str())?;
+        presets::key_route_env(preset, &route_url, &binding.header, placeholder.as_str()).map_err(
+            |refused| {
+                match refused.hint {
+            Some(_) => refused,
+            None => refused.with_hint(format!(
+                "Store the key again with such a header, or leave it out of this run with `{skip}`."
+            )),
+        }
+            },
+        )?;
     for (var_name, var_value) in extra_vars {
         if plan.variables.iter().any(|(other, _)| other == &var_name) {
             return Err(Refusal::new(
@@ -2183,6 +2193,9 @@ fn check_key_request<S>(
     if !known || (!binding.methods.is_empty() && !binding.methods.contains(&request.method)) {
         return Err(refused(KeyRefusal::Method));
     }
+    if names_a_method(&request.target) {
+        return Err(refused(KeyRefusal::Method));
+    }
     if decoded.is_none() {
         return Err(refused(KeyRefusal::Path));
     }
@@ -2383,6 +2396,20 @@ const CREDENTIAL_PARAMETERS: &[&str] = &[
     "x-api-key",
 ];
 
+/// Whether the query of `target` has one of [`keys::METHOD_OVERRIDE_NAMES`], in any case and with
+/// its `%XX` decoded once. Parameters end at `&` and at `;`, as in [`without_credentials`].
+fn names_a_method(target: &str) -> bool {
+    let Some((_, query)) = target.split_once('?') else {
+        return false;
+    };
+    query.split(['&', ';']).any(|part| {
+        let name = part.split_once('=').map_or(part, |(n, _)| n);
+        percent_decoded(name).is_some_and(|name| {
+            keys::METHOD_OVERRIDE_NAMES.contains(&name.to_ascii_lowercase().as_str())
+        })
+    })
+}
+
 /// The target without the credential parameters of its query. `None` for a target that is not
 /// origin-form or whose parameter names are not plain.
 fn without_credentials(target: &str) -> Option<String> {
@@ -2469,14 +2496,14 @@ fn dropped_request_header(name: &str, connection_names: &[String]) -> bool {
         "upgrade",
         "expect",
         "accept-encoding",
+        // A part of an answer can begin inside the key, where the mask of the end does not see it.
+        "range",
+        "if-range",
         "forwarded",
         "via",
         "x-real-ip",
         "x-client-ip",
         "http2-settings",
-        "x-http-method-override",
-        "x-http-method",
-        "x-method-override",
         "x-original-url",
         "x-rewrite-url",
     ];
@@ -2495,6 +2522,7 @@ fn dropped_request_header(name: &str, connection_names: &[String]) -> bool {
     ];
     let name = name.to_ascii_lowercase();
     EXACT.contains(&name.as_str())
+        || keys::METHOD_OVERRIDE_NAMES.contains(&name.as_str())
         || PARTS.iter().any(|part| name.contains(part))
         || connection_names.contains(&name)
 }
@@ -3142,6 +3170,11 @@ pub(crate) fn pass_answer<Y: Write>(
     if (300..400).contains(&status) && status != 304 {
         return Err(KeyRefusal::Redirect);
     }
+    // A part of an answer can begin inside the key, where the mask of the end does not see it. The
+    // route asks for no part, so a server that sends one is not understood.
+    if status == 206 {
+        return Err(KeyRefusal::Answer);
+    }
     let text = String::from_utf8_lossy(&head).into_owned();
     let mut lines = text.split("\r\n");
     let first = lines.next().unwrap_or_default();
@@ -3676,6 +3709,10 @@ mod tests {
             "Transfer-Encoding",
             "Upgrade",
             "Host",
+            "_Method",
+            "X-HTTP-Method-Override",
+            "Range",
+            "If-Range",
         ] {
             assert!(dropped_request_header(name, &[]), "{name}");
         }

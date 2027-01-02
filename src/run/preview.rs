@@ -525,6 +525,8 @@ mod tests {
             ("plain", "it is not encrypted"),
             ("gone", "its secret is missing"),
             ("pending", "its last update was interrupted"),
+            // An earlier version stored it with a header that no binding takes now.
+            ("header", "its header can no longer carry a key"),
         ] {
             let (dir, paths) = project_with_a_key();
             let readable = shown(&dir, &paths, None).unwrap();
@@ -534,6 +536,15 @@ mod tests {
                 // The store has encrypted since.
                 "plain" => private_file(&secrets(&paths).join(".backend"), b"systemd-creds-user\n"),
                 "gone" => std::fs::remove_file(secrets(&paths).join("api-key.model")).unwrap(),
+                "header" => {
+                    let record = crate::keys::scoped_keys_dir_path(&paths)
+                        .unwrap()
+                        .join("model.json");
+                    let text = std::fs::read_to_string(&record).unwrap();
+                    let old = text.replace("\"x-api-key\"", "\"Range\"");
+                    assert_ne!(old, text);
+                    private_file(&record, old.as_bytes());
+                }
                 _ => private_file(
                     &crate::keys::keys_dir_path(&paths)
                         .unwrap()
@@ -549,6 +560,7 @@ mod tests {
             let command = match state {
                 // Without its secret the key keeps no project.
                 "gone" => format!("`{add} --project {} {binding}`", project.display()),
+                "header" => format!("`{add} {}`", binding.replace("x-api-key", "HEADER")),
                 _ => format!("`{add} {binding}`"),
             };
             assert!(text.contains(&command), "{command}\n{text}");

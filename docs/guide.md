@@ -257,6 +257,25 @@ All yards together share one memory limit (half of your computer's memory, up to
 
 Once a project has more than one yard, name the yard with `--yard NAME` in later commands that work on one yard (`diff`, `result`, `land`, `allow`, `admit`, `log`, `exec`, `shell`, `attach`, `publish`, `unpublish`, `sync`, `checkpoint`, `undo`, `stop`, `model off`, `delete`). `sandyard deny` without `--yard` is for the whole project, also when it has several yards. `sandyard push on` and `sandyard push off` without `--yard` are for the whole project too.
 
+### Give two agents the same task
+
+To let two agents try the same task, give each its own yard. Start both from the same project folder, each in its own terminal, and give both the same task:
+
+```sh
+sandyard run --yard claude-1 claude
+sandyard run --yard codex-1 codex
+```
+
+**Use one project folder for both.** Two worktrees cannot be compared yet, also not two worktrees of Orca. You need no worktrees for this: each yard has its own copy of the project.
+
+Let both agents commit their work. When both runs have ended, look at them side by side:
+
+```sh
+sandyard compare claude-1 codex-1
+```
+
+`compare` shows the commits, the changed files, what is not committed and the last [`sandyard test`](commands.md#sandyard-test) of each. It does not choose for you, records no review and lands nothing. It ends with the commands for the next step: first `sandyard diff` for each, then `sandyard land` for the one that you want, if you want one. [Commands](commands.md#sandyard-compare) says what the lines mean.
+
 ## 9. Stop a running yard
 
 Before the five minutes are up, stop the first yard and every process it started:

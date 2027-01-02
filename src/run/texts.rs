@@ -155,11 +155,16 @@ pub fn key_skipped(name: &str, skipped: &SkippedKey) -> String {
 pub(crate) fn key_unusable(key: &crate::keys::UnusableKey, server: &str) -> String {
     let name = escape_control_chars(&key.name, false);
     format!(
-        "No request can use the key \"{name}\": it cannot be read ({}). Requests to {server} with \
+        "No request can use the key \"{name}\": {}. Requests to {server} with \
          this key will fail, and direct connections to {server} stay closed. {}: requests of this \
-         run reach {server} with it from then on. Or leave it out of a run with `{}`.",
+         run reach {server} with it from then on{}. Or leave it out of a run with `{}`.",
         key.why,
         key.fix.trim_end_matches('.'),
+        // The yard was told the old header at its start; the route takes the key only in the new.
+        match key.why == crate::keys::OLD_HEADER {
+            true => " when they carry it in the new header",
+            false => "",
+        },
         crate::printed::name_option("--skip-key", &key.name)
     )
 }
@@ -856,13 +861,23 @@ pub(crate) fn memory_cause_sentence_for(
             }
         }
         Some(MemoryCause::BeforeMemoryGuard) => {
-            "Programs waited too long for memory. Sandyard ended this yard before the memory guard of \
-             this system (systemd-oomd) could end other programs too, or your whole desktop. Most \
-             likely this yard needed the memory, but it can also be one within its guaranteed part, \
-             or one that did little. Run fewer yards at once. If this yard needs much memory, give it \
-             a higher limit with --memory, or let fewer programs work at once in it, for example with \
-             fewer build jobs."
-                .to_owned()
+            let at_cap = matches!(
+                (limits.map(|l| l.memory_bytes), shared),
+                (Some(own), Some(all)) if own >= all
+            );
+            let help = if at_cap {
+                "let fewer programs work at once in it, for example with fewer build jobs."
+            } else {
+                "give it a higher limit with --memory, or let fewer programs work at once in it, \
+                 for example with fewer build jobs."
+            };
+            format!(
+                "Programs waited too long for memory. Sandyard ended this yard before the memory \
+                 guard of this system (systemd-oomd) could end other programs too, or your whole \
+                 desktop. Most likely this yard needed the memory, but it can also be one within \
+                 its guaranteed part, or one that did little. Run fewer yards at once. If this \
+                 yard needs much memory, {help}"
+            )
         }
         Some(MemoryCause::SharedLimit) => {
             if already_guaranteed {
@@ -1218,8 +1233,8 @@ fn append_allow_details(
     if now.only_route > 0 {
         let _ = writeln!(
             text,
-            "In {} {server} stays closed for direct connections while {}, because of a key route \
-             or pushing.",
+            "In {} {server} stays closed for direct connections while {}, because of a key, a key \
+             route or pushing.",
             yards(now.only_route),
             if now.only_route == 1 {
                 "it runs"
@@ -2047,10 +2062,18 @@ mod tests {
             )
             .unwrap(),
             "Excluded by owner denial: api.example:443 (project). This yard still reaches \
-             api.example:443 through the key route of key shop, until you run `sandyard key rm \
-             shop`."
+             api.example:443 through the key route of key shop, until you run `sandyard key \
+             revoke -- shop`."
         );
         assert_eq!(start_notice(&[], &[key("shop", "api.example")]), None);
+        // `key rm` would take the key from every project. With `--project` the command names it.
+        crate::printed::set_project(Some(std::path::Path::new("/work/shop")));
+        let notice = start_notice(&excluded, &[key("shop", "api.example")]).unwrap();
+        crate::printed::set(crate::printed::Place::default());
+        assert!(
+            notice.ends_with("until you run `sandyard key revoke --project /work/shop -- shop`."),
+            "{notice}"
+        );
     }
 
     /// A yard that is just starting takes the name in already, so the first line does not say
@@ -2227,7 +2250,7 @@ mod tests {
             allowed_now(&server, &only_route(&yard, 0, 1)),
             "shop.example:443 is on the list of yard yard-1.\nIn 1 running yard \
              shop.example:443 stays closed for direct connections while it runs, because of a \
-             key route or pushing.\n"
+             key, a key route or pushing.\n"
         );
         let model_closed = AllowedNow {
             model_closed: 1,
@@ -2716,6 +2739,18 @@ mod tests {
         // A repair reaches the running yard: the route reads the key for each request.
         let repaired = "requests of this run reach api.github.com with it from then on";
         assert!(text.contains(repaired), "{text}");
+        // A key stored again with another header reaches its server only in that header, as the
+        // yard was told the old one at its start. The control: the damaged key above says nothing
+        // of a header.
+        let new_header = "from then on when they carry it in the new header.";
+        assert!(!text.contains(new_header), "{text}");
+        let old = crate::keys::UnusableKey {
+            why: crate::keys::OLD_HEADER,
+            ..key
+        };
+        let line = key_unusable(&old, "api.github.com");
+        assert!(line.contains(repaired), "{line}");
+        assert!(line.contains(new_header), "{line}");
     }
 
     #[test]
@@ -3204,5 +3239,46 @@ mod tests {
             off_text.contains("Preset servers closed: api.anthropic.com:443."),
             "{off_text}"
         );
+    }
+
+    #[test]
+    fn before_memory_guard_does_not_suggest_higher_memory_at_cap() {
+        // On a 4 GiB computer, shared = 2 GiB and most_of_one_yard(2 GiB) = 1842 MiB (the default).
+        let shared = crate::types::shared_memory(4 << 30);
+        let cap = crate::types::most_of_one_yard(shared);
+        let at_cap = YardLimits {
+            memory_bytes: cap,
+            guaranteed_memory_bytes: Some(shared / crate::types::GUARANTEED_PARTS),
+            ..YardLimits::default()
+        };
+        let below_cap = YardLimits {
+            memory_bytes: 512 << 20,
+            ..at_cap.clone()
+        };
+
+        // Positive control: OwnLimit omits `--memory` at cap; BeforeMemoryGuard keeps it below cap.
+        let own =
+            memory_cause_sentence_for(Some(MemoryCause::OwnLimit), Some(&at_cap), Some(cap), None);
+        assert!(!own.contains("--memory"), "OwnLimit at cap: {own}");
+        let guard_below = memory_cause_sentence_for(
+            Some(MemoryCause::BeforeMemoryGuard),
+            Some(&below_cap),
+            Some(cap),
+            None,
+        );
+        assert!(
+            guard_below.contains("give it a higher limit with --memory"),
+            "{guard_below}"
+        );
+
+        // At or above the cap, BeforeMemoryGuard must omit `--memory` and still advise fewer jobs.
+        let guard_at = memory_cause_sentence_for(
+            Some(MemoryCause::BeforeMemoryGuard),
+            Some(&at_cap),
+            Some(cap),
+            None,
+        );
+        assert!(!guard_at.contains("--memory"), "{guard_at}");
+        assert!(guard_at.contains("fewer build jobs"), "{guard_at}");
     }
 }

@@ -411,9 +411,9 @@ def place_of(project, yard):
 
 def can_be_tested(facts):
     """Every yard whose run has ended, whose copy is confirmed, and that has a commit. `commits` can be null, for example with new commits on two
-    branches: only a 0 counts as none, and another fact must still confirm the copy."""
+    branches: only a 0 counts as none, and another fact must still confirm the copy. A yard stopped after a signal to this script counts too."""
     return (facts.get("commits") != 0 and not copy_unconfirmed(facts)
-            and bool(facts.get("yard")) and end_in(facts) not in (None, "not-started") and not signals)
+            and bool(facts.get("yard")) and end_in(facts) not in (None, "not-started"))
 
 
 def said_by_tests():

@@ -4,17 +4,20 @@
 #            when the agent is in the middle of something. `again`: put landed commits of the agent
 #            onto the owner's branch.
 #   new ref  the owner's new commit, and their branch.
-#   ours     the commits of the owner that the copy has got before, the base first.
-#   locked   the protected places.
-#   again    only for `again`: where the landing ended, and the agent's commits of it, each after its
-#            parents.
-#   locks    how many locks an interrupted delivery left behind, then their names.
+#   ours         the commits of the owner that the copy has got before, the base first.
+#   locked       the protected places of this run.
+#   placeholders all copy-protected places across Sandyard and every built-in preset, for clearing
+#                only empty placeholders that Sandyard itself created and listed in `.git/info/exclude`.
+#   again        only for `again`: where the landing ended, and the agent's commits of it, each after its
+#                parents.
+#   locks        how many locks an interrupted delivery left behind, then their names.
 # and then the start of every Git command. Ends with 10 and the list of files at a conflict, with 11
-# when files are in the way, with 13 when the branch is open in another worktree, and with 14 when it is
-# not certain that only the agent's own changes come back, or when they do not fit.
-how=$1 new=$2 ref=$3 ours=$4 locked=$5 again=$6
-locks=$7
-shift 7
+# when files are in the way, with 13 when the branch is open in another worktree, with 14 when it is
+# not certain that only the agent's own changes come back, or when they do not fit, and with 15 and
+# the NUL-separated list of changed or untracked files in the way.
+how=$1 new=$2 ref=$3 ours=$4 locked=$5 placeholders=$6 again=$7
+locks=$8
+shift 8
 while [ "$locks" -gt 0 ]; do
     rm -f -- "$1" || exit 12
     shift
@@ -43,6 +46,21 @@ restore_locked() {
         for place in $locked; do
             $own "--attr-source=$new" restore --worktree "--source=$new" -- "$place" 2>/dev/null
         done
+    done
+}
+
+# Only empty placeholders that Sandyard itself made (and listed in `.git/info/exclude`) may be
+# cleared. A non-empty file, a link, a committed or staged file, or an empty file that the agent
+# created without Sandyard listing it stays in place.
+clean_placeholders() {
+    for place in $placeholders; do
+        [ -z "$($git ls-files -- "$place")" ] || continue
+        grep -qxF -e "/$place" .git/info/exclude 2>/dev/null || continue
+        if [ ! -L "$place" ] && [ -f "$place" ] && [ ! -s "$place" ]; then
+            rm -f -- "$place"
+        elif [ ! -L "$place" ] && [ -d "$place" ]; then
+            rmdir -- "$place" 2>/dev/null || true
+        fi
     done
 }
 
@@ -85,6 +103,7 @@ if [ "$how" = give ] || [ "$how" = busy ]; then
             left="$left $place"
         fi
     done
+    clean_placeholders
     restore_locked
     if [ -n "$take" ]; then
         $own read-tree "$head" || fail
@@ -240,11 +259,9 @@ if { [ "$to" != "$head" ] || [ "$head" = "$new" ]; } && [ "$($git symbolic-ref -
 fi
 
 # An agent cannot write to the protected places, but it can commit something else for them. And an
-# empty file can stand there, from the wall. Both would be in the way of the merge.
+# empty placeholder can stand there, from the wall (including from an earlier run with another preset).
+clean_placeholders
 for place in $locked; do
-    if [ -f "$place" ] && [ ! -s "$place" ] && [ -z "$($git ls-files -- "$place")" ]; then
-        rm -f "$place"
-    fi
     $git restore --worktree --ignore-skip-worktree-bits -- "$place" 2>/dev/null
 done
 # Git would bring back a file that the agent has deleted or renamed, without a word.
@@ -260,13 +277,32 @@ $git ls-files -z | sort -z | comm -z -12 - /tmp/changed >/tmp/marked
 for mark in --no-skip-worktree --no-assume-unchanged; do
     $git update-index -z "$mark" --stdin </tmp/marked || fail
 done
+# Lists dirty, staged, or untracked/ignored files that collide with `/tmp/changed` as raw
+# NUL-delimited bytes so names with line breaks, tabs, quotes, leading dashes, or non-UTF-8
+# bytes stay intact. Falls back to exit 11 if Git stopped for another reason (no tab-indented
+# file list in stderr) or if no exact path matched (for example a type conflict).
+blocked() {
+    cat /tmp/said >&2
+    LC_ALL=C grep -aq "^$(printf '\t')" /tmp/said || exit 11
+    $git update-index -q --refresh >/dev/null 2>&1 || true
+    {
+        $git diff-files -z --name-only
+        $git diff-index --cached -z --name-only "$head"
+        $git ls-files -z --others
+    } | sort -zu | comm -z -12 - /tmp/changed >/tmp/blocked
+    if [ -s /tmp/blocked ]; then
+        cat /tmp/blocked
+        exit 15
+    fi
+    exit 11
+}
 # Nothing is merged here any more. Git only moves the files to the commit that is ready.
 if [ "$how" = again ]; then
-    $git checkout -q --no-overwrite-ignore -B "${ref#refs/heads/}" "$to" >/dev/null || exit 11
+    $git checkout -q --no-overwrite-ignore -B "${ref#refs/heads/}" "$to" >/dev/null 2>/tmp/said || blocked
     cat /tmp/back
 else
     $git merge --ff-only --no-overwrite-ignore --no-autostash --no-squash --no-verify-signatures \
-        --no-stat "$to" >/dev/null || exit 11
+        --no-stat "$to" >/dev/null 2>/tmp/said || blocked
 fi
 [ "$($git rev-parse HEAD)" = "$to" ] || fail "Git has not moved the files to the merge."
 restore_locked

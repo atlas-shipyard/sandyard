@@ -148,13 +148,24 @@ pub(crate) fn limits(rules: &Rules) -> SandyardResult<SharedLimits> {
 }
 
 pub(crate) fn limits_on(release: &str, rules: &Rules) -> SandyardResult<SharedLimits> {
-    let memory = host_memory()?;
+    limits_for(release, host_memory()?, processors()?, rules)
+}
+
+fn limits_for(
+    release: &str,
+    memory: u64,
+    cpus: u32,
+    rules: &Rules,
+) -> SandyardResult<SharedLimits> {
     let mut limits = SharedLimits::from_host_capacity(
         memory,
-        processors()?,
+        cpus,
         rules.shared_memory_limit_bytes,
         rules.shared_cpu_quota_percent,
     )?;
+    if limits.max_memory_bytes < MIN_MEMORY_BYTES {
+        return Err(crate::rules::too_little_host_memory(memory));
+    }
     if !slice_may_have_a_cpu_limit(release) {
         limits.cpu_quota_percent = None;
     }
@@ -2401,5 +2412,27 @@ mod tests {
                 "{running}"
             );
         }
+    }
+
+    #[test]
+    fn shared_limits_refuse_computer_with_less_than_one_yard_of_shared_memory() {
+        let mut rules = Rules::default();
+        rules.limits.memory_bytes = MIN_MEMORY_BYTES;
+        // Positive control: a 1 GiB host allows a 512 MiB shared limit.
+        let ok = limits_for("6.18.0", 1024 << 20, 2, &rules).unwrap();
+        assert_eq!(ok.max_memory_bytes, 512 << 20);
+
+        // On a 480 MiB host, even passing `--memory 256M` must refuse plainly instead of
+        // letting `run`/`test` silently cap the yard down to 240 MiB below MIN_MEMORY_BYTES.
+        let err = limits_for("6.18.0", 480 << 20, 2, &rules).unwrap_err();
+        assert_eq!(err.kind, RefusalKind::SharedLimitExceeded, "{err:?}");
+        assert!(
+            err.message.contains("480 MiB")
+                && err.message.contains("240 MiB")
+                && err.message.contains("256 MiB"),
+            "{err}"
+        );
+        // `most_of_one_yard` still never raises a limit above what the computer can give.
+        assert_eq!(crate::types::most_of_one_yard(240 << 20), 240 << 20);
     }
 }

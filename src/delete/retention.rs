@@ -567,10 +567,13 @@ fn inspect_locked(
     look: impl FnOnce(&YardLayout, &YardLock) -> SandyardResult<Vec<Seen>>,
 ) -> Inspection {
     let Gathered {
-        mut found, no_work, ..
+        mut found,
+        no_work,
+        delivers,
+        ..
     } = gather(project, layout, lock, ask, TREE_LIMITS, look);
     // Only the list needs the sizes. The decision about the token has already been made.
-    let details = checkpoint::ignored_for_prune(layout, no_work);
+    let details = checkpoint::ignored_for_prune(layout, no_work, &delivers);
     if !details.is_empty() {
         // Count the copies below on their own lines, leaving all other checkpoints together.
         found.reasons.retain_mut(|reason| {
@@ -596,6 +599,8 @@ struct Gathered {
     found: Inspection,
     late: bool,
     no_work: Vec<Kept>,
+    /// The old copies that can hold the last copy of a delivery, see [`checkpoint::MAY_DELIVER`].
+    delivers: BTreeSet<String>,
     owned: Vec<witness::Claim>,
 }
 
@@ -624,6 +629,7 @@ fn gather(
                 found,
                 late: false,
                 no_work: vec![],
+                delivers: BTreeSet::new(),
                 owned: vec![],
             };
         }
@@ -687,6 +693,7 @@ fn gather(
         found,
         late,
         no_work: keep.no_work,
+        delivers: keep.delivers,
         owned: keep.owned,
     }
 }
@@ -1050,6 +1057,7 @@ fn its_folder(layout: &YardLayout, lock: &YardLock) -> SandyardResult<File> {
 struct Keep {
     reasons: Vec<KeepReason>,
     no_work: Vec<Kept>,
+    delivers: BTreeSet<String>,
     /// What the look has counted as the owner's.
     owned: Vec<witness::Claim>,
 }
@@ -1218,21 +1226,24 @@ impl Keep {
                 let detail = saved
                     .old_work
                     .first()
-                    .map(|first| {
-                        let same = match saved.old_work.len() {
-                            1 => "",
-                            _ => ", and with another number another one",
-                        };
-                        format!(
-                            "{}.{lost} This command deletes {} for good{same}: {}",
+                    .map(|first| match saved.delivers.contains(first.id()) {
+                        true => format!(
+                            "{}.{lost} Old copy {} {}",
+                            named.join("; "),
+                            first.id(),
+                            checkpoint::MAY_DELIVER
+                        ),
+                        false => format!(
+                            "{}.{lost} This command deletes {} for good: {}",
                             named.join("; "),
                             first.id(),
                             first.give_up(layout)
-                        )
+                        ),
                     })
                     .or_else(|| (!lost.is_empty()).then(|| lost.trim_start().to_owned()));
                 self.push(KeepKind::Checkpoint, None, saved.all, detail);
                 self.no_work = saved.no_work;
+                self.delivers = saved.delivers;
             }
             Ok(None) => {
                 let preview =
@@ -1257,6 +1268,9 @@ impl Keep {
         let look = found.map(|s| &s.look);
         let head = found.and_then(|s| s.head.as_deref());
         let meta = yards::read_copy_metadata(&layout.copy_meta_file);
+        let is_expected = expected.contains(&&*folder);
+        let copy = KeptCopy::of(folder, meta.as_ref().ok());
+        let copy = Some(&copy);
         if let (
             Some(Seen {
                 look: Ok(_), owned, ..
@@ -1266,12 +1280,9 @@ impl Keep {
         {
             match witness::Claim::all(meta, owned) {
                 Ok(claims) => self.owned.extend(claims),
-                Err(e) => self.error(KeepKind::Unreadable, None, &e),
+                Err(e) => self.error(KeepKind::Unreadable, copy, &e),
             }
         }
-        let is_expected = expected.contains(&&*folder);
-        let copy = KeptCopy::of(folder, meta.as_ref().ok());
-        let copy = Some(&copy);
         self.add(KeepKind::ExtraCopy, copy, (!is_expected).into());
         let unreadable = KeepKind::Unreadable;
         match look {
@@ -2662,7 +2673,6 @@ mod tests {
                  /store/{seq:06} /store/{seq:06}.json"
             )
         };
-        let same = ", and with another number another one";
         assert_eq!(named(&[(1, None), (2, Some(0))]), "2 checkpoints");
         let one = |seq: u64| {
             format!(
@@ -2675,7 +2685,7 @@ mod tests {
         );
         assert_eq!(
             named(&[(1, None), (2, Some(1)), (3, Some(0)), (4, Some(1))]),
-            format!("4 checkpoints: {}; {}{}", one(2), one(4), command(2, same))
+            format!("4 checkpoints: {}; {}{}", one(2), one(4), command(2, ""))
         );
         let many: Vec<_> = (1..=7).map(|seq| (seq, Some(1))).collect();
         let first: Vec<_> = (1..=5).map(one).collect();
@@ -2684,7 +2694,7 @@ mod tests {
             format!(
                 "7 checkpoints: {}; 2 more old copies{}",
                 first.join("; "),
-                command(1, same)
+                command(1, "")
             )
         );
     }
@@ -3892,6 +3902,39 @@ mod tests {
         }
     }
 
+    /// A project that is gone cannot answer for its claim. When a branch of another project moves later in
+    /// the same search, the refusal stays, so a preview does not say that the yard would go. The
+    /// control: without the move, the same refusal.
+    #[test]
+    fn a_claim_that_failed_still_counts_when_a_branch_moves_later() {
+        let (away, h) = (History(Case::new()), History(Case::new()));
+        let claim = |h: &History| {
+            let note = h.note();
+            let owned = witness::Owned {
+                landed: vec![note.base_commit.clone()],
+                ..witness::Owned::default()
+            };
+            witness::Claim::all(&note, &owned).unwrap().remove(0)
+        };
+        let (failed, good) = (claim(&away), claim(&h));
+        fs::remove_dir_all(away.0.folder.path().join("linked")).unwrap();
+        for moves in [false, true] {
+            let owner = owner_git(&h);
+            witness::AFTER_CLAIM.set(Some(Box::new(move || {
+                if moves {
+                    owner(&["commit", "-q", "--allow-empty", "-m", "later"]);
+                }
+            })));
+            let claims = vec![failed.clone(), good.clone(), good.clone()];
+            let mut held = witness::Held::new(claims, soon(), false);
+            let found = held.find();
+            witness::AFTER_CLAIM.set(None);
+            let e = found.map(|found| found.moved).unwrap_err();
+            assert_eq!(e.kind, RefusalKind::GitFailed, "moves {moves}: {e:?}");
+            assert_eq!(held.blocked, [0], "moves {moves}");
+        }
+    }
+
     /// A branch that moves before every comparison, a folder that is gone after the search, and one that
     /// is gone before it: each says what it is.
     #[test]
@@ -4715,14 +4758,14 @@ mod tests {
         // What a later version keeps in its yard is not known here.
         let path = case.layout.yard_dir.join("identity");
         let before = fs::read_to_string(&path).unwrap();
-        fs::write(&path, before.replacen('{', "{\"needs\":10,", 1)).unwrap();
+        fs::write(&path, before.replacen('{', "{\"needs\":11,", 1)).unwrap();
         let kept = remove_if_nothing_is_lost(&case.paths, &case.project, &yard, &[], &limits, none);
         let Retention::Kept(reasons) = kept else {
             panic!("{kept:?}")
         };
         let detail = reasons[0].detail.as_ref().unwrap();
         assert!(
-            detail.contains("yard-1 needs Sandyard 0.10 or newer"),
+            detail.contains("yard-1 needs Sandyard 0.11 or newer"),
             "{detail}"
         );
         fs::write(&path, before).unwrap();
@@ -5699,6 +5742,7 @@ sys.stdin.read()
         let instance = "0123456789abcdef0123456789abcdef";
         let found = |instance: &str, ms: u64, kinds: &[KeepKind], late| Gathered {
             no_work: vec![],
+            delivers: BTreeSet::new(),
             owned: vec![],
             found: serde_json::from_value(serde_json::json!({
                 "instance": instance,
@@ -5987,5 +6031,204 @@ sys.stdin.read()
         assert_eq!(Rechecked::failed(&other).answer, Recheck::Unreadable);
         let busy = Refusal::new(RefusalKind::YardBusy, "busy");
         assert_eq!(Rechecked::failed(&busy).answer, Recheck::Busy);
+    }
+
+    /// An old copy that a start kept only for an empty folder has its own line in the list of
+    /// `prune`, with its size and the command that deletes it, as one with ignored files has. Neither
+    /// gets that command while a commit was delivered to it: the copy can hold its last copy, and
+    /// `delete` asks about that before anything goes.
+    #[test]
+    fn prune_names_an_old_copy_and_offers_no_command_that_deletes_a_delivery() {
+        let kinds = [
+            ("empty", false),
+            ("empty", true),
+            ("ignored", false),
+            ("ignored", true),
+            ("work", false),
+            ("work", true),
+        ];
+        // Also when the worktree of the old copy and its Git folder are really gone.
+        let all = kinds.into_iter().flat_map(|k| [(k, false), (k, true)]);
+        for ((held, delivered), gone) in all {
+            let case = Case::new();
+            case.record(&case.copies);
+            let cp = case.yard().join("checkpoints");
+            ensure_private_dir(&cp).unwrap();
+            let copy_dir = cp.join("000001");
+            ensure_private_dir(&copy_dir).unwrap();
+            fs::create_dir(copy_dir.join("kept")).unwrap();
+            let mut meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+            assert!(meta.place.worktree.exists());
+            if delivered {
+                meta.given = vec!["ab".repeat(20)];
+            }
+            if gone {
+                meta.place.worktree = case.yard().join("removed");
+                meta.place.git_dir = case.yard().join("removed-git");
+            }
+            let names = |is: bool| match is {
+                true => serde_json::json!({ "count": 1, "first": ["kept"] }),
+                false => serde_json::json!({ "count": 0, "first": [] }),
+            };
+            let note = serde_json::json!({
+                "seq": 1,
+                "copy": case.copies[1],
+                "meta": meta,
+                "kept": {
+                    "commits": u64::from(held == "work"),
+                    "ignored": names(held == "ignored"),
+                    "empty": names(held == "empty"),
+                }
+            });
+            let note_path = cp.join("000001.json");
+            fs::write(&note_path, serde_json::to_vec(&note).unwrap()).unwrap();
+            fs::set_permissions(&note_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let ended = |_: &RunId| Ok(ENDED.into());
+            let seen: Vec<_> = case
+                .copies
+                .iter()
+                .cloned()
+                .map(|copy| Seen {
+                    copy,
+                    look: Ok(Look::default()),
+                    head: None,
+                    owned: Default::default(),
+                })
+                .collect();
+            let found = inspect_locked(&case.project, &case.layout, &case.lock, &ended, |_, _| {
+                Ok(seen)
+            });
+            let what = format!("{held}, delivered {delivered}, gone {gone}");
+            let reason = found
+                .reasons
+                .iter()
+                .find(|r| r.kind == KeepKind::Checkpoint)
+                .expect("expected a Checkpoint keep reason");
+            let rendered = reason.to_string();
+            assert!(
+                reason.detail.is_some() && rendered.contains("000001"),
+                "{what}: {rendered:?}"
+            );
+            assert_eq!(
+                rendered.contains("rm -rf"),
+                !delivered,
+                "{what}: {rendered}"
+            );
+            if delivered {
+                assert!(
+                    rendered
+                        .contains("can hold the last copy of a commit that was delivered to it"),
+                    "{what}: {rendered}"
+                );
+                // The preview can pick another yard or refuse for another reason first, and it asks
+                // nothing once the worktree is gone. So nothing here promises what it says.
+                assert!(!rendered.contains("--dry-run"), "{what}: {rendered}");
+            }
+            let words = match held {
+                "empty" => "1 empty folder (\"kept\")",
+                "work" => "1 commit that no branch names",
+                _ => "1 entry that Git ignores (\"kept\")",
+            };
+            assert!(rendered.contains(words), "{what}: {rendered}");
+            assert_eq!(
+                rendered.contains("Git ignores."),
+                held == "ignored",
+                "{what}: {rendered}"
+            );
+            let all: u64 = found
+                .reasons
+                .iter()
+                .filter(|r| r.kind == KeepKind::Checkpoint)
+                .map(|r| r.count)
+                .sum();
+            assert_eq!(all, 1, "{what}: {:?}", found.reasons);
+        }
+    }
+
+    /// Two old copies with work, and only the second holds a delivery. The command that deletes the
+    /// first one does not invite anybody to put in the number of another copy.
+    #[test]
+    fn prune_invites_nobody_to_delete_another_old_copy() {
+        let case = Case::new();
+        case.record(&case.copies);
+        let cp = case.yard().join("checkpoints");
+        ensure_private_dir(&cp).unwrap();
+        for (id, delivered) in [("000001", false), ("000002", true)] {
+            ensure_private_dir(&cp.join(id)).unwrap();
+            let mut meta = yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+            if delivered {
+                meta.given = vec!["ab".repeat(20)];
+            }
+            let none = serde_json::json!({ "count": 0, "first": [] });
+            let note = serde_json::json!({
+                "seq": id.parse::<u64>().unwrap(),
+                "copy": case.copies[1],
+                "meta": meta,
+                "kept": { "commits": 1, "ignored": none, "empty": none }
+            });
+            let path = cp.join(format!("{id}.json"));
+            fs::write(&path, serde_json::to_vec(&note).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let ended = |_: &RunId| Ok(ENDED.into());
+        let seen: Vec<_> = (case.copies.iter().cloned())
+            .map(|copy| Seen {
+                copy,
+                look: Ok(Look::default()),
+                head: None,
+                owned: Default::default(),
+            })
+            .collect();
+        let found = inspect_locked(&case.project, &case.layout, &case.lock, &ended, |_, _| {
+            Ok(seen)
+        });
+        let reason = (found.reasons.iter())
+            .find(|r| r.kind == KeepKind::Checkpoint)
+            .expect("expected a Checkpoint keep reason");
+        let rendered = reason.to_string();
+        assert!(
+            rendered.contains("000001") && rendered.contains("000002"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("another number"), "{rendered}");
+        assert!(!rendered.contains("/000002 "), "{rendered}");
+    }
+
+    #[test]
+    fn prune_names_the_copy_on_unclear_claims_and_interrupted_landing() {
+        let case = Case::new();
+        let copies = case.copies.clone();
+        let outcome = case.decide_with(
+            move |_, _| {
+                Ok(vec![
+                    Seen {
+                        copy: copies[0].clone(),
+                        look: Ok(Look::default()),
+                        head: None,
+                        owned: witness::Owned::default(),
+                    },
+                    Seen {
+                        copy: copies[1].clone(),
+                        look: Ok(Look::default()),
+                        head: None,
+                        owned: witness::Owned {
+                            unknown: true,
+                            ..witness::Owned::default()
+                        },
+                    },
+                ])
+            },
+            |_| (),
+        );
+        let unreadable = outcome
+            .reasons
+            .iter()
+            .find(|r| r.kind == Unreadable)
+            .expect("unclear claims must produce an Unreadable keep reason");
+        assert!(
+            unreadable.copy.is_some(),
+            "prune must name the copy with unclear claims: {unreadable:?}"
+        );
     }
 }

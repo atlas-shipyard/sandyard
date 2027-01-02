@@ -152,6 +152,45 @@ pub fn protected_paths_for_run(preset: Option<&PresetSpec>) -> SandyardResult<Ve
     Ok(all)
 }
 
+/// Copy-side protected paths for this run (`preset` or base only), as relative names.
+pub(crate) fn copy_protected_places(preset: Option<&PresetSpec>) -> SandyardResult<Vec<String>> {
+    Ok(protected_paths_for_run(preset)?
+        .into_iter()
+        .filter(|p| p.root == ProtectedRoot::Copy)
+        .map(|p| p.relative_path.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// All copy-side protected paths across base Sandyard and every built-in preset, deduplicated in
+/// stable order. One shared source for placeholder cleanup across preset switches.
+pub(crate) fn all_copy_protected_paths() -> SandyardResult<Vec<ProtectedPath>> {
+    let mut all: Vec<ProtectedPath> = Vec::new();
+    let mut push = |p: ProtectedPath| {
+        if p.root == ProtectedRoot::Copy
+            && !all.iter().any(|seen| seen.relative_path == p.relative_path)
+        {
+            all.push(p);
+        }
+    };
+    for p in protected_paths_for_run(None)? {
+        push(p);
+    }
+    for preset in crate::presets::all_presets()? {
+        for p in preset.protected_paths {
+            push(p);
+        }
+    }
+    Ok(all)
+}
+
+/// Relative names of [`all_copy_protected_paths`].
+pub(crate) fn all_copy_protected_places() -> SandyardResult<Vec<String>> {
+    Ok(all_copy_protected_paths()?
+        .into_iter()
+        .map(|p| p.relative_path.to_string_lossy().into_owned())
+        .collect())
+}
+
 fn inside(root: ProtectedRoot) -> &'static Path {
     Path::new(match root {
         ProtectedRoot::Copy => INSIDE_COPY_DIR,
@@ -922,6 +961,13 @@ fn read_only_mounts(dirs: Vec<CheckedDir>) -> SandyardResult<Vec<VerifiedMount>>
 }
 
 /// The tool folders of the owner, read-only and under their own path.
+/// Puts tool folders in the order in which [`tool_mounts`] takes them: an outer folder before the
+/// folders in it. The list of the rules keeps its own order, which is the order of the search for
+/// an agent.
+pub(crate) fn in_mount_order(tool_dirs: &mut [CheckedDir]) {
+    tool_dirs.sort_by(|a, b| a.path().cmp(b.path()));
+}
+
 fn tool_mounts(dirs: Vec<CheckedDir>, paths: &SandyardPaths) -> SandyardResult<Vec<VerifiedMount>> {
     let mut mounts: Vec<VerifiedMount> = Vec::new();
     for dir in dirs {
@@ -1375,5 +1421,48 @@ mod tests {
             let found = end_of_link(Path::new(link), Path::new(target));
             assert_eq!(found.as_deref(), end.map(Path::new), "{link} -> {target}");
         }
+    }
+
+    /// `tools add` of an outer folder after an inner one writes a list with the inner one first.
+    /// A start mounts it, because it puts the folders in mount order first, as the supervisor does.
+    /// The list itself keeps the order of the search. The control: without that order the same
+    /// list is refused.
+    #[test]
+    fn a_list_with_an_inner_tool_folder_first_mounts() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let base = tempfile::tempdir_in(&target).unwrap();
+        let home = fs::canonicalize(base.path()).unwrap();
+        let paths = SandyardPaths::with_base(&home.join("sandyard-state"));
+        let outer = home.join("tools");
+        let inner = outer.join("sub");
+        fs::create_dir_all(&inner).unwrap();
+        let config = paths.config_file.parent().unwrap();
+        fs::create_dir_all(config).unwrap();
+        fs::set_permissions(config, Permissions::from_mode(0o700)).unwrap();
+        let first = toml::Value::from(inner.to_str().unwrap());
+        fs::write(&paths.config_file, format!("tool_dirs = [{first}]\n")).unwrap();
+        fs::set_permissions(&paths.config_file, Permissions::from_mode(0o600)).unwrap();
+        crate::rules::add_global_tool_dirs(
+            &paths,
+            std::slice::from_ref(&outer),
+            std::slice::from_ref(&inner),
+            || Ok(()),
+        )
+        .unwrap();
+        let rules = crate::rules::load_rules_of_the_files(&paths, None).unwrap();
+        assert_eq!(rules.tool_dirs, [inner.clone(), outer.clone()]);
+        let var = |name: &str| (name == "HOME").then(|| home.clone().into());
+        let owner = crate::tools::Owner::new(&home, var, &paths).unwrap();
+        let checked = || crate::tools::validate_tool_dirs(&rules.tool_dirs, &owner).unwrap();
+        let refused = tool_mounts(checked(), &paths).unwrap_err();
+        assert!(
+            refused.message.contains("after a folder that lies in it"),
+            "{refused:?}"
+        );
+        let mut sorted = checked();
+        in_mount_order(&mut sorted);
+        let mounts = tool_mounts(sorted, &paths).unwrap();
+        let targets: Vec<_> = mounts.iter().map(|m| m.target.clone()).collect();
+        assert_eq!(targets, [outer, inner]);
     }
 }

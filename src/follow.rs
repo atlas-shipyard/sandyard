@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::escape::escape_untrusted;
 use crate::folders::{open_checked_dir, open_checked_file, optional_anchor};
 use crate::hints::Moment;
 use crate::json::write_line;
@@ -24,19 +23,14 @@ use crate::log::{RunLog, ServerState, show, show_seeded};
 use crate::service::service_result;
 use crate::supervisor::running;
 use crate::types::{
-    CheckedFile, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_NAME_MAX_CHARS, EndReason, LogEvent,
-    MemoryCause, NonoAuditStatus, Refusal, RefusalKind, RunId, SandyardPaths, SandyardResult,
-    Timestamp, YardId, count,
+    CheckedFile, DEFAULT_LOG_MAX_BYTES, EndReason, LogEvent, NonoAuditStatus, Refusal, RefusalKind,
+    RunId, SandyardPaths, SandyardResult, Timestamp, YardId, count,
 };
-use crate::yards::{find_yard_to_look_at, identify_project, name_in_commands};
+use crate::yards::{find_yard_to_look_at, identify_project};
 use serde::Serialize;
 
-/// For texts that do not come from a program in the yard (matches `src/log.rs`).
-const OTHER_TEXT_MAX_CHARS: usize = 300;
 /// Maximum number of line problems reported individually (matches `src/log.rs`).
 const MAX_PROBLEMS: usize = 100;
-/// What [`escape_untrusted`] may add when truncating a text (matches `src/log.rs`).
-const MARK_CHARS: usize = 40;
 /// Maximum size of one log line in bytes (matches `src/log.rs::newest_log`'s `1 << 20` limit and
 /// bounds per-line memory well above any legal `LogEvent` line).
 const MAX_LINE_BYTES: usize = 1 << 20;
@@ -90,6 +84,22 @@ pub fn run_follow_command(
     if path.symlink_metadata().is_err() {
         return Err(missing_log(run_id));
     }
+    // As `sandyard log`: a `--project` of another project is refused before anything is shown.
+    let of_log = || {
+        let log = crate::log::read_run_log(&path).ok()?;
+        match log.events.into_iter().next()? {
+            LogEvent::Start { yard, run_id, .. } if paths.run_log_path(&run_id) == path => {
+                Some((yard, run_id))
+            }
+            _ => None,
+        }
+    };
+    // Only the first line says whose run it is, also with `--yard`.
+    if project.is_some()
+        && let Some((yard, run)) = of_log()
+    {
+        crate::log::name_the_yard(paths, project, &yard, &run)?;
+    }
     let checked = open_log(&path)?;
     let file = File::open(checked.fd_path()).map_err(failed("open the log"))?;
     let mut source = RealLogFile {
@@ -104,6 +114,11 @@ pub fn run_follow_command(
         target_yard,
         target_run,
     );
+    tracker.file_run = source
+        .path
+        .file_name()
+        .and_then(|name| name.to_str()?.strip_suffix(".jsonl"))
+        .and_then(|run| RunId::new(run).ok());
     let mut stdout = io::stdout().lock();
     follow_source(
         &mut source,
@@ -314,6 +329,8 @@ impl FollowSource for RealLogFile {
 trait RunMonitor {
     fn on_data(&mut self) {}
     fn on_start(&mut self, _yard_id: &YardId, _run_id: &RunId) {}
+    /// Just before the text of a blocked server, which can name a command to allow it.
+    fn before_advice(&mut self) {}
     fn status(&mut self) -> RunStatus {
         RunStatus::Unknown
     }
@@ -329,6 +346,10 @@ struct RunTracker {
     saw_start: bool,
     started: Instant,
     unanswered: u8,
+    /// The run whose log this is, by the name of its file. Only a start line of that run proves a yard.
+    file_run: Option<RunId>,
+    /// The yard and the run of that start line, for asking again before advice is printed.
+    advice_for: Option<(YardId, RunId)>,
 }
 
 impl RunTracker {
@@ -338,7 +359,9 @@ impl RunTracker {
         yard: Option<YardId>,
         run_id: Option<RunId>,
     ) -> Self {
+        let file_run = run_id.clone();
         Self {
+            file_run,
             paths: with_real_data(&paths),
             project,
             yard,
@@ -347,6 +370,7 @@ impl RunTracker {
             saw_start: false,
             started: Instant::now(),
             unanswered: 0,
+            advice_for: None,
         }
     }
 }
@@ -452,8 +476,22 @@ impl RunMonitor for RunTracker {
         self.yard.get_or_insert_with(|| yard_id.clone());
         self.run_id.get_or_insert_with(|| run_id.clone());
         self.saw_start |= self.run_id.as_ref() == Some(run_id);
-        if let Ok(project) = identify_project(self.project.as_deref().unwrap_or(Path::new("."))) {
-            name_in_commands(&self.paths, &project, yard_id);
+        self.advice_for =
+            (self.file_run.as_ref() == Some(run_id)).then(|| (yard_id.clone(), run_id.clone()));
+        crate::printed::withhold(Some(crate::log::NO_START));
+        self.before_advice();
+    }
+
+    /// Asked again before each command: a yard that is being made records its run a moment after the
+    /// first line, and a project can be replaced while the run goes on.
+    fn before_advice(&mut self) {
+        // Also after an earlier command: the project can have been replaced since.
+        let Some((yard, run)) = &self.advice_for else {
+            return;
+        };
+        // A refusal came before the first line. If the yard has changed since, no command is named.
+        if crate::log::name_the_yard(&self.paths, self.project.as_deref(), yard, run).is_err() {
+            crate::printed::withhold(Some(crate::log::OTHER_PROJECT));
         }
     }
 
@@ -469,142 +507,44 @@ impl RunMonitor for RunTracker {
 /// Validates that `line` parses as a `LogEvent` and all untrusted text fields match [`crate::log`]
 /// escaping invariants.
 fn believed(line: &[u8]) -> Option<LogEvent> {
-    let mut event = serde_json::from_slice(line).ok()?;
-    if matches!(event, LogEvent::FileBlock { .. }) {
-        return None;
-    }
-    if matches!(
-        event,
-        LogEvent::End {
-            reason,
-            memory_cause: Some(_),
-            ..
-        } if reason != EndReason::MemoryLimitExceeded
-    ) || matches!(
-        event,
-        LogEvent::End {
-            memory_cause,
-            memory_unwritten: Some(_),
-            ..
-        } if memory_cause != Some(MemoryCause::OwnLimit)
-    ) {
-        return None;
-    }
-    let escaped = |(text, max): (&mut String, usize)| {
-        let rest = text.replace(['\\', '"'], "");
-        text.chars().count() <= max + MARK_CHARS
-            && escape_untrusted(rest.as_bytes(), usize::MAX) == rest
-    };
-    texts(&mut event).into_iter().all(escaped).then_some(event)
+    crate::log::believed(line)
 }
 
-/// Every free text of an event and its maximum length (mirrors `src/log.rs`).
-fn texts(event: &mut LogEvent) -> Vec<(&mut String, usize)> {
-    let other = |text| (text, OTHER_TEXT_MAX_CHARS);
-    match event {
-        LogEvent::Start {
-            version,
-            allowed_servers,
-            rules_checksum,
-            ..
-        } => {
-            let servers = allowed_servers.iter_mut().map(|s| &mut s.host);
-            servers
-                .chain([version, rules_checksum])
-                .map(other)
-                .collect()
-        }
-        LogEvent::Connection { host, rule, .. } => {
-            let max = DEFAULT_LOG_NAME_MAX_CHARS;
-            vec![(host, max), (rule, max)]
-        }
-        LogEvent::FileBlock { path, .. } => vec![other(path)],
-        LogEvent::Problem { message, .. } => vec![other(message)],
-        LogEvent::ServerAllowed { host, .. } | LogEvent::ServerDenied { host, .. } => {
-            vec![(host, DEFAULT_LOG_NAME_MAX_CHARS)]
-        }
-        LogEvent::KeyUsed {
-            key,
-            host,
-            path,
-            reason,
-            ..
-        } => {
-            let mut items = vec![other(key), (host, DEFAULT_LOG_NAME_MAX_CHARS), other(path)];
-            items.extend(reason.iter_mut().map(other));
-            items
-        }
-        LogEvent::KeyOutcomeUnknown {
-            key,
-            host,
-            path,
-            reason,
-            ..
-        } => vec![
-            other(key),
-            (host, DEFAULT_LOG_NAME_MAX_CHARS),
-            other(path),
-            other(reason),
-        ],
-        LogEvent::ModelUsed {
-            server,
-            path,
-            reason,
-            place,
-            ..
-        } => {
-            let mut items = vec![other(server), other(path)];
-            items.extend(reason.iter_mut().chain(place).map(other));
-            items
-        }
-        LogEvent::ModelOff { server, .. } => vec![other(server)],
-        LogEvent::Push {
-            repository,
-            reference,
-            old_commit,
-            new_commit,
-            reason,
-            ..
-        } => [repository, reference, old_commit, new_commit]
-            .into_iter()
-            .chain(reason.iter_mut())
-            .map(other)
-            .collect(),
-        LogEvent::PullRequest {
-            repository,
-            branch,
-            reason,
-            ..
-        } => [repository, branch]
-            .into_iter()
-            .chain(reason.iter_mut())
-            .map(other)
-            .collect(),
-        LogEvent::Access {
-            variables,
-            routes,
-            settings,
-            ..
-        } => variables
-            .iter_mut()
-            .chain(routes)
-            .chain(settings.iter_mut())
-            .map(other)
-            .collect(),
-        LogEvent::Retained { detail, .. } => vec![other(detail)],
-        LogEvent::Sync { .. }
-        | LogEvent::Published { .. }
-        | LogEvent::Unpublished { .. }
-        | LogEvent::Exec { .. }
-        | LogEvent::Attached { .. }
-        | LogEvent::Detached { .. } => Vec::new(),
-        LogEvent::End { nono_audit, .. } => match nono_audit {
-            NonoAuditStatus::Intact => Vec::new(),
-            NonoAuditStatus::Tampered { detail }
-            | NonoAuditStatus::Truncated { detail }
-            | NonoAuditStatus::Unavailable { detail } => vec![other(detail)],
-        },
+/// Where `follow` writes. A pipe whose reader has gone says so only when something is written, and
+/// a quiet run can write nothing for hours, so it is also asked while nothing comes.
+trait Output: Write {
+    fn reader_is_gone(&self) -> bool {
+        false
     }
+}
+
+impl Output for io::StdoutLock<'_> {
+    fn reader_is_gone(&self) -> bool {
+        reader_is_gone(std::os::fd::AsFd::as_fd(self))
+    }
+}
+
+impl Output for Vec<u8> {}
+
+#[cfg(test)]
+impl Output for io::PipeWriter {
+    fn reader_is_gone(&self) -> bool {
+        reader_is_gone(std::os::fd::AsFd::as_fd(self))
+    }
+}
+
+/// The write end of a pipe without a reader has an error. A terminal, a file or a pipe that is still
+/// read has none.
+fn reader_is_gone(output: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut look = libc::pollfd {
+        fd: output.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `look` is one valid `pollfd` for the duration of `poll`, which does not wait.
+    let ready = unsafe { libc::poll(&raw mut look, 1, 0) };
+    ready == 1 && look.revents & libc::POLLERR != 0
 }
 
 /// Tracks whether the downstream writer closed the pipe so `follow` exits cleanly at once.
@@ -749,6 +689,8 @@ struct FollowState<'a, W: Write> {
     ended: bool,
     ended_at: Option<Instant>,
     hit_max_bytes: bool,
+    /// The sentence that no command is shown has been said.
+    said_withheld: bool,
 }
 
 impl<'a, W: Write> FollowState<'a, W> {
@@ -772,6 +714,7 @@ impl<'a, W: Write> FollowState<'a, W> {
             ended: false,
             ended_at: None,
             hit_max_bytes: false,
+            said_withheld: false,
         }
     }
 
@@ -823,12 +766,31 @@ impl<'a, W: Write> FollowState<'a, W> {
                 if let LogEvent::Start { yard, run_id, .. } = &event {
                     monitor.on_start(yard, run_id);
                 }
+                let is_blocked = matches!(
+                    event,
+                    LogEvent::Connection {
+                        decision: crate::types::ConnectionDecision::Blocked,
+                        ..
+                    }
+                );
+                // Only the text names a command, and the question reads every yard.
+                if is_blocked && !self.json {
+                    monitor.before_advice();
+                }
                 let is_end = matches!(event, LogEvent::End { .. });
                 if self.json {
                     write_line(&mut self.out, &event)?;
                 } else {
                     let text = self.formatter.format_event(event);
                     write_text(&mut self.out, &text)?;
+                    // Said once, after the first blocked server that gets no command.
+                    if is_blocked
+                        && !self.said_withheld
+                        && let Some(line) = crate::log::withheld_line()
+                    {
+                        self.said_withheld = true;
+                        write_text(&mut self.out, &line)?;
+                    }
                 }
                 if is_end {
                     self.ended = true;
@@ -1012,7 +974,7 @@ fn finish_without_end<W: Write>(state: &mut FollowState<'_, W>) -> SandyardResul
     Ok(IdleAction::Done)
 }
 
-fn handle_idle<W: Write>(
+fn handle_idle<W: Output>(
     state: &mut FollowState<'_, W>,
     source: &mut impl FollowSource,
     liveness_interval: Duration,
@@ -1022,6 +984,10 @@ fn handle_idle<W: Write>(
 ) -> SandyardResult<IdleAction> {
     if state.ended {
         state.finish_summary()?;
+        return Ok(IdleAction::Done);
+    }
+    if state.out.inner.reader_is_gone() {
+        state.out.broken_pipe = true;
         return Ok(IdleAction::Done);
     }
     if let Some(len) = source.current_len()?
@@ -1082,7 +1048,7 @@ fn handle_idle<W: Write>(
 #[allow(clippy::too_many_arguments)]
 fn follow_source(
     source: &mut impl FollowSource,
-    out: &mut impl Write,
+    out: &mut impl Output,
     json: bool,
     strange: usize,
     poll_interval: Duration,
@@ -1090,6 +1056,8 @@ fn follow_source(
     end_grace: Duration,
     monitor: &mut impl RunMonitor,
 ) -> SandyardResult<()> {
+    // No command names a yard before a start line of this run proves it.
+    crate::printed::withhold(Some(crate::log::NO_START));
     let mut state = FollowState::new(out, json, strange);
     let mut buf = [0_u8; READ_CHUNK];
     let mut next_check = Instant::now() + liveness_interval;
@@ -1820,7 +1788,7 @@ mod tests {
 
     fn follow_reader_for_test(
         source: &mut impl FollowSource,
-        out: &mut impl Write,
+        out: &mut impl Output,
         json: bool,
         strange: usize,
         poll_interval: Duration,
@@ -1925,19 +1893,27 @@ mod tests {
         )
         .unwrap();
 
-        let expected = show(&read_run_log(&writer.path).unwrap());
+        let shown = || show(&read_run_log(&writer.path).unwrap());
+        let with_command = shown();
+        assert!(
+            with_command.contains("To allow it from the next start: sandyard allow shop.example"),
+            "{with_command}"
+        );
+        // No yard records this run, so `follow` names no command, and neither does `show` then.
+        crate::printed::withhold(Some(crate::log::NO_START));
+        let expected = shown();
+        crate::printed::set(crate::printed::Place::default());
         let raw = fs::read(&writer.path).unwrap();
         let chunks = raw.chunks(7).map(|c| c.to_vec()).collect();
         let mut reader = PieceReader { chunks };
         let mut out = Vec::new();
         follow_reader_for_test(&mut reader, &mut out, false, 0, Duration::from_millis(1)).unwrap();
+        crate::printed::set(crate::printed::Place::default());
         let rendered = String::from_utf8(out).unwrap();
-        assert!(
-            rendered.contains("To allow it from the next start: sandyard allow shop.example"),
-            "{rendered}"
-        );
         assert!(rendered.contains("On the list, but refused."), "{rendered}");
-        assert_eq!(rendered, expected);
+        let note = "No command to allow a blocked server is shown, because the log does not say whose run it was. Such a command could change another project.\n";
+        assert_eq!(rendered.matches(note).count(), 1, "{rendered}");
+        assert_eq!(rendered.replacen(note, "", 1), expected);
     }
 
     #[test]
@@ -2004,6 +1980,7 @@ mod tests {
         impl FollowSource for ChannelReader {}
 
         struct SharedOut(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Output for SharedOut {}
         impl Write for SharedOut {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
@@ -2197,6 +2174,7 @@ mod tests {
     #[test]
     fn broken_pipe_stops_cleanly_without_error() {
         struct Broken;
+        impl Output for Broken {}
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
                 Err(io::Error::from(ErrorKind::BrokenPipe))
@@ -2471,6 +2449,7 @@ mod tests {
 
         let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         struct SharedOut(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Output for SharedOut {}
         impl Write for SharedOut {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
@@ -2886,6 +2865,9 @@ mod tests {
             fn on_start(&mut self, yard: &YardId, run: &RunId) {
                 self.0.on_start(yard, run);
             }
+            fn before_advice(&mut self) {
+                self.0.before_advice();
+            }
             fn status(&mut self) -> RunStatus {
                 self.0.status_with(|_| unreachable!(), |_| self.1)
             }
@@ -3187,5 +3169,568 @@ mod tests {
         })
         .unwrap();
         assert!(believed(&mem_end).is_some());
+    }
+
+    #[test]
+    fn follow_ends_when_the_reader_of_its_pipe_has_gone_while_the_run_is_quiet() {
+        use std::io::BufRead;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        struct SingleStartSource {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for SingleStartSource {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let left = &self.data[self.pos..];
+                if left.is_empty() {
+                    return Ok(0);
+                }
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl FollowSource for SingleStartSource {}
+
+        struct AliveUntilStopped(Arc<AtomicBool>);
+        impl RunMonitor for AliveUntilStopped {
+            fn status(&mut self) -> RunStatus {
+                if self.0.load(Ordering::Relaxed) {
+                    RunStatus::Ended
+                } else {
+                    RunStatus::Alive
+                }
+            }
+        }
+
+        let mut start_line = serde_json::to_vec(&sample_start()).unwrap();
+        start_line.push(b'\n');
+        let (read_end, mut write_end) = io::pipe().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut source = SingleStartSource {
+                data: start_line,
+                pos: 0,
+            };
+            let mut monitor = AliveUntilStopped(stop_bg);
+            let res = follow_source(
+                &mut source,
+                &mut write_end,
+                true,
+                0,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                Duration::ZERO,
+                &mut monitor,
+            );
+            let _ = tx.send(res);
+        });
+
+        let mut reader = io::BufReader::new(read_end);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"start\""), "{line}");
+        // The control: while somebody reads, `follow` goes on with the quiet run.
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // Downstream reader exits (like `| head -n 1`) while the yard stays alive and idle.
+        drop(reader);
+
+        let waited = rx.recv_timeout(Duration::from_millis(600));
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert!(
+            waited.is_ok(),
+            "follow_source hung after downstream pipe closed while the run stayed idle"
+        );
+    }
+
+    /// `log --follow` names the project of the yard in the command that it prints when the yard records the run
+    /// of the log's first line as running or as its last run, and the project that the yard records is still
+    /// there. Both are asked again before each command, also after an earlier one was shown. So a yard that is
+    /// being made, one that runs and one that has ended get it, and a project that is replaced meanwhile does
+    /// not. Without proof, no command, and the reason once: after a damaged first line or a gone yard.
+    #[test]
+    fn follow_names_the_project_of_the_yard_or_no_command() {
+        type Hook = Box<dyn FnOnce()>;
+        /// Runs the next hook just before each advice, as the world changes while the run goes on.
+        struct Ends(RunTracker, VecDeque<Option<Hook>>);
+        impl RunMonitor for Ends {
+            fn on_start(&mut self, yard: &YardId, run: &RunId) {
+                self.0.on_start(yard, run);
+            }
+            fn before_advice(&mut self) {
+                if let Some(Some(hook)) = self.1.pop_front() {
+                    hook();
+                }
+                self.0.before_advice();
+            }
+            fn status(&mut self) -> RunStatus {
+                RunStatus::Ended
+            }
+        }
+        let dir = test_dir();
+        let base = dir.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let make = |name: &str| {
+            let project = base.join(name);
+            for part in [".git/objects", ".git/refs"] {
+                fs::create_dir_all(project.join(part)).unwrap();
+            }
+            fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            project
+        };
+        let line = |event: LogEvent| {
+            let mut bytes = serde_json::to_vec(&event).unwrap();
+            bytes.push(b'\n');
+            bytes
+        };
+        let start = |run: &RunId, yard: &YardId| LogEvent::Start {
+            time: Timestamp::now(),
+            run_id: run.clone(),
+            yard: yard.clone(),
+            worktree_id: None,
+            preset: None,
+            version: "0.9.0".into(),
+            allowed_servers: Vec::new(),
+            limits: crate::types::YardLimits::default(),
+            shared_cpu_quota_percent: None,
+            rules_checksum: String::new(),
+        };
+        let blocked = line(LogEvent::Connection {
+            time: Timestamp::now(),
+            source: crate::types::EventSource::Nono,
+            host: "api.example.com".into(),
+            port: 443,
+            decision: crate::types::ConnectionDecision::Blocked,
+            rule: "not-on-list".into(),
+            address: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            count: 1,
+        });
+        // Two blocked servers, with a hook before each.
+        let follow = |first: Vec<u8>, run: &RunId, hooks: [Option<Hook>; 2]| {
+            crate::printed::set(crate::printed::Place::default());
+            let chunks =
+                VecDeque::from([first, blocked.clone(), blocked.clone(), line(dummy_end())]);
+            let tracker = RunTracker::new(paths.clone(), None, None, Some(run.clone()));
+            let mut out = Vec::new();
+            let result = follow_source(
+                &mut PieceReader { chunks },
+                &mut out,
+                false,
+                0,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                &mut Ends(tracker, VecDeque::from(hooks)),
+            );
+            crate::printed::set(crate::printed::Place::default());
+            result.unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let command = |project: &Path| {
+            let root = crate::escape::shell_name(project.as_os_str().as_encoded_bytes());
+            format!("sandyard allow api.example.com --project {root}\n")
+        };
+        let no_command =
+            |why: &str| format!("No command to allow a blocked server is shown, because {why}.");
+
+        // A yard that is being made: its run is recorded as running in the folder with the first name.
+        let shop = make("shop");
+        let identity = identify_project(&shop).unwrap();
+        let yard = YardId::new("shop-1").unwrap();
+        let (stage, lock) =
+            crate::yards::acquire_yard(&paths, &identity, None, Some(&yard)).unwrap();
+        let run = RunId::new("run-1").unwrap();
+        let first = paths.yards_dir.join(format!(".tmp-{yard}"));
+        assert!(first.is_dir());
+        crate::yards::begin_run(&first, &lock, &run, &identity).unwrap();
+        let text = follow(line(start(&run, &yard)), &run, [None, None]);
+        assert_eq!(
+            text.matches(&command(&shop)).count(),
+            2,
+            "being made: {text}"
+        );
+        // The same run in the yard with its own name.
+        let layout = crate::yards::finalize_staging_yard(&stage).unwrap();
+        let text = follow(line(start(&run, &yard)), &run, [None, None]);
+        assert_eq!(text.matches(&command(&shop)).count(), 2, "running: {text}");
+        assert!(!text.contains("No command"), "{text}");
+        // Ended.
+        crate::yards::end_run(&layout.yard_dir, &lock, &run).unwrap();
+        let text = follow(line(start(&run, &yard)), &run, [None, None]);
+        assert_eq!(text.matches(&command(&shop)).count(), 2, "ended: {text}");
+
+        // The project is replaced after the first command: the second one is withheld.
+        let aside = base.join("shop-old");
+        let (from, to) = (shop.clone(), aside.clone());
+        let replace: Hook = Box::new(move || {
+            fs::rename(&from, &to).unwrap();
+            for part in [".git/objects", ".git/refs"] {
+                fs::create_dir_all(from.join(part)).unwrap();
+            }
+            fs::write(from.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        });
+        let text = follow(line(start(&run, &yard)), &run, [None, Some(replace)]);
+        assert_eq!(text.matches(&command(&shop)).count(), 1, "{text}");
+        let why = no_command("its project is no longer in the folder that the yard records");
+        assert_eq!(text.matches(&why).count(), 1, "{text}");
+        fs::remove_dir_all(&shop).unwrap();
+        fs::rename(&aside, &shop).unwrap();
+
+        // A damaged first line proves nothing.
+        let text = follow(b"{\"event\":\"start\",\n".to_vec(), &run, [None, None]);
+        assert!(!text.contains("sandyard allow"), "{text}");
+        let why = no_command("the log does not say whose run it was");
+        assert_eq!(text.matches(&why).count(), 1, "{text}");
+
+        drop(lock);
+        fs::remove_dir_all(&layout.yard_dir).unwrap();
+        let text = follow(line(start(&run, &yard)), &run, [None, None]);
+        assert!(!text.contains("sandyard allow"), "{text}");
+        let why = no_command("its yard is gone or cannot be read");
+        assert_eq!(text.matches(&why).count(), 1, "{text}");
+    }
+
+    /// The text can name a command for each blocked server, so the yard is asked for before each. The JSON
+    /// names none, and a run can have thousands of these lines, so there it is not asked at all.
+    #[test]
+    fn only_the_text_asks_for_the_yard_before_a_blocked_server() {
+        struct Asked(usize);
+        impl RunMonitor for Asked {
+            fn before_advice(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let blocked = |event: &LogEvent| {
+            matches!(
+                event,
+                LogEvent::Connection {
+                    decision: ConnectionDecision::Blocked,
+                    ..
+                }
+            )
+        };
+        let mut events = vec![sample_start()];
+        let all = all_valid_events();
+        for _ in 0..3 {
+            events.extend(all.iter().filter(|event| blocked(event)).cloned());
+        }
+        let expected = events.len() - 1;
+        assert!(expected >= 3, "the control");
+        events.push(dummy_end());
+        for json in [false, true] {
+            let lines = events.iter().map(|event| {
+                let mut line = serde_json::to_vec(event).unwrap();
+                line.push(b'\n');
+                line
+            });
+            let mut source = PieceReader {
+                chunks: lines.collect(),
+            };
+            let mut out = Vec::new();
+            let mut asked = Asked(0);
+            follow_source(
+                &mut source,
+                &mut out,
+                json,
+                0,
+                Duration::ZERO,
+                Duration::ZERO,
+                Duration::ZERO,
+                &mut asked,
+            )
+            .unwrap();
+            assert_eq!(asked.0, if json { 0 } else { expected }, "json: {json}");
+            let out = String::from_utf8(out).unwrap();
+            if json {
+                assert_eq!(out.lines().count(), events.len(), "{out}");
+            }
+        }
+    }
+
+    /// The look at the output while nothing comes: the write end of a pipe says that its reader has gone
+    /// only after the reader has closed it. A file and a pipe that is still read never say so.
+    #[test]
+    fn the_look_at_the_output_sees_only_a_pipe_whose_reader_has_gone() {
+        use std::os::fd::AsFd;
+        let (reader, writer) = io::pipe().unwrap();
+        assert!(
+            !reader_is_gone(writer.as_fd()),
+            "the control: somebody reads"
+        );
+        drop(reader);
+        assert!(reader_is_gone(writer.as_fd()));
+        let dir = test_dir();
+        let file = File::create(dir.path().join("out")).unwrap();
+        assert!(!reader_is_gone(file.as_fd()));
+    }
+
+    #[test]
+    fn log_json_and_follow_json_validate_against_schema_with_replacement_char() {
+        let dir = test_dir();
+        let paths = SandyardPaths::with_base(dir.path());
+        let run = RunId::new("run-fffd").unwrap();
+        let mut writer = open_run_log(&paths, &run).unwrap();
+        record_event(&mut writer, sample_start()).unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Problem {
+                time: Timestamp::from_unix_ms(2),
+                message: "bad \u{fffd} and \u{fffc}".to_owned(),
+            },
+        )
+        .unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Connection {
+                time: Timestamp::from_unix_ms(3),
+                source: EventSource::Filter,
+                host: "bad\u{fffd}.example".to_owned(),
+                port: 443,
+                decision: ConnectionDecision::Blocked,
+                rule: "not-on-list".to_owned(),
+                address: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                count: 1,
+            },
+        )
+        .unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::End {
+                time: Timestamp::from_unix_ms(4),
+                reason: EndReason::CommandExited,
+                memory_cause: None,
+                memory_unwritten: None,
+                exit_code: Some(0),
+                nono_audit: NonoAuditStatus::Intact,
+            },
+        )
+        .unwrap();
+        let log_path = writer.path.clone();
+        drop(writer);
+
+        let log_validator = schema_validator();
+        let log_schema: Value =
+            serde_json::from_str(include_str!("../docs/schema/log.json")).unwrap();
+        let registry = jsonschema::Registry::new()
+            .add("https://example.invalid/log.json", log_schema)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let summary_validator = jsonschema::options()
+            .with_registry(&registry)
+            .with_base_uri("https://example.invalid/summary.json")
+            .build(&serde_json::from_str(include_str!("../docs/schema/summary.json")).unwrap())
+            .unwrap();
+
+        // Adjacent unseen code points stay forbidden in both name_text and other_text.
+        for bad in ["\u{fffb}", "\u{fffe}", "\u{ffff}"] {
+            let mut bad_problem: Value = serde_json::from_str(
+                &to_line(&LogEvent::Problem {
+                    time: Timestamp::from_unix_ms(2),
+                    message: "ok".to_owned(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            bad_problem["message"] = json!(format!("bad {bad}"));
+            assert!(!log_validator.is_valid(&bad_problem), "other_text: {bad:?}");
+        }
+
+        // 1. `sandyard log --follow --json` emits U+FFFD/U+FFFC events verbatim and matches log.json.
+        let mut source = PieceReader {
+            chunks: VecDeque::from([fs::read(&log_path).unwrap()]),
+        };
+        let mut follow_out = Vec::new();
+        follow_reader_for_test(
+            &mut source,
+            &mut follow_out,
+            true,
+            0,
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        let follow_text = String::from_utf8(follow_out).unwrap();
+        let follow_lines: Vec<Value> = follow_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(follow_lines.len(), 4, "{follow_text}");
+        assert_eq!(follow_lines[1]["message"], "bad \u{fffd} and \u{fffc}");
+        assert_eq!(follow_lines[2]["host"], "bad\u{fffd}.example");
+        for (i, val) in follow_lines.iter().enumerate() {
+            assert!(
+                log_validator.is_valid(val),
+                "follow --json line {i} rejected by docs/schema/log.json: {:?}",
+                log_validator.iter_errors(val).collect::<Vec<_>>()
+            );
+        }
+
+        // 2. `sandyard log --json` summary payload validates against docs/schema/summary.json.
+        let log = crate::log::read_run_log(&log_path).unwrap();
+        assert!(log.problems.is_empty(), "{:?}", log.problems);
+        let events: Vec<Value> = log
+            .events
+            .iter()
+            .map(|ev| {
+                let mut v = json!(ev);
+                v[VERSION_FIELD] = json!(SCHEMA_VERSION);
+                v
+            })
+            .collect();
+        let summary = json!({
+            "schema_version": SCHEMA_VERSION,
+            "error": null,
+            "data": {
+                "run_id": events[0]["run_id"],
+                "yard": events[0]["yard"],
+                "preset": events[0]["preset"],
+                "start": events[0]["time"],
+                "end": events[3]["time"],
+                "reason": events[3]["reason"],
+                "exit_code": events[3]["exit_code"],
+                "problems": log.problems,
+                "unbelieved_files": 0,
+                "events": events,
+            }
+        });
+        assert!(
+            summary_validator.is_valid(&summary),
+            "log --json summary rejected by docs/schema/summary.json: {:?}",
+            summary_validator.iter_errors(&summary).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn believed_rejects_schema_invalid_start_fields() {
+        let validator = schema_validator();
+        let base: Value = serde_json::from_str(&to_line(&sample_start()).unwrap()).unwrap();
+        assert!(validator.is_valid(&base), "positive control must pass");
+
+        // Positive controls: a minimal v0.5-style Start line (without newer optional fields)
+        // and a Start line right at the 102400 CPU quota cap must both stay believed.
+        let legacy_start = json!({
+            "event": "start",
+            "time": "2025-12-15T01:02:03.456Z",
+            "run_id": "run-old",
+            "yard": "yard-1",
+            "preset": null,
+            "version": "0.5.0",
+            "allowed_servers": [],
+            "limits": {
+                "memory_bytes": 1_073_741_824_u64,
+                "max_processes": 128,
+                "cpu_quota_percent": 102_400,
+                "runtime_limit_secs": 3_600,
+                "tmpfs_size_bytes": 67_108_864_u64
+            },
+            "rules_checksum": ""
+        });
+        let legacy_raw = serde_json::to_vec(&legacy_start).unwrap();
+        assert!(
+            believed(&legacy_raw).is_some(),
+            "older-version Start line must stay believed"
+        );
+        let mut legacy_with_ver = legacy_start.clone();
+        legacy_with_ver[VERSION_FIELD] = json!(SCHEMA_VERSION);
+        assert!(validator.is_valid(&legacy_with_ver));
+
+        let mut at_cap = base.clone();
+        at_cap["limits"]["cpu_quota_percent"] = json!(102_400);
+        at_cap["shared_cpu_quota_percent"] = json!(102_400);
+        assert!(validator.is_valid(&at_cap));
+        let mut at_cap_disk = at_cap;
+        at_cap_disk.as_object_mut().unwrap().remove(VERSION_FIELD);
+        assert!(believed(&serde_json::to_vec(&at_cap_disk).unwrap()).is_some());
+
+        let mut empty_version = base.clone();
+        empty_version["version"] = json!("");
+
+        let mut empty_host = base.clone();
+        empty_host["allowed_servers"] = json!([{"host": "", "port": 443}]);
+
+        let mut huge_cpu = base.clone();
+        huge_cpu["limits"]["cpu_quota_percent"] = json!(102_401);
+
+        let mut huge_shared_cpu = base.clone();
+        huge_shared_cpu["shared_cpu_quota_percent"] = json!(102_401);
+
+        let dir = test_dir();
+        for (label, case) in [
+            ("empty version", empty_version),
+            ("empty allowed_servers host", empty_host),
+            ("cpu_quota_percent > 102400", huge_cpu),
+            ("shared_cpu_quota_percent > 102400", huge_shared_cpu),
+        ] {
+            assert!(
+                !validator.is_valid(&case),
+                "schema must reject {label}: {case}"
+            );
+            let mut on_disk = case.clone();
+            on_disk.as_object_mut().unwrap().remove(VERSION_FIELD);
+            let raw = serde_json::to_vec(&on_disk).unwrap();
+
+            assert!(
+                believed(&raw).is_none(),
+                "follow::believed accepted schema-invalid Start ({label}): {on_disk}"
+            );
+
+            // `log::read_run_log` marks the damaged Start line as a problem and emits no Start event.
+            let mut line = raw;
+            line.push(b'\n');
+            let path = dir
+                .path()
+                .join(format!("{}.jsonl", label.replace(' ', "_")));
+            fs::write(&path, &line).unwrap();
+            let parsed = crate::log::read_run_log(&path).unwrap();
+            assert!(
+                !parsed.problems.is_empty() && parsed.events.is_empty(),
+                "log::believed accepted schema-invalid Start ({label}): {on_disk}"
+            );
+
+            // `log --follow --json` never emits the damaged Start line as an event.
+            let mut stream = line;
+            stream.extend_from_slice(
+                &serde_json::to_vec(&LogEvent::End {
+                    time: Timestamp::from_unix_ms(2_000),
+                    reason: EndReason::CommandExited,
+                    memory_cause: None,
+                    memory_unwritten: None,
+                    exit_code: Some(0),
+                    nono_audit: NonoAuditStatus::Intact,
+                })
+                .unwrap(),
+            );
+            stream.push(b'\n');
+            let mut source = PieceReader {
+                chunks: VecDeque::from([stream]),
+            };
+            let mut out = Vec::new();
+            follow_reader_for_test(&mut source, &mut out, true, 0, Duration::from_millis(5))
+                .unwrap();
+            let out_text = String::from_utf8(out).unwrap();
+            assert!(
+                out_text.contains("\"event\":\"notice\"")
+                    && out_text.contains("Line 1 is damaged. It is ignored.")
+                    && !out_text.contains("\"event\":\"start\""),
+                "follow --json emitted damaged Start ({label}): {out_text}"
+            );
+            for out_line in out_text.lines() {
+                let parsed_line: Value = serde_json::from_str(out_line).unwrap();
+                assert!(validator.is_valid(&parsed_line), "{out_line}");
+            }
+        }
     }
 }

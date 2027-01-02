@@ -333,7 +333,17 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
         &mut text_lines,
         Duration::from_secs(2),
         "blocked text",
-        |l| l.contains("sandyard allow forbidden.example"),
+        // This folder has no yard `yard-1`, so no project of it is proven, and no command is shown.
+        |l| l.contains("  blocked  forbidden.example, port 443"),
+    );
+    wait_for_line_matching(
+        &text_rx,
+        &mut text_lines,
+        Duration::from_secs(2),
+        "no command without a yard",
+        |l| {
+            l == "No command to allow a blocked server is shown, because its yard is gone or cannot be read. Such a command could change another project.\n"
+        },
     );
     wait_for_line_matching(
         &text_rx,
@@ -347,7 +357,7 @@ fn follow_emits_events_in_pieces_with_control_codes_and_cut_lines() {
         &mut text_lines,
         Duration::from_secs(2),
         "post-deny shop hint text",
-        |l| l.contains("To allow it from the next start: sandyard allow shop.example"),
+        |l| l.contains("  blocked  shop.example, port 443, by nono. Not on the list."),
     );
     wait_for_line_matching(
         &text_rx,

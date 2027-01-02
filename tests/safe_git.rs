@@ -437,6 +437,42 @@ fn every_command_line_of_sandyard_passes() {
     }
 }
 
+/// With the attributes of a commit of the project, `cat-file --filters` runs none of its filters
+/// either. Only that command takes them, and only by a commit number.
+#[test]
+fn the_attributes_of_a_commit_start_no_filter() {
+    home();
+    let folder = tempfile::tempdir().unwrap();
+    let project = TrapProject::new(folder.path());
+    project.clear();
+    let place = place_of(&project.owner).unwrap();
+    let head = project.head(&project.owner);
+    let blob = project.must(&project.owner, &["rev-parse", "HEAD:data.plain"]);
+    let input = format!("{} data.plain\0", blob.trim());
+    let git = SafeGit::owner(&place).attributes_of(&head);
+    let git = git.args(["cat-file", "-z", "--filters", "--batch=%(objectname)"]);
+    let output = git.input(Input::Bytes(input.into_bytes())).read().unwrap();
+    assert!(!output.is_empty());
+    assert!(project.ran().is_empty(), "{:?}", project.ran());
+    for (commit, args) in [
+        (&*head, &["ls-files", "-z"][..]),
+        (
+            "HEAD",
+            &["cat-file", "-z", "--filters", "--batch=%(objectname)"][..],
+        ),
+    ] {
+        let refusal = SafeGit::owner(&place)
+            .attributes_of(commit)
+            .args(args)
+            .run();
+        assert_eq!(
+            refusal.unwrap_err().kind,
+            RefusalKind::InternalError,
+            "{args:?}"
+        );
+    }
+}
+
 #[test]
 fn reading_index_flags_runs_no_monitor_filter_or_hook() {
     let (_folder, project) = harmless();
@@ -2541,7 +2577,7 @@ mod owner_bundle {
             ("x;touch${IFS}pwned", "'x;touch${IFS}pwned'"),
             ("x\u{202e}y", r"$'x\xe2\x80\xaey'"),
         ] {
-            let command = format!("`git switch --no-overwrite-ignore {word}`");
+            let command = format!("`git switch --no-overwrite-ignore --no-guess {word}`");
             harness
                 .project
                 .must(owner, &["checkout", "-q", "-b", dangerous_branch]);

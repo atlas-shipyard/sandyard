@@ -45,7 +45,7 @@ pub struct TaskArgs {
     max_processes: Option<u32>,
 
     /// The most processors for this run, from 0.1 to 1024, for example 1.5.
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     cpus: Option<f64>,
 
     /// The run ends after this time, for example 2h, 30m or 45s, also when nobody waits for it any more. The start of the yard counts too.
@@ -196,12 +196,16 @@ pub fn run_task_command(
         start_facts,
         stop_facts,
         _stop_line,
+        asked_by_the_end,
     ) = {
         let mut on_output = |run_id: &RunId, is_error: bool, bytes: &[u8]| {
             capture.write_chunk(run_id, is_error, bytes, stderr);
         };
         let mut waiting = Waiting::new(&mut on_output);
         let outcome = wait_for_run(paths, request, &mut waiting);
+        // Each request to stop up to here belongs to the run. One that comes later, also while the
+        // output is still written, ends the look at the work.
+        let asked_by_the_end = StopLine::times_asked();
         let line = waiting.take_line();
         (
             outcome,
@@ -214,6 +218,7 @@ pub fn run_task_command(
             waiting.start_facts,
             waiting.stop_facts,
             line,
+            asked_by_the_end,
         )
     };
     capture.finish(stderr);
@@ -229,6 +234,7 @@ pub fn run_task_command(
         &outcome,
         outcome_from_log,
         was_asked,
+        asked_by_the_end,
     );
     if input_failed {
         report.end = report.end.without_whole_input();

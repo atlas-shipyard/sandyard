@@ -149,6 +149,7 @@ Keep the Git files locked; Sandyard does not offer an option to make `.git/hooks
 Git filters (`clean`, `smudge`, `process`) run external programs when Git reads or writes files. Because a hostile commit can configure a filter to run arbitrary code on your computer, Sandyard turns off all Git filters whenever it runs Git on your project folder.
 
 - **Inside the yard:** for Git LFS, the copy contains only the text pointers to those files (Sandyard notes this when the yard starts). For `git-crypt`, the copy contains the raw encrypted bytes stored in Git.
+- **At the start:** because Sandyard runs no Git LFS, a file with the Git LFS filter can be listed as changed although `git status` lists nothing, for example in a fresh clone. Such a file is marked `(Git LFS)` in the list. The mark says only that the file has the Git LFS filter, and nothing about whether or how it differs from your commit; look at it yourself when you are not sure.
 - **When you land:** if the agent changes or deletes a file tracked by a filter, `sandyard land` refuses when the file in your folder is not the same as the raw bytes stored in Git, as with Git LFS and git-crypt, and names the file and filter. If the agent adds a new file that matches a filter, `sandyard land` writes the raw stored bytes and names the file. All other files land normally.
 
 If that happens, ask the agent to commit the file as it was. Then run `sandyard diff` and `sandyard land` again. After that you can make the change here by hand if you want it. If tests need a single unfiltered data file that is not in `HEAD`, you can bring it in with `sandyard admit FILE` (up to 16 MiB).
@@ -157,7 +158,7 @@ After an interrupted landing, a tracked filtered file that neither the present c
 
 ## A backup program links the files of keys
 
-A backup program that makes hard links instead of copies gives each file in `~/.local/share/sandyard/secrets/` a second link, and Sandyard then refuses that key with `unsafe-folder`, or every key, model key and App key where keys are stored without encryption, as on Ubuntu 24.04. Leave that folder out of such a backup, and put a copy in the place of each file that the refusal names with the `cp -p` and `mv` command of its hint. A start with `--model-server` whose own server key has a second link refuses with `missing-protection` instead and gives the `sandyard model add` command: where keys are stored without encryption, that command then refuses with the hint.
+A backup program that makes hard links instead of copies gives each file in `~/.local/share/sandyard/secrets/` a second link, and Sandyard then refuses that key with `unsafe-folder`, or every key, model key and App key where keys are stored without encryption, as on Ubuntu 24.04. `sandyard key revoke` and `sandyard key rm` of another key still work, as they take rights away. Leave that folder out of such a backup, and put a copy in the place of each file that the refusal names with the `cp -p` and `mv` command of its hint. A start with `--model-server` whose own server key has a second link refuses with `missing-protection` instead and gives the `sandyard model add` command: where keys are stored without encryption, that command then refuses with the hint.
 
 ## A server behind address translation, or with a private address
 

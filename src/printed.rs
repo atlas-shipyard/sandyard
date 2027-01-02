@@ -41,6 +41,9 @@ pub struct Place {
 
 thread_local! {
     static PLACE: RefCell<Place> = RefCell::default();
+    /// Why no command can be given that changes the rules of the yard, when its project cannot be
+    /// proven: such a command could change another project. [`set`] clears it.
+    static WITHHELD: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
 /// For another process or thread, which takes it with [`set`].
@@ -50,6 +53,7 @@ pub(crate) fn place() -> Place {
 
 pub(crate) fn set(place: Place) {
     PLACE.set(place);
+    WITHHELD.set(None);
 }
 
 /// The whole path, because the owner may copy the command in another folder.
@@ -57,6 +61,15 @@ pub(crate) fn set_project(project: Option<&Path>) {
     let whole = |path: &Path| std::path::absolute(path).unwrap_or(path.to_owned());
     let word = project.map(|path| shell_name(whole(path).as_os_str().as_encoded_bytes()));
     PLACE.with_borrow_mut(|place| place.project = word);
+}
+
+/// See `WITHHELD`.
+pub(crate) fn withhold(why: Option<&'static str>) {
+    WITHHELD.set(why);
+}
+
+pub(crate) fn withheld() -> Option<&'static str> {
+    WITHHELD.get()
 }
 
 pub(crate) fn set_yard(yard: Option<YardId>) {
@@ -323,10 +336,12 @@ pub(crate) fn key_command(action: &str, name: &str, project: Option<&str>) -> St
 /// `key add` for a stored binding, with every method and path, so that it stays as narrow. With
 /// `project` where the key's projects have to be named again.
 pub(crate) fn key_add(binding: &crate::types::KeyBinding, project: Option<&Path>) -> String {
-    let mut line = format!(
-        "sandyard key add {}",
-        crate::escape::shell_word(&binding.name)
-    );
+    // An old name that begins with a dash comes last, after `--`, as in [`key_command`].
+    let name = crate::escape::shell_word(&binding.name);
+    let mut line = match name.starts_with('-') {
+        true => "sandyard key add".to_owned(),
+        false => format!("sandyard key add {name}"),
+    };
     let mut option = |name: &str, value: &std::ffi::OsStr| {
         line.push(' ');
         line.push_str(&name_option(name, value));
@@ -344,6 +359,10 @@ pub(crate) fn key_add(binding: &crate::types::KeyBinding, project: Option<&Path>
     }
     for path in &binding.paths {
         option("--path", path.as_ref());
+    }
+    if name.starts_with('-') {
+        line.push_str(" -- ");
+        line.push_str(&name);
     }
     #[cfg(test)]
     parse_command(&line);

@@ -58,7 +58,7 @@ const STARTS: [&[&str]; 9] = [
 
 /// The other commands that believe something of the owner's folders. `setup` asks for a password,
 /// so a unit test of `src/cli.rs` has it.
-const OTHERS: [&[&str]; 42] = [
+const OTHERS: [&[&str]; 43] = [
     &["prove"],
     &["prove", "--json"],
     &["approve", "--list"],
@@ -73,6 +73,7 @@ const OTHERS: [&[&str]; 42] = [
     &["diff", "--json"],
     &["result"],
     &["result", "--json"],
+    &["compare", "yard-1", "yard-2"],
     &["land"],
     &["prune"],
     &["prune", "--json"],

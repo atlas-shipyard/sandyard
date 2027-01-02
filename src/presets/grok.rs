@@ -435,10 +435,13 @@ pub(super) fn check_start(check: &PresetStartCheck<'_>) -> SandyardResult<()> {
          Grok would use the sign-in and leave the key unused.",
         check.yard_id, key.key_name
     );
+    // `key rm` would take the key from every project.
+    let name = &key.key_name;
     let hint = format!(
-        "Keep one of them. To use the key, delete {sign_in:?}. To use the sign-in, remove the key \
-         with `{}`.",
-        crate::printed::key_rm(&key.key_name)
+        "Keep one of them. To use the key, delete {sign_in:?}. To use the sign-in, end the grant \
+         of the key for this project with `{} -- {name}`, or start one run without it with `{}`.",
+        crate::printed::in_project("sandyard key revoke"),
+        crate::printed::name_option("--skip-key", name)
     );
     Err(Refusal::with_code(
         RefusalKind::InvalidRules,
@@ -479,7 +482,12 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.code, SIGN_IN_AND_KEY);
-        crate::printed::check_dash_commands(&err.hint.unwrap(), 1);
+        let hint = err.hint.unwrap();
+        // `key rm` would take the key from every project.
+        assert!(!hint.contains("key rm"), "{hint}");
+        assert!(hint.contains("`sandyard key revoke -- -demo`"), "{hint}");
+        assert!(hint.contains("`--skip-key=-demo`"), "{hint}");
+        crate::printed::check_dash_commands(&hint, 2);
     }
 
     #[test]

@@ -1001,7 +1001,7 @@ pub(crate) fn set_nonblocking_fd(fd: RawFd) -> SandyardResult<()> {
 
 /// Configures `SO_LINGER { l_onoff: 1, l_linger: 0 }` so closing a TCP socket sends `RST` instead
 /// of `FIN` (discarding bytes still queued in the kernel; ignored by Linux on `AF_UNIX` streams).
-fn reset_socket(fd: &OwnedFd) {
+pub(crate) fn reset_socket(fd: &OwnedFd) {
     let linger = libc::linger {
         l_onoff: 1,
         l_linger: 0,

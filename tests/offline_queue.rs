@@ -5,13 +5,17 @@ use helpers::{
     failpoints::{GONE, may_flood, names, until},
     owner::{Owner, end, property, shared_cpu_max},
     queue::WAIT_MESSAGE,
-    terminal::Guard,
+    terminal::{Guard, Window},
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    os::unix::{fs::MetadataExt, process::ExitStatusExt},
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -633,6 +637,169 @@ fn killing_a_holder_frees_its_place_and_waiting_uses_stderr_only() {
             .set_len(1 << 20)
             .unwrap();
     }
+    owner.nothing_is_left();
+    slice_gone();
+}
+
+/// Every file of a folder with its bytes, and every link with its target. Without the index of Git, which
+/// Git writes anew when it looks.
+fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let (mut all, mut folders) = (BTreeMap::new(), vec![root.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let (path, kind) = entry.map(|e| (e.path(), e.file_type().unwrap())).unwrap();
+            let bytes = match kind {
+                kind if kind.is_dir() => {
+                    folders.push(path);
+                    continue;
+                }
+                kind if kind.is_symlink() => {
+                    fs::read_link(&path).unwrap().into_os_string().into_vec()
+                }
+                _ => fs::read(&path).unwrap(),
+            };
+            all.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
+        }
+    }
+    all.remove(Path::new(".git/index"));
+    all
+}
+
+/// Ctrl-C once and twice in `checkpoint` and `undo`, while the service copies and while the command waits
+/// for a place. The copy is whole afterwards, the next checkpoint works, and the command says only what it
+/// knows. The service is a real one. A helper that does not end at the order to stop stands in for the
+/// copying, so that no Ctrl-C comes too late.
+#[test]
+fn ctrl_c_in_checkpoint_and_undo_leaves_a_whole_copy() {
+    let Some((_alone, owner)) = alone() else {
+        return;
+    };
+    let script = "echo two > file && git add file && git commit -qm two && echo new > new";
+    let (code, _, err) = end(&mut owner.run(&["--", "/bin/sh", "-c", script]));
+    assert_eq!(code, Some(0), "{err}");
+    let (yard, copy) = (
+        owner.paths().yards_dir.join("yard-1"),
+        copy_of(&owner, "yard-1"),
+    );
+    let kept = yard.join("checkpoints");
+    let save = || {
+        let (code, out, err) = end(owner.sandyard().arg("checkpoint"));
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(
+            out.starts_with("Saved checkpoint ") && out.ends_with(" of yard yard-1.\n"),
+            "{out}"
+        );
+    };
+    save();
+    // Something that a restored copy would not have.
+    fs::write(copy.join("later"), "later").unwrap();
+    let state = || (names(&yard), names(&kept), files(&copy));
+    // Both places of the offline commands. No other test takes them meanwhile: see `alone`.
+    let take_places = || {
+        let uid = fs::metadata("/proc/self").unwrap().uid();
+        [1, 2].map(|n| {
+            let mut place = File::options();
+            place.write(true).create(true).truncate(false).mode(0o600);
+            let place = place
+                .open(format!("/run/user/{uid}/sandyard-offline-{n}.lock"))
+                .unwrap();
+            until("a free place", GONE, || place.try_lock().is_ok());
+            place
+        })
+    };
+
+    let unconfirmed = [
+        (
+            "checkpoint",
+            "Stopped. Sandyard could not confirm whether the checkpoint of yard yard-1 was saved.",
+        ),
+        (
+            "undo",
+            "Stopped. Sandyard could not confirm whether it restored the copy of yard yard-1. If the copy \
+             is available, run `sandyard diff`, and run `sandyard prune` to look for kept copies.",
+        ),
+    ];
+    let (fail, hanging) = (owner.base.join("fail"), owner.base.join("hanging"));
+    for (command, sentence) in unconfirmed {
+        for twice in [false, true] {
+            let case = format!("{command}, twice: {twice}");
+
+            // While the service works.
+            let before = state();
+            owner.fail("hang copy");
+            let mut window = Window::new(24, 80);
+            let mut asked = window.start(owner.sandyard().arg(command));
+            let service = format!("sandyard-offline-{}.service", asked.0.id());
+            until("the service copies", SOON, || hanging.exists());
+            assert_ne!(state(), before, "{case}: it has begun");
+            assert_eq!(property(&service, "ActiveState"), "active", "{case}");
+            window.type_in("\x03");
+            if twice {
+                // The helper ignores the order, and systemd kills it only after two seconds.
+                thread::sleep(Duration::from_millis(500));
+                let early = asked.0.try_wait().unwrap();
+                assert_eq!(early, None, "{case}: the first one has not waited");
+                window.type_in("\x03");
+            }
+            assert_eq!(asked.end().signal(), Some(libc::SIGINT), "{case}");
+            while window.look(50) {}
+            let shown = window.shown();
+            until("the service is forgotten", GONE, || {
+                property(&service, "LoadState") == "not-found"
+            });
+            assert!(!shown.contains("Cleanup may be"), "{case}: {shown}");
+            assert!(!shown.contains("could not delete"), "{case}: {shown}");
+            assert_eq!(shown.contains(sentence), !twice, "{case}: {shown}");
+            assert_eq!(files(&copy), before.2, "{case}");
+            if twice {
+                // The control: nobody has cleaned up, and the next checkpoint does.
+                assert_ne!(state(), before, "{case}");
+            } else {
+                assert_eq!(state(), before, "{case}");
+            }
+            fs::remove_file(&fail).unwrap();
+            fs::remove_file(&hanging).unwrap();
+            save();
+            assert_eq!(names(&yard), before.0, "{case}");
+            let unfinished = names(&kept).into_iter().find(|name| name.starts_with('.'));
+            assert_eq!(unfinished, None, "{case}");
+
+            // While it waits for a place.
+            let before = state();
+            let places = take_places();
+            let mut window = Window::new(24, 80);
+            let mut asked = window.start(owner.sandyard().arg(command));
+            let service = format!("sandyard-offline-{}.service", asked.0.id());
+            until("it waits", SOON, || {
+                window.look(50);
+                window.shown().contains(WAIT_MESSAGE)
+            });
+            window.type_in(if twice { "\x03\x03" } else { "\x03" });
+            assert_eq!(asked.end().signal(), Some(libc::SIGINT), "{case}, waiting");
+            while window.look(50) {}
+            let shown = window.shown();
+            assert_eq!(property(&service, "LoadState"), "not-found", "{case}");
+            assert!(
+                !shown.contains("Cleanup may be"),
+                "{case}, waiting: {shown}"
+            );
+            // Two that come together can count as one.
+            if !twice {
+                assert!(shown.contains(sentence), "{case}, waiting: {shown}");
+            }
+            assert_eq!(state(), before, "{case}, waiting");
+            drop(places);
+            save();
+            assert_eq!(files(&copy), before.2, "{case}, waiting");
+        }
+    }
+
+    // The controls: without a Ctrl-C the same `undo` restores the copy, and it is the last one saved.
+    fs::remove_file(copy.join("later")).unwrap();
+    let (code, out, err) = end(owner.sandyard().arg("undo"));
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("Restored checkpoint "), "{out}");
+    assert_eq!(fs::read_to_string(copy.join("later")).unwrap(), "later");
     owner.nothing_is_left();
     slice_gone();
 }

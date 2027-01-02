@@ -56,7 +56,10 @@ use crate::{
     safe_git::{Input, SafeGit, offline_command},
     supervisor::{Step, finish_cleanup},
     types::*,
-    wall::{PROJECT_SETTINGS, project_settings_file, protected_paths_for_run},
+    wall::{
+        PROJECT_SETTINGS, all_copy_protected_places, copy_protected_places, project_settings_file,
+        protected_paths_for_run,
+    },
     work::{
         Eye, Look, MAX_PLACES, Part, REMOVE_WORKTREES, count, delivery_advice, unfinished,
         work_lines,
@@ -516,11 +519,19 @@ impl Update<'_> {
         let name = PROJECT_SETTINGS.as_bytes();
         let now = self.committed(&self.now.head_commit, &places)?;
         let base = self.earlier(&self.old.base_commit, &places)?;
-        let mut versions = vec![now.get(name).cloned()];
-        versions.push(base.as_ref().and_then(|base| base.get(name).cloned()));
+        // Each with its commit, whose attributes Git used when it wrote the file.
+        let with = |commit: &String, entry: Option<&(String, String)>| {
+            entry.map(|entry| (commit.clone(), entry.clone()))
+        };
+        let mut versions = vec![with(&self.now.head_commit, now.get(name))];
+        let old_base = base.as_ref().and_then(|base| base.get(name));
+        versions.push(with(&self.old.base_commit, old_base));
         for commit in &self.old.given {
             let given = self.earlier(commit, &places)?;
-            versions.push(given.and_then(|mut given| given.remove(name)));
+            versions.push(with(
+                commit,
+                given.as_ref().and_then(|given| given.get(name)),
+            ));
         }
         let mut versions: Vec<_> = versions.into_iter().flatten().collect();
         versions.sort();
@@ -534,8 +545,8 @@ impl Update<'_> {
                 MAX_PROTECTED_BYTES,
             )
             .map_err(error)?;
-            for entry in &versions {
-                if self.is_written(name, entry, &found)? {
+            for (commit, entry) in &versions {
+                if self.is_written(name, entry, &found, commit)? {
                     return Ok(true);
                 }
             }
@@ -724,7 +735,7 @@ impl Update<'_> {
     fn try_to_fill(&mut self, how: How<'_>) -> SandyardResult<String> {
         // Only the script replaces files in a copy that stays. So a start that does not come here
         // has its own reason to refuse.
-        self.protected = protected_places()?;
+        self.protected = copy_protected_places(self.spec.preset.as_ref())?;
         if self.protect_settings()? {
             self.protected.push(PROJECT_SETTINGS.into());
         }
@@ -783,7 +794,15 @@ impl Update<'_> {
 
         let protected = &self.protected;
         let locked: Vec<_> = protected.iter().filter(|p| !in_git(p)).cloned().collect();
-        let (head, locked) = (&self.now.head_commit, locked.join(" "));
+        let placeholders: Vec<_> = all_copy_protected_places()?
+            .into_iter()
+            .filter(|p| !in_git(p))
+            .collect();
+        let (head, locked, placeholders) = (
+            &self.now.head_commit,
+            locked.join(" "),
+            placeholders.join(" "),
+        );
         let ours: Vec<_> = [base].into_iter().chain(&self.old.given).cloned().collect();
         let mut command: Vec<std::ffi::OsString> = [
             "/usr/bin/env",
@@ -804,6 +823,7 @@ impl Update<'_> {
             &branch,
             &ours.join(" "),
             &locked,
+            &placeholders,
             match how {
                 How::Again(commits) => commits,
                 _ => "",
@@ -844,6 +864,14 @@ impl Update<'_> {
             11 if !merged.stdout.is_empty() => {
                 let what = format!(
                     "Your new commits change files that the agent has deleted or renamed, and not \
+                     committed:{}",
+                    names(merged.stdout.split(|b| *b == 0), false)
+                );
+                return Err(self.in_the_way(&what));
+            }
+            15 if !merged.stdout.is_empty() => {
+                let what = format!(
+                    "Your new commits change files that the agent has changed or made, and not \
                      committed:{}",
                     names(merged.stdout.split(|b| *b == 0), false)
                 );
@@ -902,7 +930,9 @@ impl Update<'_> {
         for name in files {
             let (was, is) = (before.get(name), after.get(name));
             let as_committed = match (now.get(name), is) {
-                (Some(entry), Some(found)) => self.is_written(name, entry, found)?,
+                (Some(entry), Some(found)) => {
+                    self.is_written(name, entry, found, &self.now.head_commit)?
+                }
                 (None, None) => !all_there || names.contains(name),
                 _ => false,
             };
@@ -953,6 +983,7 @@ impl Update<'_> {
         name: &[u8],
         (mode, number): &(String, String),
         found: &Found,
+        commit: &str,
     ) -> SandyardResult<bool> {
         if *mode != found.mode {
             return Ok(false);
@@ -961,7 +992,10 @@ impl Update<'_> {
         let written = [number, b" ", name, b"\0"].concat();
         let stored = [number, b"\0"].concat();
         for (filters, request) in [(Some("--filters"), written), (None, stored)] {
+            // With the attributes of that commit, as the merge writes the file, and not those that the
+            // owner's folder has now. No filter runs.
             let content = SafeGit::owner(&self.now.place)
+                .attributes_of(commit)
                 .args(["cat-file", "-z", "--batch=%(objectname)"])
                 .args(filters)
                 .input(Input::Bytes(request))
@@ -1631,15 +1665,6 @@ fn protected_files(
     Ok(files)
 }
 
-/// The places of a copy that are protected in every yard.
-fn protected_places() -> SandyardResult<Vec<String>> {
-    let all = protected_paths_for_run(None)?;
-    let all = all.iter().filter(|p| p.root == ProtectedRoot::Copy);
-    Ok(all
-        .map(|p| p.relative_path.to_string_lossy().into_owned())
-        .collect())
-}
-
 fn in_git(place: &str) -> bool {
     place.starts_with(".git/")
 }
@@ -1951,6 +1976,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn keep_dir_unlocked(self) -> tempfile::TempDir {
+            yards::tests::release(self.lock);
             self._folder
         }
 
@@ -2063,10 +2089,11 @@ pub(crate) mod tests {
     /// so what `delete` asks before the yard goes refuses. The control: while your project still has
     /// the commit, the yard may go, and the answer names it.
     /// The same old copy, whose worktree you have removed with `git worktree remove`, or whose whole
-    /// project you have deleted. As for its landings, nothing is asked about what you gave to it, so
-    /// nothing stops the deletion. The control: while the worktree is there, the question is asked.
+    /// project you have deleted: nothing is asked about what you gave to it, so nothing stops the
+    /// deletion. The question is asked while the worktree is there, and also when it was moved or its
+    /// disk is not mounted, because its Git folder is still there.
     #[test]
-    fn an_old_copy_of_a_folder_that_is_gone_asks_nothing() {
+    fn an_old_copy_asks_about_its_deliveries_unless_its_folder_is_gone() {
         use crate::delete::witness::Held;
         use std::time::{Duration, Instant};
         let cases = [
@@ -2076,11 +2103,16 @@ pub(crate) mod tests {
             "empty folder in its place",
             "its .git moved away",
             "Git there and without an answer",
+            "worktree moved",
+            "its disk not mounted",
         ];
         for what in cases {
             let case = Case::new();
             let owner = case.owner.clone();
-            let linked = owner.with_file_name("linked");
+            // On a disk of its own, which can be away.
+            let disk = owner.with_file_name("disk");
+            fs::create_dir(&disk).unwrap();
+            let linked = disk.join("linked");
             git(
                 &owner,
                 &[
@@ -2138,6 +2170,19 @@ pub(crate) mod tests {
                 "Git there and without an answer" => {
                     fs::write(linked.join(".git"), "gitdir: /nonexistent/git\n").unwrap()
                 }
+                "worktree moved" => {
+                    let there = owner.with_file_name("moved");
+                    git(
+                        &owner,
+                        &[
+                            "worktree",
+                            "move",
+                            linked.to_str().unwrap(),
+                            there.to_str().unwrap(),
+                        ],
+                    );
+                }
+                "its disk not mounted" => fs::rename(&disk, owner.with_file_name("away")).unwrap(),
                 _ => {}
             }
             let layout = &case.spec.layout;
@@ -2149,12 +2194,13 @@ pub(crate) mod tests {
                 .into_iter()
                 .filter(|c| c.commit == given)
                 .collect();
-            // Only a worktree whose `.git` is there is asked, and one that does not answer keeps the yard.
-            let asked = what == "there" || what == "Git there and without an answer";
+            // Only a worktree with nothing at its place and no Git folder is gone. An empty folder can be
+            // a disk that is not mounted now, and a moved worktree keeps its Git folder.
+            let asked = !matches!(what, "worktree removed" | "project removed");
             assert_eq!(claims.len(), usize::from(asked), "{what}: {claims:?}");
             let mut held = Held::new(claims, Instant::now() + Duration::from_secs(60), false);
             let found = held.find();
-            let answers = what != "Git there and without an answer";
+            let answers = matches!(what, "there" | "worktree removed" | "project removed");
             assert_eq!(found.is_ok(), answers, "{what}: {found:?}");
         }
     }
@@ -4204,5 +4250,640 @@ pub(crate) mod tests {
             assert_eq!(case.meta().base_commit, base);
             case.is_tidy();
         }
+    }
+
+    // ------------------------------------------------------------ the way back, with real commands
+
+    /// A yard with a first copy of `owner`, under `root`.
+    pub(crate) fn make_yard(
+        root: &Path,
+        owner: &Path,
+    ) -> (SandyardPaths, ProjectIdentity, YardLayout, YardLock) {
+        let paths = SandyardPaths::with_base(root);
+        let project = yards::identify_project(owner).unwrap();
+        let (stage, lock) = yards::acquire_yard(&paths, &project, None, None).unwrap();
+        let layout = yards::finalize_staging_yard(&stage).unwrap();
+        create_initial_copy(&project, &layout.copy_dir, &layout.copy_meta_file).unwrap();
+        (paths, project, layout, lock)
+    }
+
+    pub(crate) fn build_spec(
+        paths: SandyardPaths,
+        project: ProjectIdentity,
+        layout: YardLayout,
+        resolve: bool,
+    ) -> SupervisorStartSpec {
+        let run_id = RunId::new("run-1").unwrap();
+        SupervisorStartSpec {
+            access: Default::default(),
+            read_only: vec![],
+            env: vec![],
+            project,
+            layout,
+            effective_rules: EffectiveRules {
+                rules: Default::default(),
+                preset: None,
+                checksum_sha256: String::new(),
+            },
+            preset: None,
+            command: vec!["true".into()],
+            mode: RunMode::Unattended,
+            has_tty: false,
+            resolve,
+            resolve_command: "sandyard run --resolve".into(),
+            place: Default::default(),
+            live: false,
+            socket_path: paths.run_socket_path(&run_id),
+            run_id,
+            paths,
+        }
+    }
+
+    /// `sandyard diff`, as the command records it.
+    pub(crate) fn diff_and_record(layout: &YardLayout, lock: &YardLock) -> ReviewReport {
+        let limits = YardLimits::default();
+        let no_walls = crate::work::tests::no_walls();
+        let outcome =
+            crate::handover::handover_outcome_for_test(layout, lock, &limits, &no_walls).unwrap();
+        let crate::handover::HandoverOutcome::Ready(handover) = outcome else {
+            panic!("expected Ready handover, got {outcome:?}");
+        };
+        let mut out = Vec::new();
+        crate::report::show_and_record(&layout.copy_meta_file, &handover, &mut out).unwrap()
+    }
+
+    /// A start as far as the copy goes, with what the owner hears.
+    pub(crate) fn run_update(spec: &SupervisorStartSpec, scratch: &Path) -> SandyardResult<String> {
+        finish_exchange(&spec.layout).unwrap();
+        fs::create_dir_all(scratch).unwrap();
+        let mut news = String::new();
+        update_copy(spec, scratch, &mut |_| Ok(()), &mut |text| news += text)?;
+        Ok(news)
+    }
+
+    /// Finding 6 (`src/land.rs:991-996`): taking back a second landing (`first: false`) to its base
+    /// via `only_landed_is_gone` erases `first: false`, so re-landing sets `first: true` and breaks
+    /// `taken_away` / `bring_back` on a later deeper reset/rebase.
+    #[test]
+    fn a_second_landing_taken_back_and_landed_again_is_no_first_one() {
+        let case = Case::new();
+        let owner: PathBuf = case.spec.project.worktree_root.clone();
+        let paths = case.spec.paths.clone();
+        let layout = case.spec.layout.clone();
+        let scratch = owner.with_file_name("scratch");
+        let b0 = git(&owner, &["rev-parse", "HEAD"]);
+
+        // 1. Yard 1 commits A1, diffs, lands (first landing: B0..A1, first = true).
+        fs::write(layout.copy_dir.join("a1.txt"), "one\n").unwrap();
+        git(&layout.copy_dir, &["add", "a1.txt"]);
+        git(&layout.copy_dir, &["commit", "-qm", "A1"]);
+        diff_and_record(&layout, &case.lock);
+        yards::tests::release(case.lock);
+        land::run_land_command(&paths, Some(&owner), Some(&layout.yard_id)).unwrap();
+        let a1 = git(&owner, &["rev-parse", "HEAD"]);
+
+        // 2. Owner (or Yard 2) advances main to O1, then updates Yard 1.
+        fs::write(owner.join("o1.txt"), "owner\n").unwrap();
+        git(&owner, &["add", "o1.txt"]);
+        git(&owner, &["commit", "-qm", "O1"]);
+        let o1 = git(&owner, &["rev-parse", "HEAD"]);
+        run_update(&case.spec, &scratch).unwrap();
+
+        // 3. Yard 1 commits A2, diffs, lands (second landing: O1..A2, first = false).
+        fs::write(layout.copy_dir.join("a2.txt"), "two\n").unwrap();
+        git(&layout.copy_dir, &["add", "a2.txt"]);
+        git(&layout.copy_dir, &["commit", "-qm", "A2"]);
+        {
+            let (_l, lock) =
+                yards::lock_existing_yard(&paths, &case.spec.project, None, Some(&layout.yard_id))
+                    .unwrap();
+            diff_and_record(&layout, &lock);
+        }
+        land::run_land_command(&paths, Some(&owner), Some(&layout.yard_id)).unwrap();
+        let meta_after_second = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+        assert!(!meta_after_second.landed.as_ref().unwrap().first);
+
+        // 4. Owner takes A2 back to O1 and runs Yard 1 (`keep_landed` calls `only_landed_is_gone`).
+        git(&owner, &["reset", "-q", "--hard", &o1]);
+        run_update(&case.spec, &scratch).unwrap();
+
+        // 5. Owner re-diffs and re-lands A2.
+        {
+            let (_l, lock) =
+                yards::lock_existing_yard(&paths, &case.spec.project, None, Some(&layout.yard_id))
+                    .unwrap();
+            diff_and_record(&layout, &lock);
+        }
+        land::run_land_command(&paths, Some(&owner), Some(&layout.yard_id)).unwrap();
+        let meta_relanded = yards::read_copy_metadata(&layout.copy_meta_file).unwrap();
+
+        // 6. Owner resets deeper to B0 (losing Yard 1's earlier landing A1 as well as O1 and A2)
+        // and runs Yard 1: should NOT replay only A2 via `bring_back` while dropping A1 as "other commits".
+        git(&owner, &["reset", "-q", "--hard", &b0]);
+        let taken = land::taken_away(&meta_relanded, &b0).unwrap();
+        let news = run_update(&case.spec, &scratch);
+        assert!(
+            !meta_relanded.landed.as_ref().unwrap().first && taken.is_none(),
+            "re-landing after taking back a second landing erased `first = false` (a1={a1}):\n\
+             landed={:?}\ntaken_away={taken:?}\nupdate_news={news:?}",
+            meta_relanded.landed
+        );
+    }
+
+    /// A protected file is as Sandyard wrote it when it is what Git writes for its commit, with the
+    /// attributes of that commit: not with those of the owner's folder now, which can have changed since,
+    /// or have an edit that is not committed.
+    #[test]
+    fn protected_files_are_compared_with_the_attributes_of_their_commit() {
+        // Enable WITHOUT_WALLS on this thread via Case::new().
+        let _init_no_walls = Case::new();
+        let mut failures = Vec::new();
+
+        // Subcase A: 100% clean repo + clean copy, `.gitattributes` changes *.toml from eol=crlf to eol=lf.
+        {
+            let dir = tempfile::tempdir_in("target").unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let owner = root.join("owner");
+            fs::create_dir(&owner).unwrap();
+            git(&owner, &["init", "-q", "--template=", "-b", "main"]);
+            fs::write(owner.join(".gitattributes"), "*.toml text eol=crlf\n").unwrap();
+            fs::write(owner.join(".sandyard.toml"), "# settings\n").unwrap();
+            git(&owner, &["add", "."]);
+            git(&owner, &["commit", "-qm", "base with crlf"]);
+
+            let (paths, project, layout, _lock) = make_yard(&root, &owner);
+            // Copy checked out `.sandyard.toml` with CRLF; agent never touched it.
+            assert_eq!(
+                fs::read(layout.copy_dir.join(".sandyard.toml")).unwrap(),
+                b"# settings\r\n"
+            );
+
+            // Owner switches `.gitattributes` to LF and commits. Both repos are 100% clean.
+            fs::write(owner.join(".gitattributes"), "*.toml text eol=lf\n").unwrap();
+            git(&owner, &["add", ".gitattributes"]);
+            git(&owner, &["commit", "-qm", "switch to lf"]);
+            assert_eq!(git(&owner, &["status", "--porcelain=v1"]), "");
+            assert_eq!(git(&layout.copy_dir, &["status", "--porcelain=v1"]), "");
+
+            let scratch = root.join("scratch");
+            for resolve in [false, true] {
+                let spec = build_spec(paths.clone(), project.clone(), layout.clone(), resolve);
+                if let Err(err) = run_update(&spec, &scratch) {
+                    failures.push(format!(
+                        "Subcase A (clean .gitattributes change, resolve={resolve}): {err:?}"
+                    ));
+                }
+            }
+        }
+
+        // Subcase B: owner commits `.mcp.json` under committed `eol=crlf`, then edits `.gitattributes`
+        // locally (uncommitted) to `eol=lf`.
+        {
+            let dir = tempfile::tempdir_in("target").unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let owner = root.join("owner");
+            fs::create_dir(&owner).unwrap();
+            git(&owner, &["init", "-q", "--template=", "-b", "main"]);
+            fs::write(owner.join(".gitattributes"), "*.json text eol=crlf\n").unwrap();
+            fs::write(owner.join(".mcp.json"), "{\"v\":1}\n").unwrap();
+            git(&owner, &["add", "."]);
+            git(&owner, &["commit", "-qm", "base"]);
+
+            let (paths, project, layout, _lock) = make_yard(&root, &owner);
+
+            fs::write(owner.join(".mcp.json"), "{\"v\":2}\n").unwrap();
+            git(&owner, &["add", ".mcp.json"]);
+            git(&owner, &["commit", "-qm", "update mcp"]);
+            // Uncommitted local edit to .gitattributes in owner's worktree:
+            fs::write(owner.join(".gitattributes"), "*.json text eol=lf\n").unwrap();
+
+            let scratch = root.join("scratch");
+            let spec = build_spec(paths, project, layout, false);
+            if let Err(err) = run_update(&spec, &scratch) {
+                failures.push(format!(
+                    "Subcase B (uncommitted .gitattributes edit, .mcp.json): {err:?}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "protected-file checks failed across .gitattributes changes:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    fn prepare_placeholders_for(case: &Case, preset: Option<&PresetSpec>) {
+        let protected = crate::wall::protected_paths_for_run(preset).unwrap();
+        let copy_dir = open_checked_dir(
+            case.copy().parent().unwrap(),
+            Path::new(case.copy().file_name().unwrap()),
+        )
+        .unwrap();
+        let yard_home = open_checked_dir(
+            case.spec.layout.yard_home.parent().unwrap(),
+            Path::new(case.spec.layout.yard_home.file_name().unwrap()),
+        )
+        .unwrap();
+        crate::wall::prepare_placeholders_with_git_route(&copy_dir, &yard_home, &protected, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn omp_preset_placeholder_does_not_block_owner_adding_agents_md() {
+        let mut case = Case::new();
+        let omp = crate::presets::omp::preset().unwrap();
+        prepare_placeholders_for(&case, Some(&omp));
+        case.spec.preset = Some(omp);
+        case.spec.effective_rules.preset = Some(PresetKind::Omp);
+        assert_eq!(
+            fs::metadata(case.copy().join("AGENTS.md")).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            fs::metadata(case.copy().join(".mcp.json")).unwrap().len(),
+            0
+        );
+
+        // Positive control: a base-protected placeholder (.mcp.json) merges cleanly.
+        make(&case.owner, ".mcp.json", "{\"ok\":true}\n");
+        case.start();
+        assert_eq!(
+            fs::read_to_string(case.copy().join(".mcp.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+
+        // Owner commits AGENTS.md (an OMP copy-protected path) and runs `sandyard run omp` again.
+        make(&case.owner, "AGENTS.md", "# Project instructions\n");
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(
+            refusal, None,
+            "OMP placeholder AGENTS.md must not block update_copy: news={news}"
+        );
+        assert_eq!(
+            fs::read_to_string(case.copy().join("AGENTS.md")).unwrap(),
+            "# Project instructions\n"
+        );
+    }
+
+    #[test]
+    fn preset_protected_paths_work_across_resolve_and_preset_switches() {
+        // 1. `--resolve` with OMP restores and takes over OMP's copy-protected paths.
+        let mut case = Case::new();
+        let omp = crate::presets::omp::preset().unwrap();
+        prepare_placeholders_for(&case, Some(&omp));
+        case.spec.preset = Some(omp);
+        case.spec.effective_rules.preset = Some(PresetKind::Omp);
+        make(case.copy(), "file", "agent\n");
+        make(&case.owner, "file", "owner\n");
+        make(&case.owner, "AGENTS.md", "# Owner rules\n");
+        case.spec.resolve = true;
+        let (news, refusal) = case.start_until(None);
+        assert_eq!(refusal, None, "{news}");
+        assert!(
+            news.contains("Take over the protected files of the project")
+                && news.contains("AGENTS.md"),
+            "{news}"
+        );
+        assert_eq!(
+            fs::read_to_string(case.copy().join("AGENTS.md")).unwrap(),
+            "# Owner rules\n"
+        );
+
+        // 2. A yard started earlier with OMP (including 0.8/0.9 yards, which also wrote
+        // `/AGENTS.md` to `.git/info/exclude`) merges cleanly when next started with another
+        // preset (`claude`) or with no preset.
+        for next_preset in [Some(crate::presets::claude::preset().unwrap()), None] {
+            let mut case = Case::new();
+            let omp = crate::presets::omp::preset().unwrap();
+            prepare_placeholders_for(&case, Some(&omp));
+            case.spec.effective_rules.preset = next_preset.as_ref().map(|p| p.kind);
+            case.spec.preset = next_preset;
+            make(&case.owner, "AGENTS.md", "# Added later\n");
+            case.start();
+            assert_eq!(
+                fs::read_to_string(case.copy().join("AGENTS.md")).unwrap(),
+                "# Added later\n"
+            );
+        }
+    }
+
+    #[test]
+    fn only_empty_placeholders_made_by_sandyard_are_cleaned_up() {
+        let omp = crate::presets::omp::preset().unwrap();
+
+        // 1-byte file at AGENTS.md stays (even if listed in `.git/info/exclude`).
+        let mut one_byte = Case::new();
+        prepare_placeholders_for(&one_byte, Some(&omp));
+        fs::write(one_byte.copy().join("AGENTS.md"), "x").unwrap();
+        one_byte.spec.preset = Some(omp.clone());
+        make(&one_byte.owner, "AGENTS.md", "owner\n");
+        let (_, err) = one_byte.start_until(None);
+        assert_eq!(err.unwrap().kind, RefusalKind::UncommittedWork);
+        assert_eq!(fs::read(one_byte.copy().join("AGENTS.md")).unwrap(), b"x");
+
+        // A symlink at AGENTS.md (even pointing to a 0-byte target) stays.
+        let mut link_case = Case::new();
+        prepare_placeholders_for(&link_case, Some(&omp));
+        fs::remove_file(link_case.copy().join("AGENTS.md")).unwrap();
+        fs::write(link_case.copy().join("empty-target"), "").unwrap();
+        std::os::unix::fs::symlink("empty-target", link_case.copy().join("AGENTS.md")).unwrap();
+        link_case.spec.preset = Some(omp.clone());
+        make(&link_case.owner, "AGENTS.md", "owner\n");
+        let (_, err) = link_case.start_until(None);
+        assert_eq!(err.unwrap().kind, RefusalKind::UncommittedWork);
+        assert!(
+            link_case
+                .copy()
+                .join("AGENTS.md")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // An empty untracked AGENTS.md created by an agent without Sandyard listing it stays.
+        let mut agent_empty = Case::new();
+        prepare_placeholders_for(&agent_empty, None);
+        fs::write(agent_empty.copy().join("AGENTS.md"), "").unwrap();
+        agent_empty.spec.preset = Some(omp.clone());
+        make(&agent_empty.owner, "AGENTS.md", "owner\n");
+        let (_, err) = agent_empty.start_until(None);
+        assert_eq!(err.unwrap().kind, RefusalKind::UncommittedWork);
+        assert!(agent_empty.copy().join("AGENTS.md").exists());
+
+        // An empty file committed by the owner stays intact across an unrelated update.
+        let mut committed_empty = Case::new();
+        make(&committed_empty.owner, "AGENTS.md", "");
+        committed_empty.start();
+        prepare_placeholders_for(&committed_empty, Some(&omp));
+        committed_empty.spec.preset = Some(omp.clone());
+        make(&committed_empty.owner, "other.txt", "ok\n");
+        committed_empty.start();
+        assert_eq!(
+            fs::read(committed_empty.copy().join("AGENTS.md")).unwrap(),
+            b""
+        );
+
+        // An empty file committed by the agent stays intact when not locked by this run.
+        let mut agent_committed_empty = Case::new();
+        make(agent_committed_empty.copy(), "AGENTS.md", "");
+        prepare_placeholders_for(&agent_committed_empty, Some(&omp));
+        agent_committed_empty.spec.preset = Some(crate::presets::claude::preset().unwrap());
+        make(&agent_committed_empty.owner, "other.txt", "ok\n");
+        let (news, refusal) = agent_committed_empty.start_until(None);
+        assert_eq!(refusal, None, "{news}");
+        assert_eq!(
+            fs::read(agent_committed_empty.copy().join("AGENTS.md")).unwrap(),
+            b""
+        );
+
+        // Non-empty agent-committed AGENTS.md is caught by `check_protected` under OMP.
+        let mut agent_committed = Case::new();
+        make(agent_committed.copy(), "AGENTS.md", "agent-injected\n");
+        agent_committed.spec.preset = Some(omp);
+        make(&agent_committed.owner, "other.txt", "ok\n");
+        let (_, err) = agent_committed.start_until(None);
+        let err = err.expect("agent-committed AGENTS.md must not pass check_protected under OMP");
+        assert!(err.message.contains("AGENTS.md"), "{err}");
+    }
+
+    #[test]
+    fn uncommitted_conflict_with_special_filenames_reports_exact_names() {
+        let case = Case::new();
+        let tricky: [&[u8]; 5] = [
+            b"note\n\tfake.txt",
+            b"tab\there.txt",
+            b"quote\"here.txt",
+            b"-dash.txt",
+            b"bad\xff.txt",
+        ];
+        let write_raw = |dir: &Path, name: &[u8], data: &[u8]| {
+            fs::write(dir.join(OsStr::from_bytes(name)), data).unwrap();
+        };
+        let commit_raw = |dir: &Path, files: &[(&[u8], &[u8])], msg: &str| {
+            for (name, data) in files {
+                write_raw(dir, name, data);
+            }
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", msg]);
+        };
+
+        // 1. Tracked modified files with newline, tab, quote, leading dash, and non-UTF-8 bytes,
+        // plus a clean file whose mtime changes without content changes.
+        let v1: Vec<(&[u8], &[u8])> = tricky
+            .iter()
+            .map(|&n| (n, &b"v1\n"[..]))
+            .chain(std::iter::once((&b"clean.txt"[..], &b"v1\n"[..])))
+            .collect();
+        commit_raw(&case.owner, &v1, "v1");
+        case.start();
+
+        for name in tricky {
+            write_raw(case.copy(), name, b"agent\n");
+        }
+        // Touch clean.txt with identical bytes so `update-index --refresh` must exclude it.
+        write_raw(case.copy(), b"clean.txt", b"v1\n");
+        let v2: Vec<(&[u8], &[u8])> = tricky
+            .iter()
+            .map(|&n| (n, &b"v2\n"[..]))
+            .chain(std::iter::once((&b"clean.txt"[..], &b"v2\n"[..])))
+            .collect();
+        commit_raw(&case.owner, &v2, "v2");
+
+        let (_, err) = case.start_until(None);
+        let err = err.expect("tracked special-name conflict must refuse");
+        assert_eq!(err.kind, RefusalKind::UncommittedWork);
+        for name in tricky {
+            let expected = format!("\n  {}", crate::report::quoted_name(name, 300));
+            assert!(
+                err.message.contains(&expected),
+                "missing {expected} in:\n{}",
+                err.message
+            );
+        }
+        assert!(
+            !err.message.contains("\n  \"fake.txt\""),
+            "fabricated separate filename:\n{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("\"clean.txt\""),
+            "clean touched file falsely listed:\n{}",
+            err.message
+        );
+        assert_eq!(
+            err.message
+                .lines()
+                .filter(|l| l.starts_with("  \""))
+                .count(),
+            tricky.len(),
+            "{}",
+            err.message
+        );
+
+        // 2. Untracked colliding files with all five special name forms.
+        let case2 = Case::new();
+        for name in tricky {
+            write_raw(case2.copy(), name, b"agent\n");
+        }
+        let added: Vec<(&[u8], &[u8])> = tricky.iter().map(|&n| (n, &b"owner\n"[..])).collect();
+        commit_raw(&case2.owner, &added, "add");
+        let (_, err2) = case2.start_until(None);
+        let err2 = err2.expect("untracked special-name conflict must refuse");
+        assert_eq!(err2.kind, RefusalKind::UncommittedWork);
+        for name in tricky {
+            let expected = format!("\n  {}", crate::report::quoted_name(name, 300));
+            assert!(
+                err2.message.contains(&expected),
+                "missing {expected} in:\n{}",
+                err2.message
+            );
+        }
+        assert!(
+            !err2.message.contains("\n  \"fake.txt\""),
+            "fabricated separate filename:\n{}",
+            err2.message
+        );
+        assert_eq!(
+            err2.message
+                .lines()
+                .filter(|l| l.starts_with("  \""))
+                .count(),
+            tricky.len(),
+            "{}",
+            err2.message
+        );
+    }
+
+    #[test]
+    fn admit_refuses_only_what_this_yards_preset_protects() {
+        let omp_only = ["AGENTS.md", "CLAUDE.md", "mcp.json", "opencode.json"];
+        for preset in [
+            None,
+            Some(PresetKind::Claude),
+            Some(PresetKind::Codex),
+            Some(PresetKind::Omp),
+        ] {
+            for name in [
+                "notes.txt",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "mcp.json",
+                "opencode.json",
+            ] {
+                let case = Case::new();
+                let Case {
+                    _folder,
+                    owner,
+                    spec,
+                    lock,
+                } = case;
+                yards::tests::release(lock);
+                let id = spec.layout.yard_dir.join("identity");
+                let text = fs::read_to_string(&id).unwrap();
+                if let Some(p) = preset {
+                    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    v["preset"] = serde_json::to_value(p).unwrap();
+                    fs::write(&id, v.to_string()).unwrap();
+                }
+                assert_eq!(yards::preset_of(&spec.layout).unwrap(), preset, "{text}");
+                fs::write(owner.join(name), "mine\n").unwrap();
+                let res = crate::admit::run_admit_command(
+                    &spec.paths,
+                    &owner.join(name),
+                    Some(&owner),
+                    None,
+                );
+                let copy_file = spec.layout.copy_dir.join(name);
+                if preset == Some(PresetKind::Omp) && omp_only.contains(&name) {
+                    let err = res.expect_err(&format!("OMP yard must refuse {name}"));
+                    assert_eq!(err.kind, RefusalKind::ProtectedPathOverlap, "{err}");
+                    assert!(!copy_file.exists(), "OMP yard wrote {name} into copy");
+                } else {
+                    res.unwrap_or_else(|e| panic!("preset {preset:?} must admit {name}: {e}"));
+                    assert_eq!(
+                        fs::read_to_string(&copy_file).unwrap(),
+                        "mine\n",
+                        "preset {preset:?} did not copy {name}"
+                    );
+                }
+            }
+        }
+
+        // A yard whose identity cannot be read (damaged JSON / unknown preset) fails closed
+        // and admits nothing into the copy.
+        let case = Case::new();
+        let Case {
+            _folder,
+            owner,
+            spec,
+            lock,
+        } = case;
+        yards::tests::release(lock);
+        fs::write(
+            spec.layout.yard_dir.join("identity"),
+            r#"{"project":"/x","preset":"unknown-preset"}"#,
+        )
+        .unwrap();
+        fs::write(owner.join("notes.txt"), "mine\n").unwrap();
+        let err = crate::admit::run_admit_command(
+            &spec.paths,
+            &owner.join("notes.txt"),
+            Some(&owner),
+            Some(&spec.layout.yard_id),
+        )
+        .expect_err("unreadable yard identity must refuse admit");
+        assert!(
+            !spec.layout.copy_dir.join("notes.txt").exists(),
+            "unreadable yard identity must not write into copy: {err}"
+        );
+    }
+
+    #[test]
+    fn git_failure_for_another_reason_shows_real_error_without_blaming_agent() {
+        let case = Case::new();
+        make(&case.owner, "zdir/old", "1\n");
+        case.start();
+        assert!(git(case.copy(), &["status", "--porcelain"]).is_empty());
+
+        let dir = case.copy().join("zdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        make(&case.owner, "a-new.txt", "a\n");
+        make(&case.owner, "file", "two\n");
+        make(&case.owner, "zdir/new", "z\n");
+        let (_, err) = case.start_until(None);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = err.expect("unwritable folder in copy must fail merge");
+        assert!(
+            err.message
+                .contains("Git could not merge your new commits into the copy."),
+            "{err}"
+        );
+        assert!(
+            err.message.contains("Permission denied") && err.message.contains("zdir/new"),
+            "real Git error must be shown:\n{err}"
+        );
+        assert!(
+            !err.message.contains("changed or made, and not committed"),
+            "must not blame the agent:\n{err}"
+        );
+        assert!(
+            !err.message.contains("a-new.txt") && !err.message.contains("\"file\""),
+            "must not name partially written files:\n{err}"
+        );
+
+        // Positive control: once zdir is writable again, the same update succeeds cleanly.
+        let (_, ok) = case.start_until(None);
+        assert!(ok.is_none(), "expected merge to succeed: {ok:?}");
+        assert_eq!(
+            fs::read_to_string(case.copy().join("zdir/new")).unwrap(),
+            "z\n"
+        );
+        assert_eq!(
+            fs::read_to_string(case.copy().join("a-new.txt")).unwrap(),
+            "a\n"
+        );
     }
 }

@@ -20,6 +20,8 @@ fn emit_to(out: &mut impl Write, data: Value, result: SandyardResult<i32>) -> Sa
 }
 
 // Return the original refusal so the CLI still writes its diagnostic and chooses the exit code.
+// If writing the JSON line failed with a real I/O error (not a closed pipe), append that error
+// to the refusal message so it is reported once without changing the refusal's exit code.
 fn emit_or(
     out: &mut impl Write,
     data: Value,
@@ -32,8 +34,18 @@ fn emit_or(
         Ok(_) => json!({"code":code,"message":message,"hint":null}),
     };
     let written = crate::json::write_line(out, &json!({"error":error,"data":data}));
-    let status = result?;
-    written.map(|()| status)
+    match (result, written) {
+        (Ok(status), Ok(())) => Ok(status),
+        (Ok(_), Err(io_err)) => Err(io_err),
+        (Err(refusal), Ok(())) => Err(refusal),
+        (Err(mut refusal), Err(io_err)) => {
+            if !refusal.message.is_empty() {
+                refusal.message.push('\n');
+            }
+            refusal.message.push_str(&io_err.message);
+            Err(refusal)
+        }
+    }
 }
 
 pub(crate) fn refused_to(out: &mut impl Write, refusal: Refusal) -> SandyardResult<i32> {
@@ -259,4 +271,94 @@ pub fn preview(
     let _json = crate::printed::for_json();
     let (facts, result) = crate::delete::preview(paths, project, yard, instance);
     emit(json!(facts), result.map(|()| 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct PartialFullWriter {
+        limit: usize,
+        buf: Vec<u8>,
+    }
+
+    impl PartialFullWriter {
+        fn new(limit: usize) -> Self {
+            Self {
+                limit,
+                buf: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for PartialFullWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let room = self.limit.saturating_sub(self.buf.len());
+            if room == 0 {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            let n = room.min(data.len());
+            self.buf.extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        }
+    }
+
+    struct ClosedPipeWriter;
+
+    impl Write for ClosedPipeWriter {
+        fn write(&mut self, _data: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn emit_to_does_not_drop_storage_full_on_refusal() {
+        // Positive control 1: on Ok(1) (failed check), StorageFull returns OutputFailed.
+        let mut ok_writer = PartialFullWriter::new(16);
+        let ok_err = emit_to(&mut ok_writer, json!({"checks": []}), Ok(1)).unwrap_err();
+        assert_eq!(ok_err.kind, RefusalKind::OutputFailed, "{ok_err:?}");
+
+        // Positive control 2: a closed pipe on a refusal stays quiet and unchanged.
+        let original = Refusal::new(RefusalKind::UnlandedCommits, "The yard has unlanded work.")
+            .with_hint("Run diff first.");
+        let pipe_err = emit_to(
+            &mut ClosedPipeWriter,
+            json!({"would_delete": false, "copies": []}),
+            Err(original.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(pipe_err, original);
+
+        // On Err(refusal) + StorageFull after partial JSON: keep the original refusal kind/code
+        // and hint, and append the write failure once so it is never silently discarded.
+        let mut refusal_writer = PartialFullWriter::new(16);
+        let err = emit_to(
+            &mut refusal_writer,
+            json!({"would_delete": false, "copies": []}),
+            Err(original.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(refusal_writer.buf.len(), 16);
+        assert!(
+            serde_json::from_slice::<Value>(&refusal_writer.buf).is_err(),
+            "output must be a truncated JSON prefix"
+        );
+        assert_eq!(err.kind, original.kind);
+        assert_eq!(err.code, original.code);
+        assert_eq!(err.hint, original.hint);
+        assert_eq!(
+            err.message.matches("Could not write the data:").count(),
+            1,
+            "StorageFull after half-written JSON was not reported once: {err:?}"
+        );
+    }
 }

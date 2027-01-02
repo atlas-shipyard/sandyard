@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.10.0
+
+- **A fast release:** complete tests on Ubuntu 24.04 and 26.04, none overnight. The last full round of checks is 0.6.0.
+- **`sandyard compare A B`** shows what two stopped yards of one folder have done: commits, files that both changed,
+  work in no commit and the last test. It lands nothing. See [Commands](docs/commands.md), [Scripts](docs/scripts.md).
+- **A key route refuses a method named in the query** and `206 Partial Content`. **`key add` refuses the headers
+  `Accept-Encoding`, `Range`, `If-Range` and `_http_method`.** A stored key with one is not sent, shows as
+  `header-not-taken`, and a start names the repair. A printed `key add` has every limit of the stored binding.
+- In a live yard, `allow` keeps a server closed while a key of this project or of none is bound to it. A start's
+  preview also refuses a cut off or unencrypted GitHub App key. Ctrl-D at the key prompt stores nothing.
+- A pull request with an unclear answer, such as `408`, is logged as `result unknown`. After a run, Sandyard says when
+  Git cannot read the stash or output was lost. Limits can be written as `"6 GiB"`. A start stopped only by the disk
+  reserve has the code `disk-reserve-low`. A linked worktree works below a linked folder.
+- When your branch is gone, `land` and `sync` name the yard's saved base and print no command that makes or renames a
+  branch. `land` says when a file without a Git filter stops it only for its line ends, and how to go on.
+- `key revoke` and `push revoke` end every grant whose main folder was the path, and name the others that stay. Both
+  take `..` only at the start of a relative path. A bad file of another key stops neither `key revoke` nor `key rm`.
+- In an Oh My Pi yard, a new `AGENTS.md` of yours stops no start, and a key in a header other than `Authorization` is
+  refused before the start, with what to do. `admit` refuses a file that the yard's preset protects.
+- Ctrl-C in `checkpoint` and `undo` waits for the cleanup and says what is known, and it ends the look after `task`.
+  `sandyard test` takes a clean commit with Windows line ends from before a later `.gitattributes`. A connection to a
+  published port that no server takes is reset. Output bytes that are no letter show as `�`.
+- `prune` offers no command to delete an old copy that can hold the last copy of a delivery, and its JSON names the
+  copy of an unclear claim. A copy that stops a deletion has `"safe": false` in `delete --dry-run --json`.
+  `diff --json` leaves the lost-yard notice to you. `blocked_connections_more` is `true` if a started run has no log.
+
 ## 0.9.0
 
 - **A fast release:** complete tests on Ubuntu 24.04 (Linux 7.0, not 6.8) and 26.04, checks of the installed program

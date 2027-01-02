@@ -1226,6 +1226,16 @@ pub(crate) struct Checked {
     /// Whether the copy's admitted-files record could be read completely. Without it, edits to
     /// admitted ignored files cannot be distinguished from ordinary ignored files.
     pub(crate) knows_admitted: bool,
+    /// Git could not say whether work lies outside the branches it named, as in a stash that it
+    /// cannot read. The files of the copy are counted all the same.
+    pub(crate) others_unknown: bool,
+}
+
+impl Checked {
+    /// The note of this look, also when it could not be saved.
+    pub(crate) fn note(&self) -> Option<&siblings::Note> {
+        self.look.as_ref().ok()
+    }
 }
 
 /// A list borrows neither the review nor the unfinished folder of another command.
@@ -1911,14 +1921,20 @@ fn hand_over_with(
                 found.unclear();
             }
             // Asked by itself, because the last entry can be on the branch, and the ones before it are not.
-            match run(
+            let mut others_unknown = match run(
                 &["rev-parse", "-q", "--verify", "refs/stash"],
                 &mut inventory,
             ) {
-                Ok(none) if none.is_empty() => (),
-                Ok(_) => found.elsewhere(),
-                Err(_) => found.unclear(),
-            }
+                Ok(none) if none.is_empty() => false,
+                Ok(_) => {
+                    found.elsewhere();
+                    false
+                }
+                Err(_) => {
+                    found.unclear();
+                    true
+                }
+            };
             // The same ends as in the owner's project when this look began.
             let cut = siblings::Cut::of(&stage)?;
             let head = &summary.head_commit;
@@ -2011,8 +2027,10 @@ fn hand_over_with(
             {
                 found.elsewhere();
             }
+            // Git has left out something that it could not read, and it can hold work.
             if inventory.has_warned {
                 found.unclear();
+                others_unknown = true;
             }
             let work = siblings::Commits {
                 from: base.clone(),
@@ -2053,13 +2071,13 @@ fn hand_over_with(
                     work: Some(look.work.clone()),
                 });
             }
-            Ok((summary, note, noted.map(|(look, _)| look)))
+            Ok((summary, note, noted.map(|(look, _)| look), others_unknown))
         };
         let taken = take();
         if is_refused {
             return Err(no_base(&meta, &tip));
         }
-        let (mut summary, note, look) = taken?;
+        let (mut summary, note, look, others_unknown) = taken?;
         summary.admitted = admitted;
         let up_to_date = note.base_commit == tip;
         if !behind_is_fine {
@@ -2076,6 +2094,7 @@ fn hand_over_with(
             owner_tip: tip,
             up_to_date,
             knows_admitted,
+            others_unknown,
         })
     };
     let result = work();

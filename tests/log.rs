@@ -788,13 +788,15 @@ fn the_command_shows_the_newest_run_of_a_yard_and_how_to_allow_a_name() {
         "  allowed  shop.example, port 443.\n",
         "count 1, 12 bytes sent, 345 bytes received, address 1.2.3.4\n",
         "  blocked  registry.example, port 443, by nono. Not on the list.\n",
-        "To allow it from the next start: sandyard allow registry.example\n",
+        // This folder has no yard `yard-1`, so no project of it is proven, and no command is shown.
+        "No command to allow a blocked server is shown, because its yard is gone or cannot be read.",
         "count 3,",
         "command-exited, exit code 42\n",
         "record of nono: CHANGED.",
     ] {
         assert!(out.contains(part), "{part}");
     }
+    assert!(!out.contains("sandyard allow"), "{out}");
     assert!(!out.contains("Not believed"));
     let (code, out, err) = sandyard_log(&folder, &["--run", "c"]);
     assert_eq!(code, Some(0), "{err}");

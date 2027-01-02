@@ -209,12 +209,8 @@ jobs:
 
       - name: Test the release script
         run: |
-          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py packaging/evidence.py packaging/first_try.py packaging/first_try_judge.py packaging/gate_ci.py tests/release/run.py tests/release/starts.py tests/release/user_login.py tests/release/debian_session.py tests/release/measure.py tests/release/test_release.py tests/release/test_evidence.py tests/release/test_first_try.py tests/release/test_measure.py tests/ten_yards/player.py tests/ten_yards/marker.py tests/ten_yards/observe.py tests/ten_yards/judge.py tests/ten_yards/controls.py tests/ten_yards/test_tools.py tests/ten_yards/tape.py tests/ten_yards/pretend.py tests/ten_yards/runs.py tests/ten_yards/judge_runs.py tests/ten_yards/test_runs.py tests/ten_yards/turns.py tests/arm_emulation/machine.py tests/arm_emulation/guest_suite.py tests/arm_emulation/judge.py tests/arm_emulation/run.py tests/arm_emulation/test_emulation.py tests/next_start_loads/strace_parser.py tests/next_start_loads/mutate_in_yard.py tests/next_start_loads/judge.py tests/next_start_loads/pc_suite.py tests/next_start_loads/arm64_run.py tests/next_start_loads/test_next_start_loads.py tests/ci/parts.py tests/ci/test_parts.py
-          python3 -B tests/release/test_release.py -v
-          python3 -B tests/release/test_evidence.py -v
-          python3 -B tests/release/test_first_try.py -v
-          python3 -B tests/release/test_measure.py -v
-          python3 -B tests/ci/test_parts.py -v
+          PYTHONPYCACHEPREFIX=target/pycache python3 -m py_compile packaging/release.py packaging/evidence.py packaging/first_try.py packaging/first_try_judge.py packaging/gate_ci.py tests/release/run.py tests/release/starts.py tests/release/user_login.py tests/release/debian_session.py tests/release/measure.py tests/release/test_release.py tests/release/test_evidence.py tests/release/test_first_try.py tests/release/test_measure.py tests/ten_yards/player.py tests/ten_yards/marker.py tests/ten_yards/observe.py tests/ten_yards/judge.py tests/ten_yards/controls.py tests/ten_yards/test_tools.py tests/ten_yards/tape.py tests/ten_yards/pretend.py tests/ten_yards/runs.py tests/ten_yards/judge_runs.py tests/ten_yards/test_runs.py tests/ten_yards/turns.py tests/arm_emulation/machine.py tests/arm_emulation/guest_suite.py tests/arm_emulation/judge.py tests/arm_emulation/run.py tests/arm_emulation/test_emulation.py tests/next_start_loads/strace_parser.py tests/next_start_loads/mutate_in_yard.py tests/next_start_loads/judge.py tests/next_start_loads/pc_suite.py tests/next_start_loads/arm64_run.py tests/next_start_loads/test_next_start_loads.py tests/ci/parts.py tests/ci/run_cargo_tests.py tests/ci/run_python_tests.py tests/ci/test_parts.py
+          python3 -B tests/ci/run_python_tests.py tests/release/test_release.py tests/release/test_evidence.py tests/release/test_first_try.py tests/release/test_measure.py tests/ci/test_parts.py
 
       # A computer that has never built Sandyard has an empty Cargo home. The archive must still build.
       - name: Build the archive as on a fresh computer
@@ -290,19 +286,10 @@ jobs:
           test -S "$XDG_RUNTIME_DIR/bus"
           python3 tests/release/user_login.py check
           systemctl --user show -p Version
-          names="$(cargo metadata --no-deps --format-version 1 | python3 -c '
-          import json, sys
-          names = [t["name"] for t in json.load(sys.stdin)["packages"][0]["targets"] if "test" in t["kind"]]
-          for need in ("install", "terminal", "model_attack"):
-              if need not in names:
-                  print(need, file=sys.stderr)
-                  raise SystemExit(1)
-          print("\n".join(n for n in names if n not in ("install", "terminal", "model_attack")))
-          ')"
-          [ -n "$names" ] || { echo empty >&2; exit 1; }
-          tests=()
-          while IFS= read -r name; do tests+=(--test "$name"); done <<< "$names"
-          cargo test --no-fail-fast --lib --bins --benches --examples "${tests[@]}" -- --show-output 2>&1 | tee target/run-tests.log
+          # Run independent integration test binaries side by side (up to four at a time), and keep
+          # `--lib`, `tests/service.rs` (uses sandyard.slice) and each file that says so in its first
+          # lines (it uses all processors on its own) alone.
+          python3 -B tests/ci/run_cargo_tests.py --exclude install terminal model_attack --alone service 2>&1 | tee target/run-tests.log
           # The small yards of tests/live.rs run only here, so here they must have run. So does the
           # test of tests/read_only.rs with bind mounts, which needs the rule for Bubblewrap, and the
           # unit test of src/budget.rs that starts a service.
@@ -427,7 +414,28 @@ jobs:
           export SANDYARD_TEST_CLAUDE="$PWD/target/claude-code/package/claude"
           export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
           export SANDYARD_TEST_GROK="$PWD/target/grok/bin/grok"
-          cargo test --test claude --test codex --test grok -- --show-output 2>&1 | tee target/log
+          # Each preset has its own program and its own temporary yards, so the three files run side by side,
+          # each with a time limit of its own (the slowest took 47 s). The logs are shown one after the
+          # other, each under its name. One that fails or hangs makes the step red after the others have ended.
+          limit=1200
+          declare -A running=()
+          for preset in claude codex grok; do
+            timeout --kill-after=30 "$limit" cargo test --test "$preset" -- --show-output >"target/$preset.log" 2>&1 &
+            running[$preset]=$!
+          done
+          failed=0
+          : >target/log
+          for preset in claude codex grok; do
+            code=0
+            # No `wait -n`: Bash 5.2 can forget one that ends together with another one.
+            wait "${running[$preset]}" || code=$?
+            { echo "=== tests/$preset.rs ended with exit code $code"; cat "target/$preset.log"; } | tee -a target/log
+            if [ "$code" = 124 ] || [ "$code" = 137 ]; then
+              echo "TIME LIMIT: tests/$preset.rs ran longer than $limit s and was ended." | tee -a target/log
+            fi
+            [ "$code" = 0 ] || failed=1
+          done
+          test "$failed" = 0
           grep -F 'offline grok ok' target/log
           bash tests/ci/none.sh grep SKIPPED target/log
           export SANDYARD_TEST_OMP="$PWD/target/omp/bin/omp"
@@ -677,7 +685,11 @@ jobs:
           # Two ends within 100 ms were not shown on GitHub's computers (124 ms). Our own machines
           # hold them. Only GitHub's images set ImageOS.
           if [[ -n "${ImageOS:-}" ]]; then export SANDYARD_TEST_SAME_TENTH_MAY_MISS=1; fi
-          cargo test --no-fail-fast --test supervisor --test run --test exec --test unattended --test complete --test conda --test leftovers --test log --test follow --test ls --test waiting --test orca --test orca_script --test ports --test project_settings --test hints --test budget --test shortage --test memory_reasons --test offline_queue --test reserve --test update --test control --test checkpoint --test test_attack --test test_closed --test test_command --test test_from_base --test test_copy --test test_folder --test test_packages --test test_record --test test_worth --test printed_instance --test live --test routes --test push_guard --test push_pr --test keyroute --test model_route --test model_run --test attach --test read_only --test env --test sync --test live_sync --test throwaway --test task --test prune --test prune_selection --test start_settings --test run_preview --test result --test siblings --test prove --test prove_ten --test own_folders --test sockets -- --test-threads=2 --show-output \
+          # Files that serialize on a mutex, change shared limits or fill a small disk stay at two threads.
+          cargo test --no-fail-fast --test supervisor --test exec --test complete --test conda --test ports --test budget --test shortage --test memory_reasons --test offline_queue --test reserve --test control --test checkpoint --test test_attack --test test_command --test test_copy --test test_packages --test model_route --test model_run --test live_sync --test run_preview --test prove --test prove_ten -- --test-threads=2 --show-output 2>&1 | tee target/log-two
+          bash tests/ci/none.sh grep SKIPPED target/log-two
+          # Independent files use their own projects, yards and small memory limits, so four tests run at a time.
+          cargo test --no-fail-fast --test run --test unattended --test leftovers --test log --test follow --test ls --test waiting --test orca --test orca_script --test project_settings --test hints --test test_closed --test test_from_base --test test_folder --test test_record --test test_worth --test printed_instance --test live --test routes --test push_guard --test push_pr --test keyroute --test attach --test read_only --test env --test sync --test throwaway --test task --test prune --test prune_selection --test start_settings --test result --test compare --test siblings --test own_folders --test sockets -- --test-threads=4 --show-output \
             --skip in_an_ordinary_yard_nono_refuses_what_a_filter_without_its_check_would_pass \
             --skip in_a_live_yard_nono_passes_every_name_and_its_record_is_still_checked \
             --skip a_bind_mount_does_not_hide_where_a_folder_lies \
@@ -685,15 +697,58 @@ jobs:
             --skip a_folder_that_is_swapped_after_the_check_still_cannot_lead_out \
             --skip the_mount_of_a_folder_cannot_be_changed 2>&1 | tee target/log
           bash tests/ci/none.sh grep SKIPPED target/log
-          mkdir -p target/trial/tmp
-          trial_bin="$(cargo test --features model-trial --target-dir target/trial --no-run --test model_run --message-format=json | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="model_run" and m.get("executable")][-1])')"
-          attack_bin="$(cargo test --features model-trial --target-dir target/trial --no-run --test model_attack --message-format=json | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,sys.stdin) if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="model_attack" and m.get("executable")][-1])')"
-          cp target/debug/sandyard-wall target/trial/debug/sandyard-wall
-          "$trial_bin" --test-threads=2 --show-output 2>&1 | tee target/log
-          bash tests/ci/none.sh grep SKIPPED target/log
-          "$attack_bin" --test-threads=1 --show-output 2>&1 | tee target/log
-          bash tests/ci/none.sh grep SKIPPED target/log
-          cargo test --features model-trial --target-dir target/trial --lib cli::tests::the_version_names_the_source_when_the_build_knows_it
+          # Each test of tests/update.rs has its own project and yard, so four of them run at a time. The tests that
+          # watch a time, the reads of a process or the locks of the whole computer run alone, one after the other.
+          alone=(
+            an_update_may_take_longer_than_a_launcher_may_hang
+            an_endless_filter_is_ended_and_the_old_copy_stays
+            an_update_reads_nono_once_and_not_for_each_wall
+            delete_notices_an_undo_during_its_look
+            a_git_ended_by_force_is_not_taken_for_a_rewritten_branch
+          )
+          others=()
+          for name in "${alone[@]}"; do others+=(--skip "$name"); done
+          cargo test --test update -- --exact --test-threads=1 --show-output "${alone[@]}" 2>&1 | tee target/update-alone.log
+          cargo test --test update -- --exact --test-threads=4 --show-output "${others[@]}" 2>&1 | tee target/update.log
+          bash tests/ci/none.sh grep SKIPPED target/update-alone.log target/update.log
+          # No test of the file is lost: each test that runs alone has passed, and the two runs together passed or
+          # ignored as many tests as cargo lists. A red count is noted and ends the step red at its end, so that it
+          # hides none of the tests behind it.
+          miscounted=0
+          for name in "${alone[@]}"; do grep -Fx "    $name" target/update-alone.log || miscounted=1; done
+          said() { sed -n "s/^test result: ok\. \([0-9]*\) passed; 0 failed; \([0-9]*\) ignored;.*/\\$1/p" "${@:2}"; }
+          test "$(said 1 target/update-alone.log)" = "${#alone[@]}" || miscounted=1
+          counted=0
+          for number in $(said 1 target/update-alone.log) $(said 1 target/update.log) $(said 2 target/update.log); do
+            counted=$((counted + number))
+          done
+          test "$counted" = "$(cargo test --test update -- --list | grep -c ': test$')" || miscounted=1
+          if [ "$miscounted" != 0 ]; then echo "RED: a test of tests/update.rs has failed or is lost. The step goes on."; fi
+          # Build the model-trial test targets in the main target folder so Cargo reuses all already-built
+          # dependencies. Keep the normal binaries aside and put them back with `mv -f` before later tests run.
+          (
+            rm -rf target/normal-bins target/trial-meta.json
+            mkdir -p target/normal-bins
+            cp -p target/debug/sandyard target/debug/sandyard-wall target/normal-bins/
+            trap 'mv -f target/normal-bins/sandyard target/debug/sandyard; mv -f target/normal-bins/sandyard-wall target/debug/sandyard-wall; rm -rf target/normal-bins target/trial-meta.json' EXIT
+            cargo test --locked --features model-trial --no-run --lib --test model_run --test model_attack --message-format=json > target/trial-meta.json
+            target/debug/sandyard --version | grep -F ', trial build)'
+            # A start takes only the helper that is installed, which is the normal one. The trial build has made its own.
+            cp -p --remove-destination target/normal-bins/sandyard-wall target/debug/sandyard-wall
+            trial_bin="$(python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,open(sys.argv[1])) if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="model_run" and m.get("executable")][-1])' target/trial-meta.json)"
+            attack_bin="$(python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,open(sys.argv[1])) if m.get("reason")=="compiler-artifact" and m.get("target",{}).get("name")=="model_attack" and m.get("executable")][-1])' target/trial-meta.json)"
+            trial_lib_bin="$(python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads,open(sys.argv[1])) if m.get("reason")=="compiler-artifact" and "lib" in m.get("target",{}).get("kind",[]) and m.get("executable")][-1])' target/trial-meta.json)"
+            "$trial_bin" --test-threads=2 --show-output 2>&1 | tee target/log
+            bash tests/ci/none.sh grep SKIPPED target/log
+            "$attack_bin" --test-threads=1 --show-output 2>&1 | tee target/log
+            bash tests/ci/none.sh grep SKIPPED target/log
+            "$trial_lib_bin" --exact --show-output cli::tests::the_version_names_the_source_when_the_build_knows_it 2>&1 | tee target/log
+            grep -F '1 passed' target/log
+            bash tests/ci/none.sh grep SKIPPED target/log
+          )
+          version="$(target/debug/sandyard --version)"
+          printf '%s\n' "$version" | bash tests/ci/none.sh grep -F 'trial build'
+          cmp target/debug/sandyard-wall /usr/lib/sandyard/sandyard-wall
           export SANDYARD_TEST_CODEX="$PWD/target/codex/package/vendor/x86_64-unknown-linux-musl/bin/codex"
           cargo test --test codex -- --ignored --exact --show-output codex_welcome_screen_and_stop 2>&1 | tee target/log
           grep -F '1 passed' target/log
@@ -744,6 +799,8 @@ jobs:
           test "$(stat -c %U /usr/lib/sandyard)" = root
           # Two pretend agents try to hide a break-in attempt that has succeeded.
           python3 tests/eight_hours/rehearse.py --only "forged attempts"
+          # From the count after the tests of tests/update.rs.
+          test "$miscounted" = 0
           bash tests/ci/none.sh systemctl --user list-units --all --no-legend 'sandyard-*'
           bash tests/ci/none.sh ls -A target/tmp
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1

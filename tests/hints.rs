@@ -667,3 +667,40 @@ fn the_agent_blocked_file_advises_selecting_the_yard_in_multi_yard_projects() {
         assert!(!owner_hint.contains("several yards"), "{owner_hint}");
     }
 }
+
+/// nono refuses the metadata names of a cloud whatever the list says, and a name below `localhost` means
+/// this computer, which the filter never connects to (`a_listed_server_is_never_called_missing` shows both
+/// with a real yard). So `allow` of such a name says that no yard reaches it. The control: an ordinary name
+/// gets no such words.
+#[test]
+fn allow_says_that_no_yard_reaches_a_name_that_is_never_allowed() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let allow = |name: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sandyard"))
+            .current_dir(dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("share"))
+            .env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_RUNTIME_DIR", dir.path().join("run"))
+            .args(["allow", "--global", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let words = "but no yard reaches it";
+    assert!(!allow("shop.example").contains(words), "the control");
+    for name in [
+        "metadata.google.internal",
+        "metadata.azure.internal",
+        "api.localhost",
+    ] {
+        let said = allow(name);
+        assert!(
+            said.contains(&format!(
+                "sandyard: note: {name}:443 is on the list now, {words}"
+            )),
+            "{said}"
+        );
+    }
+}

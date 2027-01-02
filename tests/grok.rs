@@ -394,7 +394,9 @@ fn a_sign_in_and_a_key_together_refuse_and_say_how_to_keep_one() {
     let hint = refusal.hint.unwrap();
     assert!(
         hint.contains("delete \"/yards/grok-1/home/.grok/auth.json\"")
-            && hint.contains("`sandyard key rm xai`"),
+            && hint.contains("`sandyard key revoke -- xai`")
+            && hint.contains("`--skip-key xai`")
+            && !hint.contains("key rm"),
         "{hint}"
     );
     // Claude Code and Codex send their key in place of the sign-in, so they never refuse.
@@ -1894,7 +1896,8 @@ fn grok_with_a_key_or_a_sign_in() {
     assert!(
         stderr.starts_with("sandyard: refused: sign-in-and-key\n")
             && stderr.contains(&format!("{sign_in:?}"))
-            && stderr.contains("sandyard key rm xai"),
+            && stderr.contains("sandyard key revoke")
+            && stderr.contains("-- xai`"),
         "{stderr}"
     );
     assert_eq!(api.seen().len(), 0, "Grok must not have started");

@@ -811,8 +811,8 @@ pub(crate) fn clean_up(paths: &SandyardPaths) {
     }
 }
 
-/// The same without the one reminder of a yard that stayed, for `result`: a tool can read its output
-/// and throw away what it says beside.
+/// The same without the one reminder of a yard that stayed, for `result`, `compare`, `diff --json` and
+/// `test --json`: a tool can read their output and throw away what they say beside.
 pub(crate) fn clean_up_quietly(paths: &SandyardPaths) {
     match clean_dead_runs(paths) {
         Ok(sweep) => {
@@ -2078,7 +2078,8 @@ fn launch(
         }
     }
     if let Some(throwaway) = throwaway {
-        throwaway.finish(start, &outcome, service, was_cut_off || dropped.is_some());
+        let is_cut = was_cut_off || dropped.is_some() || output_lost;
+        throwaway.finish(start, &outcome, service, is_cut);
     }
     outcome
 }

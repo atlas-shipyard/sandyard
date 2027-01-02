@@ -606,6 +606,19 @@ pub(crate) fn list_scoped_plain_in_pinned_store(
     Ok(out)
 }
 
+/// The check of the folder of secrets that every read of a key makes first. Where no key is
+/// encrypted yet, it looks at every file there, so that one file of the wrong mode stops all keys.
+pub(crate) fn check_store(paths: &SandyardPaths) -> SandyardResult<()> {
+    let (dir_path, Some(dir)) = open_existing_secrets_dir(paths)? else {
+        return Ok(());
+    };
+    let lock_file = File::open(pinned(&dir))
+        .map_err(error)
+        .map_err(at(&dir_path))?;
+    wait_shared_lock(&lock_file, "the folder of secrets")?;
+    check_store_pinned_systemd_creds(&dir, &dir_path).map(|_| ())
+}
+
 /// Lists secret names belonging to `scope` (with the scope prefix stripped) in sorted order under
 /// a shared lock on the secrets directory, ignoring entries from other scopes.
 pub fn list_scoped(paths: &SandyardPaths, scope: SecretScope) -> SandyardResult<Vec<String>> {
@@ -911,8 +924,9 @@ impl CapturedSecret {
                 let refusal =
                     if let Some(key) = self.full_name.strip_prefix(SecretScope::ApiKey.prefix()) {
                         let hint = format!(
-                            "Store the key encrypted: run `sandyard key add {key} --host HOST \
-                             --header HEADER --path PREFIX` again, with the same key or a new one."
+                            "Store the key encrypted: run the `sandyard key add` command that \
+                             `sandyard key ls` prints for it, with the same key or a new one. It \
+                             keeps the port, methods and paths of `{key}`."
                         );
                         refusal.with_hint(crate::keys::key_add_hint(key, hint))
                     } else if let Some(rest) = self
@@ -2193,7 +2207,8 @@ mod tests {
             assert!(err.message.contains("unencrypted secret file"));
             let hint = err.hint.unwrap();
             if name == "demo" {
-                assert!(hint.contains("key add demo --host"), "{hint}");
+                assert!(hint.contains("`sandyard key ls` prints for it"), "{hint}");
+                assert!(hint.contains("methods and paths of `demo`"), "{hint}");
             } else {
                 assert!(!hint.contains(&format!("key add {name} ")), "{hint}");
                 assert!(hint.contains("key add NEW_NAME --project FOLDER"), "{hint}");

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,19 @@ class Parts(unittest.TestCase):
                 self.assertLess(run.index(line), run.index("--test memory_reasons"), part)
         self.assertIn(" memory_reasons ", f" {parts.FILES['memory']} ")
 
+    def test_the_tests_of_update_run_behind_the_test_files_in_one_part(self):
+        [whole] = [step["run"] for step in STEPS if step["name"] == parts.YARDS]
+        all_files = "".join(parts.COMMAND.findall(whole))
+        self.assertNotIn(" --test update ", f"{all_files} ")
+        # Those that run alone are tests of the file, and a missing one would be red in ci.yml too.
+        alone = re.search(r"^alone=\(\n(.*?)\n\)$", whole, re.M | re.S)[1].split()
+        update = (parts.ROOT / "tests/update.rs").read_text(encoding="utf-8")
+        tests = re.findall(r"^#\[test\]\n(?:#\[.*\n)*fn (\w+)\(", update, re.M)
+        self.assertEqual(len(alone), 5)
+        self.assertLessEqual(set(alone), set(tests))
+        has = [part for part, its in parts.plan(STEPS).items() if any("--test update " in s.get("run", "") for s in its)]
+        self.assertEqual(has, [parts.TAIL])
+
     def test_no_step_is_lost_or_changed_and_the_order_stays(self):
         plan, lines = parts.plan(STEPS), lambda step: step["run"].splitlines()
         names = [step["name"] for step in STEPS]
@@ -67,8 +81,9 @@ class Parts(unittest.TestCase):
         for part in parts.YARD_PARTS:
             [step] = [step for step in plan[part] if step["name"] == parts.YARDS]
             changed = [line for line in lines(step) if line not in lines(whole)]
-            self.assertEqual(len(changed), 1, part)
-            self.assertRegex(changed[0], parts.COMMAND)
+            self.assertIn(len(changed), (1, 2), part)
+            for line in changed:
+                self.assertRegex(line, parts.COMMAND)
             # What looks for leftovers at the end runs in each part.
             self.assertEqual(lines(step)[-3:], lines(whole)[-3:], part)
         # The control: the tail with the real agents is in one part only.
@@ -891,6 +906,516 @@ class NothingFound(unittest.TestCase):
         self.assertEqual(red(f"echo fine >\"$log\"\n{line}"), [])
         self.assertEqual(red(f"echo SKIPPED >\"$log\"\n{line}"), ["it"])
         self.assertEqual(red(line), ["it"])
+
+    def test_the_python_runner_runs_every_test_and_refuses_failures_and_skips(self):
+        [step] = [one for one in STEPS if one["name"] == "Test the release script"]
+        for expected in (
+            "tests/ci/run_python_tests.py",
+            "tests/release/test_release.py",
+            "tests/release/test_evidence.py",
+            "tests/release/test_first_try.py",
+            "tests/release/test_measure.py",
+            "tests/ci/test_parts.py",
+        ):
+            self.assertIn(expected, step["run"])
+        runner = parts.ROOT / "tests/ci/run_python_tests.py"
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            good = base / "test_good.py"
+            good.write_text(
+                "import unittest\n"
+                "class A(unittest.TestCase):\n"
+                "    def test_one(self): self.assertEqual(1 + 1, 2)\n"
+                "    def test_two(self): print('noisy stdout')\n"
+                "class B(unittest.TestCase):\n"
+                "    def test_three(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            bad = base / "test_bad.py"
+            bad.write_text(
+                "import unittest\n"
+                "class C(unittest.TestCase):\n"
+                "    def test_ok(self): pass\n"
+                "    def test_fail(self): self.fail('boom')\n",
+                encoding="utf-8",
+            )
+            skipped = base / "test_skip.py"
+            skipped.write_text(
+                "import unittest\n"
+                "class D(unittest.TestCase):\n"
+                "    def test_skip(self): self.skipTest('nope')\n",
+                encoding="utf-8",
+            )
+            ran = subprocess.run(
+                [sys.executable, "-B", str(runner), "--workers", "2", str(good)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertIn("Ran 3 of 3 Python tests", ran.stdout)
+            ran_bad = subprocess.run(
+                [sys.executable, "-B", str(runner), "--workers", "2", str(good), str(bad)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(ran_bad.returncode, 0)
+            # Even with a failing test, all other tests still ran.
+            self.assertIn("Ran 4 of 5 Python tests", ran_bad.stdout)
+            ran_skip = subprocess.run(
+                [sys.executable, "-B", str(runner), "--workers", "2", str(skipped)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(ran_skip.returncode, 0)
+            self.assertIn("Ran 0 of 1 Python tests", ran_skip.stdout)
+
+    def test_the_model_trial_build_reuses_target_and_restores_normal_binaries(self):
+        [whole] = [step["run"] for step in STEPS if step["name"] == parts.YARDS]
+        self.assertNotIn("--target-dir target/trial", whole)
+        self.assertIn("cargo test --locked --features model-trial --no-run --lib --test model_run --test model_attack", whole)
+        self.assertIn("mv -f target/normal-bins/sandyard target/debug/sandyard", whole)
+        self.assertIn("mv -f target/normal-bins/sandyard-wall target/debug/sandyard-wall", whole)
+        self.assertIn("cmp target/debug/sandyard-wall /usr/lib/sandyard/sandyard-wall", whole)
+        has = [part for part, its in parts.plan(STEPS).items() if any("--features model-trial" in s.get("run", "") for s in its)]
+        self.assertEqual(has, [parts.TAIL])
+
+    def test_the_model_trial_tests_run_beside_the_installed_wall_helper(self):
+        """The trial build makes a helper of its own, and a start refuses one that is not the installed one."""
+        [whole] = [step["run"] for step in STEPS if step["name"] == parts.YARDS]
+        begin = whole.index("(\n", whole.index("# Build the model-trial test targets"))
+        block = whole[begin:whole.index("\n)\n", begin) + 3]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        debug = root / "target/debug"
+        debug.mkdir(parents=True)
+        (root / "tests").symlink_to(parts.ROOT / "tests")
+        # Each of these programs says what it is. The trial build puts others there, as links to its own files.
+        says = "#!/bin/sh\necho '{}'\n"
+        for name in ("sandyard", "sandyard-wall"):
+            (debug / name).write_text(says.format(f"normal {name}"), encoding="utf-8")
+            (root / f"trial-{name}").write_text(says.format(f"trial {name}, trial build)"), encoding="utf-8")
+        found = []
+        for name, kind in (("model_run", "test"), ("model_attack", "test"), ("sandyard", "lib")):
+            (root / name).write_text(f"#!/bin/sh\necho {kind} {name}: $(target/debug/sandyard) and $(target/debug/sandyard-wall)\n"
+                                     "echo 1 passed\n", encoding="utf-8")
+            found.append(json.dumps({"reason": "compiler-artifact", "target": {"name": name, "kind": [kind]},
+                                     "executable": str(root / name)}))
+        (root / "meta").write_text("\n".join(found) + "\n", encoding="utf-8")
+        for file in (*debug.iterdir(), *root.glob("trial-*"), *(root / name for name in ("model_run", "model_attack", "sandyard"))):
+            file.chmod(0o755)
+        fake = ('cargo() { for name in sandyard sandyard-wall; do ln -f "trial-$name" "target/debug/$name"; done; cat meta; }\n')
+        done = subprocess.run(["/bin/bash", "-c", "set -euo pipefail\n" + fake + block], cwd=root, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for said in ("test model_run", "test model_attack", "lib sandyard"):
+            self.assertIn(f"{said}: trial sandyard, trial build) and normal sandyard-wall\n", done.stdout)
+        for name in ("sandyard", "sandyard-wall"):
+            self.assertEqual((debug / name).read_text(encoding="utf-8"), says.format(f"normal {name}"))
+            # What cargo has built stays as it was.
+            self.assertIn("trial build", (root / f"trial-{name}").read_text(encoding="utf-8"))
+
+    def test_the_cargo_runner_covers_every_target_and_refuses_unknown_names(self):
+        import run_cargo_tests
+        [step] = [one for one in STEPS if one["name"] == "Run tests"]
+        self.assertIn("tests/ci/run_cargo_tests.py --exclude install terminal model_attack --alone service", step["run"])
+        # A trial may run a part; the workflow runs everything.
+        self.assertNotIn("--only", step["run"])
+        sample = ["install", "terminal", "model_attack", "heavy", "service", "push_guard", "alpha", "beta", "gamma"]
+        solo, parallel, covered = run_cargo_tests.build_plan(
+            sample, ["install", "terminal", "model_attack"], ["heavy", "service"], threads=2
+        )
+        self.assertEqual(set(covered), {"heavy", "service", "push_guard", "alpha", "beta", "gamma"})
+        self.assertEqual(len(covered), 6)
+        self.assertEqual([label for label, _ in solo], ["lib", "bins-benches-examples", "heavy", "service"])
+        # Known slow target starts first in its own task, fast targets are batched.
+        self.assertEqual(parallel[0][0], "push_guard")
+        self.assertEqual(parallel[1][0], "alpha,beta,gamma")
+        with self.assertRaisesRegex(SystemExit, "excluded test target not found"):
+            run_cargo_tests.build_plan(sample, ["missing"], ["heavy"])
+        with self.assertRaisesRegex(SystemExit, "alone test target not found"):
+            run_cargo_tests.build_plan(sample, ["install"], ["missing"])
+        seen = []
+
+        def fake_run(label, cmd, *_args, **_kwargs):
+            seen.append(label)
+            code = 101 if label == "push_guard" else 0
+            return run_cargo_tests.Ran(label, code, 0.01, f"out {label}\n", [], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # "heavy" says in its source that it runs alone, and the workflow does not name it. The control:
+            # the same line further down, or in other words, does not count.
+            sources = {
+                "heavy": f"//! Uses every processor.\n{run_cargo_tests.ALONE_MARK}\n\nfn main() {{}}\n",
+                "alpha": "//! The complete checks may run this file alone.\n",
+                "beta": "\n" * run_cargo_tests.MARK_LINES + run_cargo_tests.ALONE_MARK + "\n",
+            }
+            targets = []
+            for name in sample:
+                path = Path(tmp, f"{name}.rs")
+                path.write_text(sources.get(name, "fn main() {}\n"), encoding="utf-8")
+                targets.append((name, str(path)))
+            self.assertEqual(run_cargo_tests.marked_alone(targets), ["heavy"])
+            out = io.StringIO()
+            with mock.patch.object(run_cargo_tests, "metadata_tests", return_value=targets), \
+                    mock.patch.object(run_cargo_tests, "run_one", side_effect=fake_run), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = run_cargo_tests.main(["--exclude", "install", "terminal", "model_attack", "--alone", "service", "--workers", "2"])
+        self.assertEqual(code, 1)
+        self.assertEqual(set(seen), {"push_guard", "alpha,beta,gamma", "lib", "bins-benches-examples", "service", "heavy"})
+
+
+
+def bounded(cmd, seconds, **kwargs):
+    """Runs cmd in a session of its own. After `seconds` the whole session is ended, and the result says so."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True, **kwargs)
+    try:
+        out, _ = proc.communicate(timeout=seconds)
+        return proc.returncode, out, False
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        return proc.returncode, out, True
+
+
+def gone(pid_file):
+    """Every process named in pid_file has ended. The control: the file names at least one. One that is
+    still there is ended here, as the test has started it."""
+    pids = [int(word) for word in Path(pid_file).read_text(encoding="utf-8").split()]
+    left = []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            left.append(pid)
+        except ProcessLookupError:
+            pass
+    return bool(pids) and not left
+
+
+# A stand-in for libtest: four tests in the order of their names, as libtest starts them.
+FAKE_TEST_PROGRAM = """#!/usr/bin/env python3
+import json, os, resource, signal, subprocess, sys, time
+kind = os.path.basename(sys.argv[0])
+kind = json.loads(os.environ.get("FAKE_KINDS", "{}")).get(kind.rsplit("-", 1)[0], kind)
+tests = ["a_first", "b_second", "c_third", "d_fourth"]
+if "--list" in sys.argv:
+    for test in tests:
+        print(f"{test}: test")
+    print()
+    print(f"{len(tests)} tests, 0 benchmarks")
+    sys.exit(0)
+print(f"\\nrunning {len(tests)} tests", flush=True)
+if kind == "noisy":
+    sys.stdout.write("o" * (1 << 20))
+    sys.stderr.write("e" * (1 << 20))
+    print(flush=True)
+if kind in ("hangs", "crashes"):
+    print("test a_first ... ok", flush=True)
+    if kind == "hangs":
+        child = subprocess.Popen(["/bin/sleep", "3600"])
+        with open(os.environ["FAKE_PIDS"], "a") as pids:
+            pids.write(f"{os.getpid()} {child.pid}\\n")
+        time.sleep(3600)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.kill(os.getpid(), signal.SIGABRT)
+for test in tests:
+    print(f"test {test} ... ok")
+print(f"\\ntest result: ok. {len(tests)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s", flush=True)
+"""
+
+# A stand-in for cargo: metadata names the targets of FAKE_TARGETS, and test runs their programs one after the other.
+FAKE_CARGO = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+names = os.environ["FAKE_TARGETS"].split()
+args = sys.argv[1:]
+if args[0] == "metadata":
+    targets = [{"name": n, "kind": ["test"], "src_path": os.path.join(root, "tests", n + ".rs")} for n in names]
+    print(json.dumps({"packages": [{"targets": targets}]}))
+    sys.exit(0)
+if os.environ.get("FAKE_BUILD_HANGS"):
+    # A build that never ends, before the first program.
+    child = subprocess.Popen(["/bin/sleep", "3600"])
+    with open(os.environ["FAKE_PIDS"], "a") as pids:
+        pids.write(f"{os.getpid()} {child.pid}\\n")
+    child.wait()
+split = args.index("--")
+ours, theirs = args[1:split], args[split + 1:]
+programs = [ours[i + 1] for i, word in enumerate(ours) if word == "--test"]
+programs += [word[2:] for word in ours if word in ("--lib", "--bins")]
+# Lines of a real log by target, in place of the plain ones. The program is where the line says.
+real = json.loads(os.environ.get("FAKE_LINES", "{}"))
+failed = False
+for name in programs:
+    program = os.path.join(root, "programs", name)
+    if name in real:
+        line = real[name]
+        program = os.path.join(root, line[line.rindex("(") + 1 : line.rindex(")")])
+        sys.stderr.write(line + "\\n")
+    else:
+        sys.stderr.write(f"     Running tests/{name}.rs ({program})\\n")
+    sys.stderr.flush()
+    if subprocess.call([program, *theirs]) != 0:
+        sys.stderr.write(f"error: test failed, to rerun pass `--test {name}`\\n")
+        failed = True
+sys.exit(101 if failed else 0)
+"""
+
+
+class RunnersEnd(unittest.TestCase):
+    """A test that writes a lot, hangs or crashes stops neither runner. The log names the program and the
+    tests that had begun, and nothing of it is left running."""
+
+    RUNNERS = Path(__file__).resolve().parent
+
+    def python_files(self, tmp, **bodies):
+        files = []
+        for name, body in bodies.items():
+            path = Path(tmp, f"test_{name}.py")
+            path.write_text("import os, signal, sys, time, unittest\n\n\nclass A(unittest.TestCase):\n" + body, encoding="utf-8")
+            files.append(str(path))
+        return files
+
+    def test_the_python_runner_reads_a_test_that_writes_a_lot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = self.python_files(tmp, noisy=(
+                "    def test_noisy(self):\n"
+                "        sys.stderr.write('e' * (1 << 20))\n"
+                "        sys.stdout.write('o' * (1 << 20))\n"
+                "    def test_quiet(self):\n"
+                "        pass\n"
+            ))
+            code, out, late = bounded([sys.executable, "-B", str(self.RUNNERS / "run_python_tests.py"), "--workers", "1", *files], 60)
+        self.assertFalse(late, out[-2000:])
+        self.assertEqual(code, 0, out[-2000:])
+        self.assertIn("Ran 2 of 2 Python tests", out)
+
+    def test_the_python_runner_ends_a_test_that_hangs_at_its_limit_and_names_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # In a folder of its own, which goes only after every process that it names.
+            pids = Path(self.enterContext(tempfile.TemporaryDirectory()), "pids")
+            pids.write_text("", encoding="utf-8")
+            self.addCleanup(gone, pids)
+            files = self.python_files(tmp, hangs=(
+                "    def test_a_hangs(self):\n"
+                f"        open({str(pids)!r}, 'a').write(f'{{os.getpid()}}\\n')\n"
+                "        time.sleep(3600)\n"
+                "    def test_b_after(self):\n"
+                "        pass\n"
+            ))
+            runner = str(self.RUNNERS / "run_python_tests.py")
+            code, out, late = bounded([sys.executable, "-B", runner, "--workers", "1", "--limit", "2", *files], 60)
+            self.assertFalse(late, out[-2000:])
+            self.assertEqual(code, 1, out[-2000:])
+            self.assertRegex(out, r"TIME LIMIT: \S*test_hangs\.py A\.test_a_hangs ran longer than 2 s")
+            self.assertIn("Ran 1 of 2 Python tests", out)
+            self.assertTrue(gone(pids), pids.read_text(encoding="utf-8"))
+
+    def test_the_python_runner_names_a_test_that_crashes_and_runs_the_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = self.python_files(tmp, crashes=(
+                "    def test_a_crashes(self):\n"
+                "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                "    def test_b_after(self):\n"
+                "        pass\n"
+                "    def test_c_after(self):\n"
+                "        pass\n"
+            ))
+            runner = str(self.RUNNERS / "run_python_tests.py")
+            code, out, late = bounded([sys.executable, "-B", runner, "--workers", "1", *files], 60)
+        self.assertFalse(late, out[-2000:])
+        self.assertEqual(code, 1, out[-2000:])
+        self.assertRegex(out, r"ENDED WITHOUT A RESULT: \S*test_crashes\.py A\.test_a_crashes \(signal 9, ")
+        self.assertIn("Ran 2 of 3 Python tests", out)
+
+    def test_the_cargo_runner_reads_ends_and_names_each_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ("bin", "programs", "tests", "logs"):
+                (root / folder).mkdir()
+            names = ["plain", "noisy", "hangs", "crashes", "later"]
+            for name in [*names, "lib", "bins"]:
+                program = root / "programs" / name
+                program.write_text(FAKE_TEST_PROGRAM, encoding="utf-8")
+                program.chmod(0o755)
+                (root / "tests" / f"{name}.rs").write_text("fn main() {}\n", encoding="utf-8")
+            cargo = root / "bin" / "cargo"
+            cargo.write_text(FAKE_CARGO, encoding="utf-8")
+            cargo.chmod(0o755)
+            # In a folder of its own, which goes only after every process that it names.
+            pids = Path(self.enterContext(tempfile.TemporaryDirectory()), "pids")
+            pids.write_text("", encoding="utf-8")
+            self.addCleanup(gone, pids)
+            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_TARGETS=" ".join(names), FAKE_PIDS=str(pids))
+            runner = str(self.RUNNERS / "run_cargo_tests.py")
+            words = [sys.executable, "-B", runner, "--workers", "2", "--limit", "3", "--log-dir", str(root / "logs")]
+            code, out, late = bounded(words, 90, cwd=root, env=env)
+            self.assertFalse(late, out[-3000:])
+            self.assertEqual(code, 1, out[-3000:])
+            # With two tests at a time, a_first has ended, b_second and c_third had begun, and d_fourth waited.
+            for kind, said in (("hangs", "TIME LIMIT"), ("crashes", "ENDED WITHOUT A RESULT")):
+                [line] = [line for line in out.splitlines() if line.startswith(f"{said}: ")]
+                self.assertIn(str(root / "programs" / kind), line)
+                self.assertTrue(line.endswith("Tests that had begun and not ended: b_second, c_third."), line)
+            self.assertIn("o" * (1 << 20), out)
+            # The programs that did not stop, also the one after the program that hung, have run to their end.
+            self.assertEqual(out.count("test result: ok. 4 passed"), 5, out[-3000:])
+            self.assertTrue(gone(pids), pids.read_text(encoding="utf-8"))
+    def fake_cargo(self, names, **extra):
+        """A folder with a stand-in for cargo and test programs of `names`, lib and bins, and the words and
+        the settings that start the runner there."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for folder in ("bin", "programs", "tests", "logs"):
+            (root / folder).mkdir()
+        lines = json.loads(extra.get("FAKE_LINES", "{}"))
+        for name in [*names, "lib", "bins"]:
+            line = lines.get(name)
+            place = line[line.rindex("(") + 1 : line.rindex(")")] if line else f"programs/{name}"
+            program = root / place
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.write_text(FAKE_TEST_PROGRAM, encoding="utf-8")
+            program.chmod(0o755)
+            (root / "tests" / f"{name}.rs").write_text("fn main() {}\n", encoding="utf-8")
+        cargo = root / "bin" / "cargo"
+        cargo.write_text(FAKE_CARGO, encoding="utf-8")
+        cargo.chmod(0o755)
+        pids = Path(self.enterContext(tempfile.TemporaryDirectory()), "pids")
+        pids.write_text("", encoding="utf-8")
+        self.addCleanup(gone, pids)
+        env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_TARGETS=" ".join(names),
+                   FAKE_PIDS=str(pids), **extra)
+        words = [sys.executable, "-B", str(self.RUNNERS / "run_cargo_tests.py"), "--workers", "2",
+                 "--log-dir", str(root / "logs")]
+        return root, env, words, pids
+
+    def test_the_cargo_runner_reads_the_coloured_lines_of_cargo(self):
+        # Copied unchanged from the log of "Run tests" on Ubuntu 24.04, where CARGO_TERM_COLOR is always.
+        lines = {
+            "setup": "\x1b[1m\x1b[92m     Running\x1b[0m tests/setup.rs (target/debug/build/sandyard/4f5e15c84b59f9c5/out/setup-4f5e15c84b59f9c5)",
+            "install": "\x1b[1m\x1b[92m     Running\x1b[0m tests/install.rs (target/debug/build/sandyard/54e5cc37bfbf4772/out/install-54e5cc37bfbf4772)",
+            "docs": "\x1b[1m\x1b[92m     Running\x1b[0m tests/docs.rs (target/debug/build/sandyard/8797ea3598085f74/out/docs-8797ea3598085f74)",
+            "lib": "\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs (target/debug/build/sandyard/089e7f4ad0faa506/out/sandyard-089e7f4ad0faa506)",
+        }
+        kinds = {"setup": "crashes", "install": "hangs"}
+        root, env, words, pids = self.fake_cargo(["setup", "install", "docs"], FAKE_LINES=json.dumps(lines),
+                                                 FAKE_KINDS=json.dumps(kinds))
+        code, out, late = bounded([*words, "--limit", "3", "--build-limit", "60"], 90, cwd=root, env=env)
+        self.assertFalse(late, out[-3000:])
+        self.assertEqual(code, 1, out[-3000:])
+        for kind, said, program in (("hangs", "TIME LIMIT", "install-54e5cc37bfbf4772"),
+                                    ("crashes", "ENDED WITHOUT A RESULT", "setup-4f5e15c84b59f9c5")):
+            [line] = [line for line in out.splitlines() if line.startswith(f"{said}: ")]
+            self.assertIn(f"target/debug/build/sandyard/", line)
+            self.assertIn(program, line)
+            self.assertTrue(line.endswith("Tests that had begun and not ended: b_second, c_third."), line)
+        self.assertNotIn("No test program had begun", out)
+        # docs, lib and bins passed; setup ran in a new task after install had hung.
+        self.assertEqual(out.count("test result: ok. 4 passed"), 3, out[-3000:])
+        self.assertIn("run again in a new task: setup", out)
+        self.assertTrue(gone(pids), pids.read_text(encoding="utf-8"))
+
+    def test_the_cargo_runner_ends_when_the_build_hangs_and_names_what_did_not_run(self):
+        names = ["alpha", "beta", "gamma", "push_guard"]
+        root, env, words, pids = self.fake_cargo(names, FAKE_BUILD_HANGS="1")
+        code, out, late = bounded([*words, "--limit", "60", "--build-limit", "1"], 60, cwd=root, env=env)
+        self.assertFalse(late, out[-3000:])
+        self.assertEqual(code, 1, out[-3000:])
+        # Each task once: push_guard alone, the three others together, lib and bins.
+        self.assertEqual(out.count("was built for longer than 1 s"), 4, out[-3000:])
+        did_not_run = [line for line in out.splitlines() if line.startswith("DID NOT RUN: ")]
+        self.assertEqual(sorted(did_not_run), sorted([
+            "DID NOT RUN: alpha, beta, gamma", "DID NOT RUN: push_guard",
+            "DID NOT RUN: lib", "DID NOT RUN: bins-benches-examples"]), out[-3000:])
+        self.assertTrue(gone(pids), pids.read_text(encoding="utf-8"))
+
+    def test_the_cargo_runner_runs_again_only_fewer_targets(self):
+        import run_cargo_tests
+        cmd = run_cargo_tests.group_cmd(["alpha", "beta", "gamma"], 2)
+        for started, again in (([], []), (["alpha"], ["beta", "gamma"]), (["other"], []),
+                               (["alpha", "beta", "gamma"], [])):
+            programs = [f"target/debug/deps/{name}-0123456789abcdef" for name in started]
+            self.assertEqual(run_cargo_tests.not_begun(cmd, programs), again, started)
+
+
+class UpdateCount(unittest.TestCase):
+    """A red count after the tests of tests/update.rs is noted. The step goes on, so that it hides none of the
+    tests behind it, and it ends red."""
+
+    def test_a_red_count_hides_no_test_behind_it_and_ends_the_step_red(self):
+        [run] = [step["run"] for step in STEPS if step["name"] == parts.YARDS]
+        begin, behind = run.index("# Each test of tests/update.rs has"), run.index("# Build the model-trial test targets")
+        # In the place of the tests behind the count stands one line. Then the end of the step follows.
+        last = run.index("\n", run.index("rehearse.py", behind)) + 1
+        block = run[begin:behind] + "echo went on\n" + run[last:run.index(parts.TAIL_ENDS, last)]
+        names = re.findall(r"^  (\w+)$", run[run.index("alone=("):run.index("others=()")], re.M)
+        self.assertEqual(len(names), 5)
+        alone = "".join(f"    {name}\n" for name in names)
+        good, red = "test result: ok. {} passed; 0 failed; {} ignored;", "test result: FAILED. {} passed; 1 failed; {} ignored;"
+        for what, first, second, there, right in (
+                ("green", alone + good.format(5, 0), good.format(8, 1), 14, True),
+                ("one red beside others", alone + good.format(5, 0), red.format(7, 1), 14, False),
+                ("one red alone", alone.replace(names[2], "another") + red.format(4, 0), good.format(8, 1), 14, False),
+                ("one is lost", alone + good.format(5, 0), good.format(8, 1), 15, False),
+                ("nothing said", "", "", 14, False)):
+            with self.subTest(what):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                (root / "target").mkdir()
+                (root / "tests").symlink_to(parts.ROOT / "tests")
+                (root / "first").write_text(first + "\n", encoding="utf-8")
+                (root / "second").write_text(second + "\n", encoding="utf-8")
+                (root / "list").write_text("a: test\n" * there, encoding="utf-8")
+                # As in the test machine: a red `cargo test` is noted there and does not end the step.
+                fake = 'cargo() { case " $* " in *" --list "*) cat list ;; *" --skip "*) cat second ;; *) cat first ;; esac; }\n'
+                code, out, late = bounded(["/bin/bash", "-c", "set -euo pipefail\n" + fake + block], 30, cwd=root)
+                self.assertFalse(late, out)
+                self.assertIn("went on\n", out)
+                self.assertEqual(code == 0, right, out)
+                self.assertEqual("RED: " not in out, right, out)
+                self.assertNotIn("syntax error", out)
+
+
+PRESETS = "The tests of the presets"
+
+
+class PresetsEnd(unittest.TestCase):
+    """The step of the presets runs the three files side by side. One that hangs or fails is named with its
+    output and makes the step red, and the others still run to their end."""
+
+    def test_a_preset_that_hangs_or_fails_is_named_and_the_others_run(self):
+        [run] = [step["run"] for step in STEPS if step["name"] == PRESETS]
+        begin = run.index("# Each preset has its own program")
+        end = run.index('test "$failed" = 0\n') + len('test "$failed" = 0\n')
+        block = run[begin:end]
+        # The limits of the step, short for the test. Without them the preset that hangs ends the test below.
+        short = block.replace("limit=1200\n", "limit=2\n").replace("--kill-after=30", "--kill-after=2")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "bin").mkdir()
+        (root / "target").mkdir()
+        pids = Path(self.enterContext(tempfile.TemporaryDirectory()), "pids")
+        pids.write_text("", encoding="utf-8")
+        self.addCleanup(gone, pids)
+        cargo = root / "bin" / "cargo"
+        cargo.write_text(
+            "#!/bin/bash\n"
+            'preset="$3"\n'
+            'echo "running tests of $preset"\n'
+            'case "$preset" in\n'
+            '  claude) echo "test claude_works ... ok"; exit 0 ;;\n'
+            '  codex) /bin/sleep 3600 & echo "$$ $!" >> "$FAKE_PIDS"; wait ;;\n'
+            '  grok) echo "offline grok ok"; echo "test grok_fails ... FAILED"; exit 101 ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", FAKE_PIDS=str(pids))
+        code, out, late = bounded(["/bin/bash", "-c", "set -euo pipefail\n" + short], 60, cwd=root, env=env)
+        self.assertFalse(late, out[-3000:])
+        self.assertNotEqual(code, 0, out)
+        for preset in ("claude", "codex", "grok"):
+            self.assertIn(f"running tests of {preset}", out)
+        self.assertIn("test claude_works ... ok", out)
+        self.assertIn("offline grok ok", out)
+        self.assertRegex(out, r"TIME LIMIT: tests/codex\.rs ran longer than 2 s")
+        self.assertRegex(out, r"=== tests/grok\.rs ended with exit code 101")
+        self.assertRegex(out, r"=== tests/claude\.rs ended with exit code 0")
+        self.assertIn("offline grok ok", (root / "target/log").read_text(encoding="utf-8"))
+        self.assertTrue(gone(pids), pids.read_text(encoding="utf-8"))
+        self.assertNotEqual(short, block)
 
 
 if __name__ == "__main__":

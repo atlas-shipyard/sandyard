@@ -25,6 +25,7 @@ use crate::escape::escape_untrusted;
 use crate::folders::{
     at, ensure_private_dir, error, open_checked_dir, open_checked_file, remove_dir_no_follow,
 };
+use crate::land;
 use crate::ls::format_bytes;
 use crate::printed::{git_here, here, here_for, start_again};
 use crate::reserve::check_disk_above_reserve;
@@ -1055,17 +1056,15 @@ fn verify_identity_and_pin_tip(
     }
 
     let recorded = escape_untrusted(meta.branch.as_bytes(), MAX_SHOWN);
-    let switch_hint = format!(
-        "Switch back with `{}`, then run `{}` again.",
-        crate::printed::git_switch(&meta.branch),
-        here("sandyard sync")
-    );
+    // As for `land`: a branch that is gone gets no `git switch`, which could make it from a remote.
+    let switch_hint = || land::back_to_the_branch(meta, "sandyard sync");
     if let Some(asked) = request.requested_branch
         && asked != meta.branch
     {
         let asked = escape_untrusted(asked.as_bytes(), MAX_SHOWN);
         let msg = format!("This yard runs on branch \"{recorded}\", not \"{asked}\".");
-        return Err(refuse(RefusalKind::BranchMoved, msg, switch_hint));
+        let hint = switch_hint();
+        return Err(refuse(RefusalKind::BranchMoved, msg, &hint));
     }
 
     let live = yards::identify_project(&meta.place.worktree)?;
@@ -1093,7 +1092,8 @@ fn verify_identity_and_pin_tip(
         };
         let msg =
             format!("This yard runs on the branch \"{recorded}\", and your worktree is {now}.");
-        return Err(refuse(RefusalKind::BranchMoved, msg, switch_hint));
+        let hint = switch_hint();
+        return Err(refuse(RefusalKind::BranchMoved, msg, &hint));
     }
 
     let head = owner_git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"])?;
@@ -1960,5 +1960,248 @@ mod tests {
         fs::write(bad_shallow.join("shallow"), "--not-an-oid\n").unwrap();
         let err = run_verify(&valid, "main", &tip, &bad_shallow).unwrap_err();
         assert_eq!(err.kind, RefusalKind::SyncFailed);
+    }
+
+    /// [`prepare_owner_offer`] lets one preparation run in a process at a time, and refuses the next
+    /// one as busy. The tests that call it take turns.
+    static ONE_OFFER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// After a rename of the yard's branch, `git switch` back to its old name would make a new branch
+    /// from the remote one of that name, with its old commits, and the next `sync` would deliver them.
+    /// So the advice prints no command, as `land` does, and names the commit where the yard last saw
+    /// the branch.
+    #[test]
+    fn a_branch_that_is_gone_gets_no_bare_switch_back() {
+        use crate::update::tests::git;
+        let dir = tempfile::tempdir_in("target").unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let origin = root.join("origin.git");
+        git(
+            &root,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "--template=",
+                origin.to_str().unwrap(),
+            ],
+        );
+
+        let seed = root.join("seed");
+        fs::create_dir(&seed).unwrap();
+        git(&seed, &["init", "-q", "--template=", "-b", "feat"]);
+        fs::write(seed.join("app.txt"), "stale remote\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-qm", "remote commit"]);
+        let stale_remote_oid = git(&seed, &["rev-parse", "HEAD"]);
+        git(&seed, &["push", "-q", origin.to_str().unwrap(), "feat"]);
+
+        let owner = root.join("owner");
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "feat",
+                origin.to_str().unwrap(),
+                owner.to_str().unwrap(),
+            ],
+        );
+        fs::write(owner.join("app.txt"), "owner local work\n").unwrap();
+        git(&owner, &["add", "."]);
+        git(&owner, &["commit", "-qm", "local commit"]);
+        let local_oid = git(&owner, &["rev-parse", "HEAD"]);
+        assert_ne!(local_oid, stale_remote_oid);
+
+        let (_paths, running_project, layout, _lock) =
+            crate::update::tests::make_yard(&root, &owner);
+
+        // Owner renames branch `feat` -> `feat-v2` and keeps working.
+        git(&owner, &["branch", "-m", "feat", "feat-v2"]);
+        fs::write(owner.join("app.txt"), "owner renamed branch work\n").unwrap();
+        git(&owner, &["add", "."]);
+        git(&owner, &["commit", "-qm", "renamed work"]);
+
+        // Prove the real-world harm: running bare `git switch --no-overwrite-ignore feat` silently
+        // creates a brand-new local branch `feat` at the stale `origin/feat` commit!
+        let probe = root.join("dwim-probe");
+        git(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "feat",
+                origin.to_str().unwrap(),
+                probe.to_str().unwrap(),
+            ],
+        );
+        git(&probe, &["branch", "-m", "feat", "feat-v2"]);
+        git(&probe, &["switch", "--no-overwrite-ignore", "feat"]);
+        assert_eq!(git(&probe, &["rev-parse", "HEAD"]), stale_remote_oid);
+
+        let scratch = root.join("sync-scratch");
+        let mut bad_hints = Vec::new();
+        for (label, requested_branch) in [
+            (
+                "requested_branch=Some(feat-v2) [line 1068]",
+                Some("feat-v2"),
+            ),
+            ("requested_branch=None [line 1097]", None),
+        ] {
+            let req = OfferRequest {
+                running_project: &running_project,
+                requested_project: &running_project,
+                requested_branch,
+                copy_meta_file: &layout.copy_meta_file,
+                scratch_dir: &scratch,
+                disk_path: &root,
+                disk_reserve_bytes: 1024,
+                max_bundle_bytes: MAX_OFFER_BUNDLE_BYTES,
+            };
+            let turn = ONE_OFFER.lock().unwrap_or_else(|p| p.into_inner());
+            let err = prepare_owner_offer(&req, || Ok(())).unwrap_err();
+            drop(turn);
+            assert_eq!(err.kind, RefusalKind::BranchMoved, "{label}: {err:?}");
+            let hint = err.hint.as_deref().unwrap_or("");
+            if hint.contains(&crate::printed::git_here("")) || !hint.contains(&local_oid) {
+                bad_hints.push(format!("{label}: msg={:?} hint={:?}", err.message, hint));
+            }
+        }
+
+        assert!(
+            bad_hints.is_empty(),
+            "sync printed a command for a gone branch, or not its last commit:\n{}",
+            bad_hints.join("\n")
+        );
+    }
+
+    /// The way back to the yard's branch. When it is gone, nothing is printed that makes or renames a
+    /// branch: which branch is the right one, only the person knows. The words name the branch, the
+    /// saved base of the yard and the rename back. A tag `refs/heads/NAME` does not count as the branch.
+    /// When it is there, the printed command works as it stands, moves no branch, and does not make
+    /// the branch from a remote one when it has gone meanwhile. A name that Git does not take in the
+    /// command, such as `-` or `-fix`, gets only the sentence.
+    #[test]
+    fn the_way_back_to_a_branch_makes_and_renames_no_branch() {
+        use crate::update::tests::git;
+        type Step<'a> = &'a dyn Fn(&Path, &str);
+        let away: Step = &|o, _| drop(git(o, &["switch", "-q", "-c", "other"]));
+        let renamed: Step = &|o, b| drop(git(o, &["branch", "-m", "--", b, "archive"]));
+        let remade: Step = &|o, b| {
+            // The reader's case: a new branch of the same name, and then the old one is gone again.
+            git(o, &["branch", "-m", "--", b, "archive"]);
+            git(o, &["switch", "-q", "-c", "new-feat"]);
+            git(o, &["update-ref", &format!("refs/heads/{b}"), "HEAD"]);
+            git(o, &["switch", "-q", "archive"]);
+            git(o, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+        };
+        let deleted: Step = &|o, b| {
+            git(o, &["switch", "-q", "-c", "other"]);
+            git(o, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+        };
+        let tagged: Step = &|o, b| {
+            git(o, &["switch", "-q", "-c", "other"]);
+            git(
+                o,
+                &["update-ref", &format!("refs/tags/refs/heads/{b}"), "HEAD"],
+            );
+            git(o, &["update-ref", "-d", &format!("refs/heads/{b}")]);
+        };
+        let cases: [(&str, Step, bool); 5] = [
+            ("on another branch", away, true),
+            ("renamed", renamed, false),
+            ("renamed, made again and gone", remade, false),
+            ("deleted", deleted, false),
+            ("deleted, with a tag of its full name", tagged, false),
+        ];
+        for branch in ["feat", "-fix", "-", "summer's"] {
+            for (what, step, there) in cases {
+                let what = format!("{branch}, {what}");
+                let dir = tempfile::tempdir_in("target").unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let owner = root.join("owner");
+                fs::create_dir(&owner).unwrap();
+                git(&owner, &["init", "-q", "--template=", "-b", "main"]);
+                git(&owner, &["commit", "-q", "--allow-empty", "-m", "base"]);
+                let full = format!("refs/heads/{branch}");
+                git(&owner, &["update-ref", &full, "HEAD"]);
+                git(&owner, &["symbolic-ref", "HEAD", &full]);
+                let base = git(&owner, &["rev-parse", "HEAD"]);
+                let (_paths, project, layout, _lock) =
+                    crate::update::tests::make_yard(&root, &owner);
+                step(&owner, branch);
+                let refs = || {
+                    git(
+                        &owner,
+                        &["for-each-ref", "--format=%(refname) %(objectname)"],
+                    )
+                };
+                let before = refs();
+                let scratch = root.join("sync-scratch");
+                let req = OfferRequest {
+                    running_project: &project,
+                    requested_project: &project,
+                    requested_branch: None,
+                    copy_meta_file: &layout.copy_meta_file,
+                    scratch_dir: &scratch,
+                    disk_path: &root,
+                    disk_reserve_bytes: 1024,
+                    max_bundle_bytes: MAX_OFFER_BUNDLE_BYTES,
+                };
+                let turn = ONE_OFFER.lock().unwrap_or_else(|p| p.into_inner());
+                let e = prepare_owner_offer(&req, || Ok(())).unwrap_err();
+                drop(turn);
+                assert_eq!(e.kind, RefusalKind::BranchMoved, "{what}: {e:?}");
+                let hint = e.hint.unwrap_or_default();
+                let commands: Vec<_> = hint.split('`').skip(1).step_by(2).collect();
+                let commands: Vec<_> = commands
+                    .into_iter()
+                    .filter(|c| c.contains(&crate::printed::git_here("")))
+                    .collect();
+                assert!(!hint.contains("update-ref"), "{what}: {hint}");
+                if !there {
+                    assert!(commands.is_empty(), "{what}: {hint}");
+                    let saved = format!("The saved base of the yard on it is the commit {base}.");
+                    assert!(hint.contains(&saved), "{what}: {hint}");
+                    assert!(hint.contains("rename it back"), "{what}: {hint}");
+                    continue;
+                }
+                if branch.starts_with('-') {
+                    assert!(commands.is_empty(), "{what}: {hint}");
+                    assert!(hint.contains("Go back to the branch"), "{what}: {hint}");
+                    continue;
+                }
+                assert_eq!(commands.len(), 1, "{what}: {hint}");
+                let run = |command: &str| {
+                    let mut shell = std::process::Command::new("/bin/sh");
+                    shell.current_dir(&owner).env_clear().envs([
+                        ("PATH", "/usr/bin:/bin"),
+                        ("HOME", "/nonexistent"),
+                        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                        ("GIT_CONFIG_NOSYSTEM", "1"),
+                    ]);
+                    shell.args(["-c", command]).output().unwrap()
+                };
+                let out = run(commands[0]);
+                assert!(out.status.success(), "{what}: {}: {out:?}", commands[0]);
+                assert_eq!(git(&owner, &["symbolic-ref", "HEAD"]), full, "{what}");
+                assert_eq!(refs(), before, "{what}: a branch moved");
+                // The branch goes meanwhile, and a remote one has its name: the command makes none.
+                git(&owner, &["switch", "-q", "other"]);
+                git(&owner, &["update-ref", "-d", &full]);
+                let remote = format!("refs/remotes/origin/{branch}");
+                git(
+                    &owner,
+                    &["remote", "add", "origin", owner.to_str().unwrap()],
+                );
+                git(&owner, &["update-ref", &remote, "HEAD"]);
+                let out = run(commands[0]);
+                assert!(!out.status.success(), "{what}: {out:?}");
+                let made = git(&owner, &["for-each-ref", &full]);
+                assert_eq!(made, "", "{what}: the command made the branch");
+            }
+        }
     }
 }

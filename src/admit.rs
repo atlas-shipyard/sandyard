@@ -4,8 +4,7 @@ use crate::folders::{anchor, child, error, inode, owned, pinned, refuse};
 use crate::printed::{here, start_first};
 use crate::safe_git::SafeGit;
 use crate::types::{
-    ProtectedRoot, RecordedPlace, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId,
-    YardLayout,
+    RecordedPlace, Refusal, RefusalKind, SandyardPaths, SandyardResult, YardId, YardLayout,
 };
 use crate::{wall, yards};
 use sha2::{Digest, Sha256};
@@ -313,7 +312,12 @@ fn check_head(place: &RecordedPlace, path: &Path) -> SandyardResult<()> {
     Ok(())
 }
 
-fn selection(root: &Path, subdir: Option<&Path>, file: &Path) -> SandyardResult<PathBuf> {
+fn selection(
+    root: &Path,
+    subdir: Option<&Path>,
+    file: &Path,
+    preset: Option<&crate::types::PresetSpec>,
+) -> SandyardResult<PathBuf> {
     let invalid = || {
         refuse("The file must be inside the project.")
             .with_hint("Choose a path from the current folder that stays in the project.")
@@ -355,10 +359,9 @@ fn selection(root: &Path, subdir: Option<&Path>, file: &Path) -> SandyardResult<
     }
     if path.iter().any(|part| part == ".git")
         || path.starts_with(wall::PROJECT_SETTINGS)
-        || wall::protected_paths_for_run(None)?.iter().any(|p| {
-            p.root == ProtectedRoot::Copy
-                && (path.starts_with(&p.relative_path) || p.relative_path.starts_with(&path))
-        })
+        || wall::copy_protected_places(preset)?
+            .iter()
+            .any(|p| path.starts_with(p) || Path::new(p).starts_with(&path))
     {
         return Err(Refusal::new(
             RefusalKind::ProtectedPathOverlap,
@@ -489,7 +492,15 @@ fn admit(
     let (layout, _lock) = yards::lock_existing_yard(paths, &project, None, yard)?;
     let state = anchor(&layout.yard_dir)?;
     let root = &project.worktree_root;
-    let path = selection(root, project.invoked_in_subdir.as_deref(), file)?;
+    let preset = yards::preset_of(&layout)?
+        .map(crate::presets::get_preset)
+        .transpose()?;
+    let path = selection(
+        root,
+        project.invoked_in_subdir.as_deref(),
+        file,
+        preset.as_ref(),
+    )?;
     let key = path
         .to_str()
         .ok_or_else(|| refuse("The name is not UTF-8.").with_hint("Rename the file."))?;
@@ -548,12 +559,48 @@ mod tests {
     #[test]
     fn project_settings_cannot_be_admitted() {
         let root = Path::new("/project");
-        assert!(selection(root, None, Path::new("ordinary.toml")).is_ok());
+        assert!(selection(root, None, Path::new("ordinary.toml"), None).is_ok());
         for name in [".sandyard.toml", ".sandyard.toml/child"] {
             assert_eq!(
-                selection(root, None, Path::new(name)).unwrap_err().kind,
+                selection(root, None, Path::new(name), None)
+                    .unwrap_err()
+                    .kind,
                 RefusalKind::ProtectedPathOverlap
             );
+        }
+    }
+
+    #[test]
+    fn preset_copy_protected_paths_cannot_be_admitted() {
+        let root = Path::new("/project");
+        let omp = crate::presets::get_preset(crate::types::PresetKind::Omp).unwrap();
+        let claude = crate::presets::get_preset(crate::types::PresetKind::Claude).unwrap();
+        let codex = crate::presets::get_preset(crate::types::PresetKind::Codex).unwrap();
+        assert!(selection(root, None, Path::new("README.md"), Some(&omp)).is_ok());
+        for name in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "mcp.json",
+            "ssh.json",
+            ".ssh.json",
+            "opencode.json",
+            "opencode.jsonc",
+            ".omp/settings.json",
+            ".agent/rules.md",
+        ] {
+            assert_eq!(
+                selection(root, None, Path::new(name), Some(&omp))
+                    .unwrap_err()
+                    .kind,
+                RefusalKind::ProtectedPathOverlap,
+                "{name}"
+            );
+            for other in [None, Some(&claude), Some(&codex)] {
+                assert!(
+                    selection(root, None, Path::new(name), other).is_ok(),
+                    "{name} should be allowed without OMP"
+                );
+            }
         }
     }
 

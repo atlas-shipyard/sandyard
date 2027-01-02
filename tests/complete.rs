@@ -220,7 +220,7 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         // The control: the command leaves its mark, and there is nothing else to prevent it.
         fs::remove_file(&mark).unwrap();
     };
-    let refuses_behind = |front: &[OsString], missing: &str, reason: &str| {
+    let refuses_with = |code_name: &str, front: &[OsString], missing: &str, reason: &str| {
         let before = owner.runs();
         let (code, out, err) = end(&mut behind(front, &script));
         println!("{err}");
@@ -228,13 +228,16 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
         assert_eq!((code, &*out), (Some(REFUSAL_EXIT_CODE), ""));
         let first = missing.split(", ").next().unwrap();
         let start = format!(
-            "{REFUSED}missing-protection\nThese checks of this computer failed: {missing}. {first}: failed\n"
+            "{REFUSED}{code_name}\nThese checks of this computer failed: {missing}. {first}: failed\n"
         );
         assert!(err.starts_with(&start), "{err}");
         assert!(err.contains(reason), "{reason}: {err}");
         assert_eq!(owner.runs(), before);
         owner.nothing_is_left();
         assert_eq!(owner.yards(), ["yard-1"]);
+    };
+    let refuses_behind = |front: &[OsString], missing: &str, reason: &str| {
+        refuses_with("missing-protection", front, missing, reason);
     };
     let plain = words_of("/usr/bin/env");
     runs_behind(&plain);
@@ -266,7 +269,13 @@ fn without_any_one_of_the_protections_the_command_never_runs() {
     refuses_behind(&without("landlock_create_ruleset"), missing, reason);
 
     owner.rules("[limits]\ndisk_reserve = \"1000000GB\"\n");
-    refuses_behind(&plain, "disk-reserve", "Keep at least 1024000000 MiB");
+    // Only too little room on the disk has a code of its own.
+    refuses_with(
+        "disk-reserve-low",
+        &plain,
+        "disk-reserve",
+        "Keep at least 1024000000 MiB",
+    );
     owner.rules("");
 
     let refusal = "#!/bin/sh\necho 'planted wall refusal' >&2\nexit 125\n";

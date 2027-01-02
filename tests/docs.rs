@@ -1084,6 +1084,44 @@ fn the_page_of_limits_names_both_gaps_of_the_watch_over_the_disk() {
     assert!(line.contains("A quota of the disk is not seen"), "{line}");
 }
 
+/// A caller with a large unread upload saw a reset at the end of the yard in most tries, not in all.
+/// So the page says that the end can reset the connection, and not that it always does.
+#[test]
+fn the_page_of_limits_says_that_the_end_of_a_yard_can_reset_a_connection() {
+    let text = page("limits.md");
+    let line = text
+        .lines()
+        .find(|line| line.contains("beyond what the yard has read"));
+    let line = line.expect("the published ports name the unread upload");
+    assert!(
+        line.contains(
+            "the end of the yard can reset the connection: the caller then gets an error"
+        ),
+        "{line}"
+    );
+    assert!(
+        !line.contains("the end of the yard resets the connection"),
+        "{line}"
+    );
+}
+
+/// A `deny` of a project or a yard gives a yard that follows the global list a list of its own, without
+/// the server. The pages say so where they say how a yard gets a list of its own.
+#[test]
+fn the_pages_say_that_a_deny_can_give_a_yard_a_list_of_its_own() {
+    let commands = page("commands.md");
+    let row = commands.lines().find(|line| {
+        line.starts_with("| `--global` | For all yards that have no list of their own.")
+    });
+    let row = row.expect("the option --global of allow");
+    assert!(row.contains("and with a `sandyard deny NAME` of its project or of it while NAME is on the global list"), "{row}");
+    assert!(commands.contains("(a yard without a list of its own gets one, the global list without the server, so a later `sandyard allow --global SERVER` adds nothing to it"));
+    let settings = page("settings.md");
+    assert!(settings.contains(
+        "and so does `sandyard deny` of a project or a yard for a server that is on the global list"
+    ));
+}
+
 #[test]
 fn the_page_of_limits_names_what_pixi_does_not_solve() {
     let text = page("limits.md");

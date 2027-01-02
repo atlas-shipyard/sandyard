@@ -2995,6 +2995,62 @@ fn remove_in_a_terminal(home: &Home, answer: &str) -> Output {
     output
 }
 
+/// On a full disk the answer of a look cannot be written into the folder of the programs. Then the
+/// script says so of each yard, and goes on as it does when a look fails, without a wrong word about
+/// the work. Here no new file can be made there, as on a disk without a free inode.
+#[test]
+fn removing_says_when_the_answer_of_a_look_cannot_be_written() {
+    let _guard = without_setup();
+    if has_administrator_part() {
+        println!("SKIPPED: `sandyard setup` has run on this computer");
+        return;
+    }
+    let home = Home::new();
+    home.upgraded();
+    ok(home.install(release(&home, "new")));
+    fs::write(home.home().join("answers"), ANSWERS).unwrap();
+    let work = home.data().join("yards/claude-1/copy-abc/work.txt");
+    fs::create_dir_all(work.parent().unwrap()).unwrap();
+    fs::write(&work, "not landed yet").unwrap();
+    let remove = || {
+        home.installer()
+            .arg("--remove")
+            .env("SANDYARD_LOOK_SECONDS", "5")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    // The control: with room, the look answers.
+    let said = text(&remove().stdout);
+    assert_eq!(
+        about(&said, "claude-1")[1..],
+        [
+            "  sandyard: refused: unlanded-commits",
+            "  2 commits since the saved base"
+        ],
+        "{said}"
+    );
+    let lib = home.lib();
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = remove();
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+    let said = text(&output.stdout);
+    refused(output, "Nothing was removed. Without a terminal");
+    let look = lib.join("look");
+    assert_eq!(
+        about(&said, "claude-1")[1..],
+        [format!(
+            "  Could not find out what work is in it: nothing could be written to {}. Is the disk \
+             full?",
+            look.display()
+        )],
+        "{said}"
+    );
+    assert_eq!(home.version().as_deref(), Some("new"));
+    assert_eq!(fs::read_to_string(&work).unwrap(), "not landed yet");
+    assert!(!look.exists());
+}
+
 #[test]
 fn removing_shows_the_work_in_each_yard_and_asks_first() {
     let _guard = without_setup();

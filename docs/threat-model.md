@@ -1,6 +1,6 @@
 # Threat model
 
-Status: version 0.9.0, Linux only (Arch, Omarchy, Debian 13 desktop and server, Ubuntu 24.04, and Ubuntu 26.04 on 64-bit PCs). The tests in `tests/` make a forbidden attempt inside a yard and, as a control, the same attempt outside it.
+Status: version 0.10.0, Linux only (Arch, Omarchy, Debian 13 desktop and server, Ubuntu 24.04, and Ubuntu 26.04 on 64-bit PCs). The tests in `tests/` make a forbidden attempt inside a yard and, as a control, the same attempt outside it.
 
 ## The attacker and what we trust
 
@@ -38,4 +38,4 @@ If any required protection is missing, Sandyard refuses to start.
 - **Messages and prompts that look like Sandyard's.** Also with `run` and `attach`, the agent writes to your terminal and reads what you type there. It can print text that looks like a message or a question of Sandyard, for example one that asks for a key. So type no password or key in that terminal while the yard runs.
 - **Landed code and allowed packages.** Files you land run normally when you build or open the project outside the yard, and allowed package registries (including `conda.anaconda.org` through `pixi`) can still serve malicious packages.
 
-See [Limits](limits.md) for full details and [Security](../SECURITY.md) for reporting vulnerabilities.
+See [Limits](limits.md) for full details and [Security](../SECURITY.md) for reporting vulnerabilities. [Paths that Sandyard creates](install.md#paths-that-sandyard-creates) lists every path on this computer and how to get rid of it.

@@ -1424,7 +1424,9 @@ fn create_pull_request_on_github(
         let status = resp.status;
         let detail = safe_scrubbed_api_error_detail(&resp.body, guard.token.token_bytes());
         resp.zero_body();
-        if (500..=599).contains(&status) {
+        // Only a refusal of the `4xx` kind says that GitHub made no pull request, and not even a
+        // request that timed out (`408`) or was given up (`499`), as for a push in `taken_at`.
+        if matches!(status, 408 | 499) || !(400..=499).contains(&status) {
             return Err(RouteError::new(
                 "502 Bad Gateway",
                 "result-unknown-after-post",

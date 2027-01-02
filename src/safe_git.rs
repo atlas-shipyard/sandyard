@@ -59,6 +59,8 @@ pub struct SafeGit<'a> {
     overlooks: bool,
     /// The only hooks that may run, which [`SafeGit::only_from`] has written.
     hooks: Option<PathBuf>,
+    /// The commit whose `.gitattributes` count, see [`SafeGit::attributes_of`].
+    attr_source: Option<String>,
     input: Input,
     time_limit: Duration,
     max_output: u64,
@@ -238,6 +240,7 @@ impl<'a> SafeGit<'a> {
             settings: vec![],
             overlooks: false,
             hooks: None,
+            attr_source: None,
             input: Input::Nothing,
             time_limit: TIME_LIMIT,
             max_output: MAX_OUTPUT,
@@ -311,6 +314,13 @@ impl<'a> SafeGit<'a> {
         Ok(self)
     }
 
+    /// Lets `cat-file --filters` take the attributes of this commit, and not those of the folder. Only
+    /// for the owner's project, and only a commit number. No filter runs all the same.
+    pub fn attributes_of(mut self, commit: &str) -> Self {
+        self.attr_source = Some(commit.into());
+        self
+    }
+
     pub fn input(mut self, input: Input) -> Self {
         self.input = input;
         self
@@ -372,6 +382,9 @@ impl<'a> SafeGit<'a> {
         };
         if let Kind::Own(git_dir) = self.kind {
             args.splice(..0, ["--git-dir".into(), git_dir.into()]);
+        }
+        if let Some(commit) = &self.attr_source {
+            args.insert(0, format!("--attr-source={commit}").into());
         }
         let mut git = command(time_limit, self.max_file, &args);
         let mut protections = match self.kind {
@@ -578,6 +591,11 @@ impl<'a> SafeGit<'a> {
         };
         let merges = matches!(self.kind, Kind::Owner(_)) && first == "merge";
         let allowed = allowed && (merges || self.hooks.is_none());
+        let is_number = |c: &str| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit());
+        let allowed = allowed
+            && self.attr_source.as_deref().is_none_or(|commit| {
+                matches!(self.kind, Kind::Owner(_)) && first == "cat-file" && is_number(commit)
+            });
         let added: &[&str] = match (&self.kind, first) {
             (Kind::Own(_), _) => &[],
             // A submodule has settings of its own, which nobody has switched off. A `.gitmodules`

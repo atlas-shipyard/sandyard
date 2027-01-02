@@ -188,8 +188,13 @@ pub fn record_event(writer: &mut LogWriter, mut event: LogEvent) -> SandyardResu
         | LogEvent::ServerDenied { host, port, .. } = &event
         {
             let name = full_host.as_ref().unwrap_or(host);
+            // A program can spell the name in capitals or with a dot at its end, as the rules allow.
+            let same = |seen: &str| {
+                let bare = |name: &str| name.strip_suffix('.').unwrap_or(name).to_owned();
+                bare(seen).eq_ignore_ascii_case(&bare(name))
+            };
             for line in writer.lines.values_mut() {
-                if line.host == *name && line.port == *port {
+                if same(&line.host) && line.port == *port {
                     line.after_change = true;
                 }
             }
@@ -702,9 +707,23 @@ fn read_start(path: &Path, limit: u64) -> SandyardResult<Vec<u8>> {
 }
 
 /// The event of a line, if this module can have written it.
-fn believed(line: &[u8]) -> Option<LogEvent> {
+pub(crate) fn believed(line: &[u8]) -> Option<LogEvent> {
     let mut event = serde_json::from_slice(line).ok()?;
     if matches!(event, LogEvent::FileBlock { .. }) {
+        return None;
+    }
+    if let LogEvent::Start {
+        version,
+        allowed_servers,
+        limits,
+        shared_cpu_quota_percent,
+        ..
+    } = &event
+        && (version.is_empty()
+            || allowed_servers.iter().any(|s| s.host.is_empty())
+            || limits.cpu_quota_percent > crate::rules::MAX_CPU_QUOTA_PERCENT
+            || shared_cpu_quota_percent.is_some_and(|q| q > crate::rules::MAX_CPU_QUOTA_PERCENT))
+    {
         return None;
     }
     if matches!(
@@ -749,6 +768,11 @@ pub fn run_log_command(
         Some(log) => show_as(&log, true),
         None => show(&log),
     };
+    if text.contains("  blocked  ")
+        && let Some(line) = withheld_line()
+    {
+        text += &line;
+    }
     if strange > 0 {
         text += &unbelieved_files(strange);
     }
@@ -815,16 +839,82 @@ pub(crate) fn summary(
         return Err(missing_log(run_id));
     }
     let log = read_run_log(&path)?;
-    let yard = log.events.iter().find_map(|event| match event {
-        LogEvent::Start { yard, .. } => Some(yard),
+    // Only a start line of this very file proves whose run it is: a copy of another log names another run.
+    let start = log.events.first().and_then(|event| match event {
+        LogEvent::Start { yard, run_id, .. } if paths.run_log_path(run_id) == path => {
+            Some((yard, run_id))
+        }
         _ => None,
     });
-    if let Some(yard) = yard
-        && let Ok(project) = identify_project(project.unwrap_or(Path::new(".")))
-    {
-        name_in_commands(paths, &project, yard);
+    match start {
+        Some((yard, run)) => name_the_yard(paths, project, yard, run)?,
+        None => crate::printed::withhold(Some(NO_START)),
     }
     Ok((log, strange))
+}
+
+/// Why a log without its first line names no command for its yard.
+pub(crate) const NO_START: &str = "the log does not say whose run it was";
+/// Why `log --follow` names no command for a yard that has changed since its first check.
+pub(crate) const OTHER_PROJECT: &str = "its yard belongs to another project now";
+
+/// The commands that a log prints, such as `sandyard allow`, are for the yard of the log, and it
+/// names them only when the project of that yard can be proven: the yard records this run as its
+/// latest one, and its repository is still in its folder. So the log of an older run of the yard has
+/// none. Outside that project they name it. A `--project` of
+/// another project is refused, as by the other commands of a yard. Without proof the log stays
+/// readable and names no such command, because it could change another project; see
+/// [`withheld_line`].
+pub(crate) fn name_the_yard(
+    paths: &SandyardPaths,
+    project: Option<&Path>,
+    yard: &YardId,
+    run: &RunId,
+) -> SandyardResult<()> {
+    let (own, root) = match crate::yards::proven_project(paths, yard, run) {
+        Ok(proven) => proven,
+        Err(why) => {
+            crate::printed::withhold(Some(why));
+            return Ok(());
+        }
+    };
+    crate::printed::withhold(None);
+    let same = |there: &crate::types::ProjectIdentity| {
+        there.project_id == own.project_id && there.grant_id == own.grant_id
+    };
+    match project.map(identify_project) {
+        Some(Ok(given)) if same(&given) => name_in_commands(paths, &given, yard),
+        // Moving to the folder would not help: the owner has named another one.
+        Some(_) => {
+            let folder = crate::escape::shell_name(root.as_os_str().as_encoded_bytes());
+            let given = crate::escape::shell_name(project.unwrap().as_os_str().as_encoded_bytes());
+            return Err(Refusal::new(
+                RefusalKind::UnsafeFolder,
+                format!(
+                    "The yard {yard} belongs to the project in {folder}, and `--project {given}` names another one."
+                ),
+            )
+            .with_hint(format!(
+                "Leave out `--project`, or give `--project {folder}`."
+            )));
+        }
+        None => {
+            if !identify_project(Path::new(".")).is_ok_and(|here| same(&here)) {
+                crate::printed::set_project(Some(&root));
+            }
+            name_in_commands(paths, &own, yard);
+        }
+    }
+    Ok(())
+}
+
+/// What a log says in the place of the commands that it withholds.
+pub(crate) fn withheld_line() -> Option<String> {
+    crate::printed::withheld().map(|why| {
+        format!(
+            "No command to allow a blocked server is shown, because {why}. Such a command could change another project.\n"
+        )
+    })
 }
 
 fn more_ignored(more: u64) -> String {
@@ -984,7 +1074,21 @@ fn open_task_output_file_with(
         Ok(file)
     });
     if locked && opened.is_ok() {
-        prune_task_outputs_in_dir(&dir, run_id, max_files, is_active, warn);
+        // `ls --waiting` names the output of the last run of each copy, so it stays. There are only as
+        // many of those as copies, and the file times would not say which one is new after the clock of
+        // the computer has gone back.
+        // When a note is missing or cannot be read, nobody knows which output is named, and nothing goes
+        // this time.
+        match crate::ls::last_runs_of_copies(paths) {
+            Ok(named) => {
+                let kept = |run: &RunId| is_active(run) || named.contains(run);
+                prune_task_outputs_in_dir(&dir, run_id, max_files, kept, warn);
+            }
+            // What could not be read stays out of this line, see [`SKIPPED_CLEANUP`].
+            Err(_) => {
+                let _ = writeln!(warn, "{SKIPPED_CLEANUP}");
+            }
+        }
     }
     drop(dir_lock);
     opened.ok()
@@ -1043,6 +1147,11 @@ fn prune_task_outputs_with(
     prune_task_outputs_in_dir(&dir, keep_run, max_files, is_active, warn);
     drop(dir_lock);
 }
+
+/// The one line when the old outputs were left, because a yard or the note of a copy could not be read, or
+/// a copy is without its note. It names nothing of that yard: a task or a test can belong to another
+/// project.
+pub(crate) const SKIPPED_CLEANUP: &str = "sandyard: warning: Sandyard could not check all yards, so it kept old outputs. Check `sandyard ls` for details.";
 
 fn prune_task_outputs_in_dir(
     dir: &CheckedDir,
@@ -3464,5 +3573,459 @@ mod tests {
             "must skip pruning when lock is held"
         );
         drop(holder);
+    }
+
+    #[test]
+    fn a_log_names_the_project_of_its_yard_in_the_allow_command() {
+        let _guard = crate::yards::FORK_GUARD.write().unwrap();
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let tmp = tempfile::tempdir_in(&target).unwrap();
+        let base = tmp.path();
+        let paths = SandyardPaths::with_base(base);
+        let init_repo = |path: &Path| {
+            fs::create_dir_all(path).unwrap();
+            let git = |args: &[&str]| {
+                let out = crate::handover::fixtures::limited_git()
+                    .arg("-C")
+                    .arg(path)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            fs::write(path.join("README"), "hi\n").unwrap();
+            git(&["add", "README"]);
+            git(&[
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=a@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ]);
+        };
+        let project_a = base.join("client-a/app");
+        let project_b = base.join("client-b/app");
+        init_repo(&project_a);
+        init_repo(&project_b);
+
+        let id_b = identify_project(&project_b).unwrap();
+        let yard_b = YardId::new("claude-2").unwrap();
+        let (stage, lock) = crate::yards::acquire_yard(&paths, &id_b, None, Some(&yard_b)).unwrap();
+        let layout_b = crate::yards::finalize_staging_yard(&stage).unwrap();
+        let run = RunId::new("run-b").unwrap();
+        crate::yards::begin_run(&layout_b.yard_dir, &lock, &run, &id_b).unwrap();
+        let mut writer = open_run_log(&paths, &run).unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Start {
+                // After this run the clock went back by an hour: no time of a file can say which yard is older.
+                time: Timestamp::from_unix_ms(Timestamp::now().unix_ms() + 3_600_000),
+                run_id: run.clone(),
+                yard: yard_b.clone(),
+                worktree_id: None,
+                preset: None,
+                version: "0.9.0".into(),
+                allowed_servers: Vec::new(),
+                limits: YardLimits::default(),
+                shared_cpu_quota_percent: None,
+                rules_checksum: String::new(),
+            },
+        )
+        .unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Connection {
+                time: Timestamp::from_unix_ms(2_000),
+                source: EventSource::Nono,
+                host: "api.vendor.example".into(),
+                port: 443,
+                decision: ConnectionDecision::Blocked,
+                rule: "nono".into(),
+                address: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                count: 1,
+            },
+        )
+        .unwrap();
+        drop(writer);
+        finish_run_log(&paths, &run, EndReason::CommandExited, Some(0)).unwrap();
+        crate::yards::end_run(&layout_b.yard_dir, &lock, &run).unwrap();
+        drop(lock);
+        drop(_guard);
+
+        // The control: in its own project the log is shown.
+        crate::printed::set(crate::printed::Place::default());
+        crate::printed::set_project(Some(&project_b));
+        let own = summary(&paths, Some(&project_b), Some(&yard_b), None).map(|(l, _)| show(&l));
+        assert!(
+            own.as_ref()
+                .is_ok_and(|text| text.contains("sandyard allow api.vendor.example"))
+        );
+
+        // `--project` names another project, as with `diff`, `result` or `allow`: refused, for `--yard`
+        // and `--run`, and also by `--follow`.
+        for run_id in [None, Some(&run)] {
+            crate::printed::set(crate::printed::Place::default());
+            crate::printed::set_project(Some(&project_a));
+            let refused = summary(&paths, Some(&project_a), Some(&yard_b), run_id).map(|_| ());
+            let refused = refused.unwrap_err();
+            let root = crate::escape::shell_name(project_b.as_os_str().as_encoded_bytes());
+            let given = crate::escape::shell_name(project_a.as_os_str().as_encoded_bytes());
+            assert_eq!(
+                refused.message,
+                format!(
+                    "The yard claude-2 belongs to the project in {root}, and `--project {given}` names another one."
+                )
+            );
+            // Moving to that folder would not help while `--project` names another one.
+            let hint = format!("Leave out `--project`, or give `--project {root}`.");
+            assert_eq!(refused.hint.as_deref(), Some(hint.as_str()));
+            let yard = run_id.is_none().then_some(&yard_b);
+            let followed =
+                crate::follow::run_follow_command(&paths, Some(&project_a), yard, run_id, true);
+            assert_eq!(followed.unwrap_err().message, refused.message);
+        }
+
+        // Without `--project`, in another project (the one of this test), the command names the project and
+        // the yard. A folder that is no project takes the same way, but every folder here lies in one.
+        crate::printed::set(crate::printed::Place::default());
+        let (elsewhere, _) = summary(&paths, None, Some(&yard_b), None).unwrap();
+        let elsewhere = show(&elsewhere);
+        crate::printed::set(crate::printed::Place::default());
+        let root = crate::escape::shell_name(project_b.as_os_str().as_encoded_bytes());
+        // Its project has this one yard, so `--project` is enough.
+        let wanted = format!("sandyard allow api.vendor.example --project {root}\n");
+        assert!(elsewhere.contains(&wanted), "{elsewhere}");
+        assert_eq!(withheld_line(), None);
+
+        // Without proof of the project, the log stays readable, names no such command and says why: after the
+        // project has moved, also with `--project` of another project, and after the yard is gone.
+        let unproven = |project: Option<&Path>| {
+            crate::printed::set(crate::printed::Place::default());
+            crate::printed::set_project(project);
+            let (log, _) = summary(&paths, project, None, Some(&run)).unwrap();
+            let (text, why) = (show(&log), withheld_line());
+            crate::printed::set(crate::printed::Place::default());
+            assert!(text.contains("blocked  api.vendor.example"), "{text}");
+            assert!(!text.contains("sandyard allow"), "{text}");
+            why.unwrap()
+        };
+        let moved = base.join("client-b/moved");
+        fs::rename(&project_b, &moved).unwrap();
+        for project in [None, Some(project_a.as_path())] {
+            let why = unproven(project);
+            assert!(
+                why.contains(
+                    "because its project is no longer in the folder that the yard records"
+                ),
+                "{why}"
+            );
+        }
+        fs::rename(&moved, &project_b).unwrap();
+        fs::remove_dir_all(&layout_b.yard_dir).unwrap();
+        assert!(unproven(None).contains("because its yard is gone or cannot be read"));
+        // A new yard of that name in A is not the yard of the run, whatever the clock says: it records
+        // only its own runs.
+        let id_a = identify_project(&project_a).unwrap();
+        let (stage, lock) = crate::yards::acquire_yard(&paths, &id_a, None, Some(&yard_b)).unwrap();
+        let layout_a = crate::yards::finalize_staging_yard(&stage).unwrap();
+        let own = RunId::new("run-a").unwrap();
+        crate::yards::begin_run(&layout_a.yard_dir, &lock, &own, &id_a).unwrap();
+        crate::yards::end_run(&layout_a.yard_dir, &lock, &own).unwrap();
+        drop(lock);
+        for project in [None, Some(project_a.as_path()), Some(project_b.as_path())] {
+            let why = unproven(project);
+            assert!(
+                why.contains("its yard does not record this run as its latest one"),
+                "{why}"
+            );
+        }
+        // A copy of the log under the name of the run of that yard names another run, so it proves nothing.
+        fs::copy(paths.run_log_path(&run), paths.run_log_path(&own)).unwrap();
+        crate::printed::set(crate::printed::Place::default());
+        let (log, _) = summary(&paths, None, None, Some(&own)).unwrap();
+        let (text, why) = (show(&log), withheld_line());
+        crate::printed::set(crate::printed::Place::default());
+        assert!(!text.contains("sandyard allow"), "{text}");
+        assert!(
+            why.unwrap()
+                .contains("the log does not say whose run it was")
+        );
+    }
+
+    /// `--run` from another project (this repository), for a project with two yards: the printed command
+    /// names the project and the yard of the run. The same words in the project itself would be refused
+    /// without `--yard`. A folder that is no project takes the same way, but every folder here lies in one.
+    #[test]
+    fn a_log_by_its_run_names_the_project_and_the_yard_of_a_project_with_two_yards() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let tmp = tempfile::tempdir_in(&target).unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let paths = SandyardPaths::with_base(&base);
+        let project = base.join("proj-b");
+        for dir in [".git/objects", ".git/refs"] {
+            fs::create_dir_all(project.join(dir)).unwrap();
+        }
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let identity = identify_project(&project).unwrap();
+        let run = RunId::new("run-b1").unwrap();
+        for name in ["b1", "b2"] {
+            let id = YardId::new(name).unwrap();
+            let (stage, lock) =
+                crate::yards::acquire_yard(&paths, &identity, None, Some(&id)).unwrap();
+            let layout = crate::yards::finalize_staging_yard(&stage).unwrap();
+            if name == "b1" {
+                crate::yards::begin_run(&layout.yard_dir, &lock, &run, &identity).unwrap();
+                crate::yards::end_run(&layout.yard_dir, &lock, &run).unwrap();
+            }
+            drop(lock);
+        }
+        let mut writer = open_run_log(&paths, &run).unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Start {
+                time: Timestamp::now(),
+                run_id: run.clone(),
+                yard: YardId::new("b1").unwrap(),
+                worktree_id: None,
+                preset: None,
+                version: "0.9.0".into(),
+                allowed_servers: Vec::new(),
+                limits: YardLimits::default(),
+                shared_cpu_quota_percent: None,
+                rules_checksum: String::new(),
+            },
+        )
+        .unwrap();
+        record_event(
+            &mut writer,
+            LogEvent::Connection {
+                time: Timestamp::from_unix_ms(1_100),
+                source: EventSource::Filter,
+                host: "api.example.com".into(),
+                port: 443,
+                decision: ConnectionDecision::Blocked,
+                rule: "not-on-list".into(),
+                address: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                count: 1,
+            },
+        )
+        .unwrap();
+        drop(writer);
+        crate::printed::set(crate::printed::Place::default());
+        let (log, _) = summary(&paths, None, None, Some(&run)).unwrap();
+        let shown = show(&log);
+        crate::printed::set(crate::printed::Place::default());
+        let root = crate::escape::shell_name(project.as_os_str().as_encoded_bytes());
+        let wanted = format!("sandyard allow api.example.com --project {root} --yard b1\n");
+        assert!(shown.contains(&wanted), "{shown}");
+    }
+
+    /// A program can name a server in capitals or with a dot at its end, and the owner's `deny` or `allow`
+    /// names it in small letters without the dot. The attempts after the change still begin a line of
+    /// their own, so that `log --follow` shows them. The control: the same name as the change.
+    #[test]
+    fn a_change_of_a_server_splits_the_lines_also_in_another_spelling() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let tmp = tempfile::tempdir_in(&target).unwrap();
+        let paths = SandyardPaths::with_base(tmp.path());
+        let lines = |run: &str, spelled: &str| {
+            let run = RunId::new(run).unwrap();
+            let mut writer = open_run_log(&paths, &run).unwrap();
+            let yard = YardId::new("yard-1").unwrap();
+            record_event(
+                &mut writer,
+                LogEvent::Start {
+                    time: Timestamp::from_unix_ms(1_000),
+                    run_id: run.clone(),
+                    yard,
+                    worktree_id: None,
+                    preset: None,
+                    version: "0.9.0".into(),
+                    allowed_servers: Vec::new(),
+                    limits: YardLimits::default(),
+                    shared_cpu_quota_percent: None,
+                    rules_checksum: String::new(),
+                },
+            )
+            .unwrap();
+            let attempt = |ms| LogEvent::Connection {
+                time: Timestamp::from_unix_ms(ms),
+                source: EventSource::Nono,
+                host: spelled.into(),
+                port: 443,
+                decision: ConnectionDecision::Blocked,
+                rule: "nono".into(),
+                address: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                count: 1,
+            };
+            record_event(&mut writer, attempt(1_100)).unwrap();
+            let denied = LogEvent::ServerDenied {
+                time: Timestamp::from_unix_ms(1_200),
+                host: "api.example.com".into(),
+                port: 443,
+                cut: 0,
+                reason: None,
+            };
+            record_event(&mut writer, denied).unwrap();
+            record_event(&mut writer, attempt(1_300)).unwrap();
+            drop(writer);
+            let log = read_run_log(&paths.run_log_path(&run)).unwrap();
+            assert!(log.problems.is_empty(), "{:?}", log.problems);
+            log.events.len()
+        };
+        assert_eq!(lines("run-same", "api.example.com"), 4, "the control");
+        assert_eq!(lines("run-capitals", "API.Example.COM"), 4);
+        assert_eq!(lines("run-dot", "api.example.com."), 4);
+        // Another server is no change of this one.
+        assert_eq!(lines("run-other", "api.example.org"), 3);
+    }
+
+    /// The output of the last run of a copy, which `ls --waiting` names, is never removed to make room,
+    /// also after the clock of the computer has gone back and that output has the earliest time. The others
+    /// go oldest first, and their number stays at the target, also when many have a time in the future. The
+    /// control: an output that no copy names goes by its time, as before.
+    #[test]
+    fn the_output_that_ls_names_stays_and_the_others_keep_to_the_target() {
+        let case = crate::result::tests::Case::new();
+        let paths = &case.paths;
+        ensure_private_dir(&paths.logs_dir).unwrap();
+        let yard = case.layout.yard_id.clone();
+        let copy = case
+            .layout
+            .copy_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let now = SystemTime::now();
+        let hour = std::time::Duration::from_secs(3600);
+        let output = |i: u64, mtime: SystemTime| {
+            let run = gen_run_id(i);
+            drop(write_start_log(paths, &run, &yard));
+            let path = run_output_path(paths, &run);
+            fs::write(&path, format!("output-{i}\n")).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        // 60 outputs from before the clock went back, all in its future now.
+        for i in 1..=60u64 {
+            output(i, now + hour + std::time::Duration::from_secs(i));
+        }
+        // Then the last run of the copy, with the earliest time of all.
+        let last = gen_run_id(61);
+        crate::yards::begin_run(&case.layout.yard_dir, &case.lock, &last, &case.project).unwrap();
+        crate::yards::note_copy(&case.layout.yard_dir, &case.lock, &copy).unwrap();
+        crate::yards::end_run(&case.layout.yard_dir, &case.lock, &last).unwrap();
+        output(61, now - hour);
+        let meta = crate::yards::read_copy_metadata(&case.layout.copy_meta_file).unwrap();
+        assert_eq!(meta.last_run.as_ref(), Some(&last));
+        // And one more that no copy names, the control.
+        output(62, now - hour - std::time::Duration::from_secs(1));
+
+        let next = gen_run_id(63);
+        drop(write_start_log(paths, &next, &yard));
+        let mut warn = Vec::new();
+        let opened =
+            open_task_output_file_with(paths, &next, MAX_TASK_OUTPUT_FILES, |_| false, &mut warn);
+        assert!(opened.is_some());
+        assert!(warn.is_empty(), "{}", String::from_utf8_lossy(&warn));
+        let there = |i| run_output_path(paths, &gen_run_id(i)).exists();
+        assert!(there(61), "the output that ls --waiting names");
+        assert!(there(63));
+        assert!(!there(62), "the control goes by its time");
+        let left = fs::read_dir(&paths.logs_dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".output")
+            })
+            .count();
+        // The one that a copy names counts toward the target, as an active one does.
+        assert_eq!(left, MAX_TASK_OUTPUT_FILES);
+        assert!(there(60) && !there(1), "the others oldest first");
+    }
+
+    /// When a note of a copy cannot be read or is missing, or the one of a new copy waits for its place,
+    /// nobody knows which output the list of waiting work names, so this time nothing is removed. The
+    /// control: the same outputs with a readable note lose the oldest.
+    #[test]
+    fn no_output_goes_while_a_note_of_a_copy_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        for state in ["readable", "unreadable", "missing", "waiting"] {
+            let case = crate::result::tests::Case::new();
+            let paths = &case.paths;
+            ensure_private_dir(&paths.logs_dir).unwrap();
+            let yard = case.layout.yard_id.clone();
+            for i in 1..=25u64 {
+                let run = gen_run_id(i);
+                drop(write_start_log(paths, &run, &yard));
+                fs::write(run_output_path(paths, &run), format!("output-{i}\n")).unwrap();
+            }
+            let note = &case.layout.copy_meta_file;
+            match state {
+                "unreadable" => {
+                    fs::set_permissions(note, fs::Permissions::from_mode(0o000)).unwrap()
+                }
+                "missing" => fs::remove_file(note).unwrap(),
+                "waiting" => {
+                    fs::copy(note, note.with_extension("swap-1.merged")).unwrap();
+                }
+                _ => {}
+            }
+            let next = gen_run_id(26);
+            drop(write_start_log(paths, &next, &yard));
+            let mut warn = Vec::new();
+            let opened = open_task_output_file_with(
+                paths,
+                &next,
+                MAX_TASK_OUTPUT_FILES,
+                |_| false,
+                &mut warn,
+            );
+            if state == "unreadable" {
+                fs::set_permissions(note, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(opened.is_some(), "{state}");
+            let left = (1..=26u64)
+                .filter(|i| run_output_path(paths, &gen_run_id(*i)).exists())
+                .count();
+            let warned = String::from_utf8(warn).unwrap();
+            let name = note.file_name().unwrap().to_str().unwrap();
+            match state {
+                "readable" => {
+                    assert_eq!(left, MAX_TASK_OUTPUT_FILES, "the control");
+                    assert!(warned.is_empty(), "{warned}");
+                }
+                _ => {
+                    assert_eq!(left, 26, "{state}");
+                    // One fixed line: no path, no name of a file and no error text of another yard.
+                    let line = "sandyard: warning: Sandyard could not check all yards, so it kept old outputs. Check `sandyard ls` for details.\n";
+                    assert_eq!(warned, line, "{state}");
+                    assert!(!warned.contains(name) && !warned.contains('/'), "{warned}");
+                }
+            }
+        }
     }
 }

@@ -3007,9 +3007,14 @@ fn late_sigterm_and_second_signal_after_run_end_still_deliver_report() {
     // SAFETY: `pid_a` is our owned `sandyard task` child process.
     let _ = unsafe { libc::kill(pid_a, libc::SIGTERM) };
     let res_a = Harness::outcome(running, PATIENCE);
-    assert_eq!(res_a.status.code(), Some(0), "{:?}", res_a.report);
-    assert_eq!(res_a.report.end, TaskEnd::WithCommits);
-    assert_eq!(res_a.report.commits, Some(1));
+    // A request up to the end of the run belongs to the run. A later one ends the look at the work, and
+    // then the report has no counts. Which of the two these are depends on the moment.
+    let report = &res_a.report;
+    assert_eq!(report.exit_code, Some(0), "{report:?}");
+    let got = (res_a.status.code(), report.end, report.commits);
+    let counted = (Some(0), TaskEnd::WithCommits, Some(1));
+    let not_counted = (Some(15), TaskEnd::NotKnown, None);
+    assert!(got == counted || got == not_counted, "{report:?}");
 
     // Case B: polite SIGTERM stops a stubborn run, then a SECOND SIGTERM arrives 100 ms after the
     // end is in the log -> still delivers the `stopped` (13) report.
