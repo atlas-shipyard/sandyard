@@ -1355,7 +1355,7 @@ const REFUSED_NAMES: &[RefusedNames] = &[
 /// through: `is_dangerous_env_var` in `exec_strategy/env_sanitization.rs` of nono 0.83.0. A yard
 /// started with one of them would lack it, and the starter would refuse the start with a list of
 /// names that differ. So `-e` refuses them first. Most are refused by [`REFUSED_NAMES`] too, with
-/// their own reason. Read for the program with [`NONO_DROPS_READ_FOR`].
+/// their own reason. Read for the programs with [`NONO_DROPS_READ_FOR`].
 const NONO_DROPS: RefusedNames = RefusedNames {
     why: "nono, which starts every yard, drops it from the environment of the yard, so the agent \
           would never get it",
@@ -1386,10 +1386,13 @@ const NONO_DROPS: RefusedNames = RefusedNames {
     ],
     prefixes: &["LD_", "DYLD_", "BASH_FUNC_", "OP_SESSION_"],
 };
-/// The checksum of the nono program whose list [`NONO_DROPS`] is.
+/// The checksums of the nono programs whose list [`NONO_DROPS`] is: for x86-64 and for Arm64. Both are
+/// built from the same source, and nothing in that list asks for the processor.
 #[cfg(test)]
-const NONO_DROPS_READ_FOR: &str =
-    "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3";
+const NONO_DROPS_READ_FOR: [&str; 2] = [
+    "1a4f3d08b981bf3bf201559161d68a84a1929e9e7697e598b1a934227ba0b4b3",
+    "60bcd7192048e11ea586064e3d2c7cb224a1502b3c99387849ec5b4ab0963b20",
+];
 
 /// Words in a name that say it holds a secret. [`name_words`] cuts a name, so that `API_KEY`,
 /// `apiKey`, `SSHKey` and `MY_KEYS` all show the word.
@@ -3124,15 +3127,18 @@ mod tests {
     }
 
     /// The list of [`NONO_DROPS`] was read in the source of one nono. Another one can drop more:
-    /// read `is_dangerous_env_var` of that version again, and then change the checksum here.
+    /// read `is_dangerous_env_var` of that version again, and then change the checksums here.
     #[test]
     fn the_names_that_nono_drops_were_read_for_the_pinned_nono() {
+        use crate::nono::*;
+        let again = "read its list of dropped variables again";
+        // Both on every computer, so that no pin changes unseen.
         assert_eq!(
-            crate::nono::NONO_BINARY_SHA256,
+            [NONO_X86_64_BINARY_SHA256, NONO_AARCH64_BINARY_SHA256],
             NONO_DROPS_READ_FOR,
-            "nono {} is pinned: read its list of dropped variables again",
-            crate::nono::NONO_REQUIRED_VERSION
+            "nono {NONO_REQUIRED_VERSION} is pinned: {again}"
         );
+        assert!(NONO_DROPS_READ_FOR.contains(&NONO_BINARY_SHA256), "{again}");
     }
 
     #[test]
