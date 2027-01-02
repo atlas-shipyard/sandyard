@@ -2288,7 +2288,7 @@ mod tests {
         soon(&id);
 
         let mut kills = Vec::new();
-        for call in ["unlink", "rmdir", "chmod"] {
+        for call in crate::yards::tests::CLEANUP_CALLS {
             for when in 1.. {
                 assert!(when < 50, "{call} never ends");
                 let id = RunId::new(format!("{call}-{when}")).unwrap();
