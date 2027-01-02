@@ -1049,6 +1049,18 @@ fn the_trace_sees_every_kind_of_writing_and_every_program() {
     let trace = fs::read_to_string(log.path()).unwrap();
     let (programs, faults) = programs_and_faults(&trace);
     assert_eq!(programs, ["/usr/bin/python3", "/usr/bin/true"]);
+    // Arm64 has only the newer calls. Two of them have a name of their own, and `unlinkat` removes
+    // files and folders, so there its arguments say which one it was.
+    let (chmod, fchmod, unlink, rmdir) = if cfg!(target_arch = "aarch64") {
+        (
+            "fchmodat(",
+            "fchmod(",
+            "\"moved\", 0)",
+            "\"folder\", AT_REMOVEDIR)",
+        )
+    } else {
+        ("chmod", "fchmod", "unlink", "rmdir")
+    };
     for wanted in [
         "\"thread\", O_WRONLY|O_CREAT",
         "\"child\", O_WRONLY|O_CREAT",
@@ -1057,14 +1069,14 @@ fn the_trace_sees_every_kind_of_writing_and_every_program() {
         "rename",
         "link",
         "symlink",
-        "chmod",
-        "fchmod",
+        chmod,
+        fchmod,
         "truncate",
         "ftruncate",
         "utime",
         "setxattr",
-        "unlink",
-        "rmdir",
+        unlink,
+        rmdir,
         "bind(",
         "listen(",
         "connect(",
