@@ -80,11 +80,17 @@ fn contains_marker(path: &Path, token: &[u8], data: &mut Vec<u8>) -> bool {
     const LIMIT: u64 = 1024 * 1024;
     data.clear();
     // Linux O_NOFOLLOW | O_NONBLOCK rejects substituted links and avoids
-    // blocking if a file is replaced by a FIFO.
+    // blocking if a file is replaced by a FIFO. Arm64 has its own number for the first one.
     use std::os::unix::fs::OpenOptionsExt;
+    const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") {
+        0o100000
+    } else {
+        0o400000
+    };
+    const O_NONBLOCK: i32 = 0o4000;
     let file = fs::File::options()
         .read(true)
-        .custom_flags(0o400000 | 0o4000)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
         .unwrap();
     assert!(file.metadata().unwrap().is_file());
