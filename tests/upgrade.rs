@@ -107,6 +107,8 @@ fn small_computer(words: &str, script: &str) {
         .args("--symlink usr/lib64 /lib64 --proc /proc --dev /dev --dir /tmp".split(' '))
         // On Ubuntu `awk` is a link that leads through this folder.
         .args("--ro-bind-try /etc/alternatives /etc/alternatives".split(' '))
+        // Every computer has this file. On Arm64 Sandyard reads it before anything else.
+        .args("--ro-bind /etc/os-release /etc/os-release".split(' '))
         .args("--perms 0700 --dir /home/u --chdir /home/u --setenv HOME /home/u".split(' '))
         .args("--setenv PATH /opt:/usr/bin --setenv XDG_RUNTIME_DIR /home/u/runtime".split(' '))
         .args(words.split_whitespace());
